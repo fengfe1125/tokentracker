@@ -243,9 +243,14 @@ struct OverviewView: View {
         let unpriced = total.events > 0 && total.unpriced == total.events
         let rawPoints = trendPoints
         let isToday = displayedRange == "day"
+        let hasData = PeriodTrendBuilder.hasActiveData(in: rawPoints)
         let todayPulseEligible = isToday && TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: rawPoints)
         let showsTodayPulse = todayPulseEligible && !forceTodayBarChart
         let daySlots = isToday ? TodayTrendBuilder.daySlots(from: rawPoints) : []
+        let periodSlots = isToday
+            ? daySlots
+            : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange)
+        let singleActive = !isToday ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
         return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(scopeLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -266,13 +271,15 @@ struct OverviewView: View {
                 kpi(L10n.text("缓存命中率"), UIFormat.percent(total.cacheHitRate))
                 Spacer(minLength: 0)
                 trendLegend
-                    .opacity(showsTodayPulse ? 0.45 : 1)
+                    .opacity(showsTodayPulse || singleActive != nil || !hasData ? 0.45 : 1)
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
-            if rawPoints.isEmpty {
-                ContentUnavailableView(L10n.text("暂无数据"), systemImage: "chart.bar.xaxis",
-                                       description: Text(L10n.text("点右上角「扫描」")))
-                    .frame(height: 220)
+            if !hasData {
+                EmptyTrendPanel(
+                    title: L10n.text("暂无数据"),
+                    description: L10n.text("点右上角「扫描」"),
+                    slots: periodSlots
+                )
             } else if showsTodayPulse {
                 TodayPulseView(
                     daySlots: daySlots,
@@ -287,11 +294,18 @@ struct OverviewView: View {
                         state.showSessionDetail()
                     }
                 )
+            } else if let only = singleActive {
+                SingleBucketTrendView(
+                    point: only,
+                    periodSlots: periodSlots,
+                    unpriced: unpriced,
+                    yi: yi
+                )
             } else {
                 let currentHour = Calendar.current.component(.hour, from: Date())
                 let badgeOnLeading = currentHour >= 17
                 ZStack(alignment: badgeOnLeading ? .topLeading : .topTrailing) {
-                    TrendChart(points: isToday ? daySlots : rawPoints,
+                    TrendChart(points: periodSlots,
                                isHourly: isToday,
                                yi: yi,
                                currentTimeLabel: isToday ? TodayTrendBuilder.currentTimeLabel() : nil)

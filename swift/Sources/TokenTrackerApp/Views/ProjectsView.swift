@@ -414,11 +414,18 @@ struct ProjectsView: View {
                 cost: pricedCost
             )
         }
+        let hasData = PeriodTrendBuilder.hasActiveData(in: points)
+        let singleActive = PeriodTrendBuilder.singleActivePoint(in: points)
+        let singleUnpriced: Bool = {
+            guard let id = singleActive?.id,
+                  let row = model.daily.first(where: { $0.id == id }) else { return false }
+            return row.totals.records > 0 && row.totals.unpriced == row.totals.records
+        }()
         let hasCost = points.contains { $0.cost > 0 }
         return VStack(alignment: .leading, spacing: 12) {
             CardHeader(title: L10n.text("项目趋势")) {
                 HStack(spacing: 12) {
-                    if !points.isEmpty {
+                    if hasData && singleActive == nil {
                         ForEach(TokenKind.allCases) { kind in
                             HStack(spacing: 4) {
                                 RoundedRectangle(cornerRadius: 2).fill(kind.color).frame(width: 8, height: 8)
@@ -435,8 +442,19 @@ struct ProjectsView: View {
                     if model.analyticsLoading { ProgressView().controlSize(.small) }
                 }
             }
-            if points.isEmpty {
-                emptyRows
+            if !hasData {
+                if model.analyticsLoading {
+                    emptyRows
+                } else {
+                    EmptyTrendPanel(title: L10n.text("暂无数据"), slots: points, height: 170)
+                }
+            } else if let only = singleActive {
+                SingleBucketTrendView(
+                    point: only,
+                    periodSlots: points,
+                    unpriced: singleUnpriced,
+                    yi: yi
+                )
             } else {
                 TrendChart(points: points, isHourly: false, yi: yi)
                     .equatable()

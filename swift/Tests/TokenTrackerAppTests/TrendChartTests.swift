@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
 import AppKit
+import Charts
 @testable import TokenTrackerCore
 @testable import TokenTrackerApp
 
@@ -172,5 +173,133 @@ final class TrendChartTests: XCTestCase {
         XCTAssertTrue(chartHost.fittingSize.width.isFinite)
         XCTAssertTrue(chartHost.fittingSize.height.isFinite)
         XCTAssertEqual(chartHost.fittingSize.height, 220, accuracy: 2)
+    }
+
+    func testPeriodCalendarDaySlotsPadsWeekAndMonthAndPreservesOutOfWindowPoints() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 7 * 3600)!
+        let nov30 = calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 15, minute: 0))!
+        let activeNov30 = TrendPoint(id: "2026-11-30", day: "2026-11-30",
+                                     input: 8_000, output: 3_000, cacheRead: 310_000, cacheWrite: 0, cost: 0.12)
+        let extraOld = TrendPoint(id: "2026-11-01", day: "2026-11-01",
+                                  input: 1_000, output: 500, cacheRead: 0, cacheWrite: 0, cost: 0.01)
+
+        // week: 7 consecutive days ending 2026-11-30
+        let weekEmpty = PeriodTrendBuilder.calendarDaySlots(from: [], rangeKey: "week", now: nov30, calendar: calendar)
+        XCTAssertEqual(weekEmpty.map(\.id), [
+            "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30"
+        ])
+        XCTAssertTrue(weekEmpty.allSatisfy { $0.tokens == 0 })
+
+        let weekSingle = PeriodTrendBuilder.calendarDaySlots(from: [activeNov30], rangeKey: "week", now: nov30, calendar: calendar)
+        XCTAssertEqual(weekSingle.count, 7)
+        XCTAssertEqual(weekSingle.last?.tokens, 321_000)
+
+        // out-of-window point is preserved and sorted
+        let weekWithExtra = PeriodTrendBuilder.calendarDaySlots(from: [activeNov30, extraOld], rangeKey: "week", now: nov30, calendar: calendar)
+        XCTAssertEqual(weekWithExtra.count, 8)
+        XCTAssertEqual(weekWithExtra.first?.id, "2026-11-01")
+        XCTAssertEqual(weekWithExtra.last?.id, "2026-11-30")
+
+        // month: 30 days on Nov 30, 1 day on Dec 1
+        let month30 = PeriodTrendBuilder.calendarDaySlots(from: [activeNov30], rangeKey: "month", now: nov30, calendar: calendar)
+        XCTAssertEqual(month30.count, 30)
+        XCTAssertEqual(month30.first?.id, "2026-11-01")
+        XCTAssertEqual(month30.last?.id, "2026-11-30")
+        XCTAssertEqual(month30.last?.tokens, 321_000)
+
+        let dec1 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 9, minute: 0))!
+        let month1 = PeriodTrendBuilder.calendarDaySlots(from: [], rangeKey: "month", now: dec1, calendar: calendar)
+        XCTAssertEqual(month1.map(\.id), ["2026-12-01"])
+
+        // all: unchanged
+        let allOut = PeriodTrendBuilder.calendarDaySlots(from: [activeNov30], rangeKey: "all", now: nov30, calendar: calendar)
+        XCTAssertEqual(allOut, [activeNov30])
+    }
+
+    func testSingleActivePointDetection() {
+        func pt(_ id: String, tokens: Double) -> TrendPoint {
+            TrendPoint(id: id, day: id, input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0)
+        }
+        XCTAssertFalse(PeriodTrendBuilder.hasActiveData(in: []))
+        XCTAssertFalse(PeriodTrendBuilder.hasActiveData(in: [pt("2026-11-30", tokens: 0)]))
+        XCTAssertNil(PeriodTrendBuilder.singleActivePoint(in: []))
+        XCTAssertNil(PeriodTrendBuilder.singleActivePoint(in: [pt("2026-11-30", tokens: 0)]))
+
+        let one = pt("2026-11-30", tokens: 330_000)
+        XCTAssertTrue(PeriodTrendBuilder.hasActiveData(in: [one]))
+        XCTAssertEqual(PeriodTrendBuilder.singleActivePoint(in: [one]), one)
+
+        let padded7 = [
+            pt("2026-11-24", tokens: 0), pt("2026-11-25", tokens: 0), pt("2026-11-26", tokens: 0),
+            pt("2026-11-27", tokens: 0), pt("2026-11-28", tokens: 0), pt("2026-11-29", tokens: 0),
+            one
+        ]
+        XCTAssertEqual(PeriodTrendBuilder.singleActivePoint(in: padded7), one)
+
+        let two = [pt("2026-11-29", tokens: 100), one]
+        XCTAssertNil(PeriodTrendBuilder.singleActivePoint(in: two))
+    }
+
+    func testBarWidthCapsSmallBucketCounts() {
+        XCTAssertEqual(String(describing: TrendChart.barWidthDimension(count: 2, isFixedDayTimeline: false)),
+                       String(describing: MarkDimension.fixed(44)))
+        XCTAssertEqual(String(describing: TrendChart.barWidthDimension(count: 3, isFixedDayTimeline: false)),
+                       String(describing: MarkDimension.fixed(40)))
+        XCTAssertEqual(String(describing: TrendChart.barWidthDimension(count: 4, isFixedDayTimeline: false)),
+                       String(describing: MarkDimension.fixed(36)))
+        XCTAssertEqual(String(describing: TrendChart.barWidthDimension(count: 5, isFixedDayTimeline: false)),
+                       String(describing: MarkDimension.fixed(32)))
+        XCTAssertEqual(String(describing: TrendChart.barWidthDimension(count: 6, isFixedDayTimeline: false)),
+                       String(describing: MarkDimension.ratio(0.62)))
+        XCTAssertEqual(String(describing: TrendChart.barWidthDimension(count: 24, isFixedDayTimeline: true)),
+                       String(describing: MarkDimension.ratio(0.66)))
+    }
+
+    @MainActor
+    func testSingleBucketAndEmptyTrendViewsHaveFiniteSizes() {
+        let single = TrendPoint(id: "2026-11-30", day: "2026-11-30",
+                                input: 8_764, output: 3_123, cacheRead: 319_000, cacheWrite: 0, cost: 0.12)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 7 * 3600)!
+        let nov30 = calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 15, minute: 0))!
+        let slots7 = PeriodTrendBuilder.calendarDaySlots(from: [single], rangeKey: "week", now: nov30, calendar: calendar)
+        let slots30 = PeriodTrendBuilder.calendarDaySlots(from: [single], rangeKey: "month", now: nov30, calendar: calendar)
+        let slots24 = TodayTrendBuilder.daySlots(from: [], now: nov30, calendar: calendar)
+
+        for width in [CGFloat(640), CGFloat(360)] {
+            for slots in [[single], slots7, slots30] {
+                let host = NSHostingView(rootView: SingleBucketTrendView(
+                    point: single, periodSlots: slots, unpriced: false, yi: true
+                ).frame(width: width))
+                let size = host.fittingSize
+                XCTAssertTrue(size.width.isFinite)
+                XCTAssertTrue(size.height.isFinite)
+                XCTAssertGreaterThan(size.width, 0)
+                XCTAssertGreaterThan(size.height, 180)
+                if width == 640 {
+                    XCTAssertEqual(size.height, 220, accuracy: 2)
+                }
+            }
+        }
+
+        for slots in [[], slots7, slots24] {
+            let host = NSHostingView(rootView: EmptyTrendPanel(
+                title: L10n.text("暂无数据"),
+                description: L10n.text("点右上角「扫描」"),
+                slots: slots
+            ).frame(width: 640))
+            let size = host.fittingSize
+            XCTAssertTrue(size.width.isFinite)
+            XCTAssertTrue(size.height.isFinite)
+            XCTAssertEqual(size.height, 220, accuracy: 2)
+        }
+
+        let guardedChart = NSHostingView(rootView: TrendChart(
+            points: [single], isHourly: false, yi: true
+        ).frame(width: 640))
+        XCTAssertTrue(guardedChart.fittingSize.width.isFinite)
+        XCTAssertTrue(guardedChart.fittingSize.height.isFinite)
+        XCTAssertEqual(guardedChart.fittingSize.height, 220, accuracy: 2)
     }
 }

@@ -100,6 +100,83 @@ enum TodayTrendBuilder {
     }
 }
 
+/// 跨天周期趋势（近 7 天 / 本月 / 全部 / 项目趋势）的纯数据整理与单日判定（无 UI 依赖，便于单元测试）。
+enum PeriodTrendBuilder {
+    /// 按范围补齐连续自然日槽位（"week" 为近 7 天，"month" 为本月 1 日至今天）；其他范围保持原样。
+    static func calendarDaySlots(from points: [TrendPoint],
+                                 rangeKey: String,
+                                 now: Date = Date(),
+                                 calendar: Calendar = .current) -> [TrendPoint] {
+        let today = calendar.startOfDay(for: now)
+        let start: Date?
+        switch rangeKey {
+        case "week":
+            start = calendar.date(byAdding: .day, value: -6, to: today)
+        case "month":
+            var comps = calendar.dateComponents([.year, .month], from: today)
+            comps.day = 1
+            start = calendar.date(from: comps)
+        default:
+            return points
+        }
+        guard let windowStart = start else { return points }
+
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        let byID = Dictionary(points.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        var slots: [TrendPoint] = []
+        var generatedIDs = Set<String>()
+        var cursor = windowStart
+        while cursor <= today {
+            let id = formatter.string(from: cursor)
+            generatedIDs.insert(id)
+            if let existing = byID[id] {
+                slots.append(existing)
+            } else {
+                slots.append(TrendPoint(
+                    id: id, day: id,
+                    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0
+                ))
+            }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+
+        let extras = points.filter { !generatedIDs.contains($0.id) }.sorted { $0.id < $1.id }
+        if extras.isEmpty { return slots }
+        return (slots + extras).sorted { $0.id < $1.id }
+    }
+
+    /// 是否存在至少一个 Token > 0 的时间桶。
+    static func hasActiveData(in points: [TrendPoint]) -> Bool {
+        points.contains { $0.tokens > 0 }
+    }
+
+    /// 恰好只有 1 个活跃时间桶（Token > 0）时返回该桶；0 个或 ≥ 2 个返回 nil。
+    static func singleActivePoint(in points: [TrendPoint]) -> TrendPoint? {
+        let active = points.filter { $0.tokens > 0 }
+        return active.count == 1 ? active[0] : nil
+    }
+
+    /// 将 "yyyy-MM-dd" 裁成 "MM-dd"，短标签原样保留。
+    static func shortDateLabel(_ id: String) -> String {
+        id.count >= 5 ? String(id.suffix(5)) : id
+    }
+
+    /// 活动轨底部的起 / 中 / 止日期刻度；不足 2 槽返回 nil。
+    static func railAxisLabels(for slots: [TrendPoint]) -> (start: String, mid: String?, end: String)? {
+        guard slots.count >= 2, let first = slots.first, let last = slots.last else { return nil }
+        let start = shortDateLabel(first.id)
+        let end = shortDateLabel(last.id)
+        let mid = slots.count >= 5 ? shortDateLabel(slots[slots.count / 2].id) : nil
+        return (start, mid, end)
+    }
+}
+
 /// 坐标轴取整与刻度文字（纯函数，便于测试）。
 enum TrendScale {
     /// 向上取到 4 等分后仍是整齐数字的上限。
@@ -168,6 +245,17 @@ struct TrendChart: View, Equatable {
         isHourly && points.count == 24
     }
 
+    nonisolated static func barWidthDimension(count: Int, isFixedDayTimeline: Bool) -> MarkDimension {
+        if isFixedDayTimeline { return .ratio(0.66) }
+        switch count {
+        case ...2: return .fixed(44)
+        case 3: return .fixed(40)
+        case 4: return .fixed(36)
+        case 5: return .fixed(32)
+        default: return .ratio(0.62)
+        }
+    }
+
     private func label(_ bucket: String) -> String {
         isHourly ? bucket : String(bucket.suffix(5))
     }
@@ -189,6 +277,17 @@ struct TrendChart: View, Equatable {
 
     var body: some View {
         let fixedDay = isFixedDayTimeline
+        if !fixedDay && !PeriodTrendBuilder.hasActiveData(in: points) {
+            EmptyTrendPanel(title: L10n.text("暂无数据"), slots: points)
+        } else if !fixedDay, let only = PeriodTrendBuilder.singleActivePoint(in: points) {
+            SingleBucketTrendView(point: only, periodSlots: points, unpriced: false, yi: yi)
+        } else {
+            chartBody(fixedDay: fixedDay)
+        }
+    }
+
+    @ViewBuilder
+    private func chartBody(fixedDay: Bool) -> some View {
         let elapsed = fixedDay ? points.filter { !$0.isFuture } : points
         let segSource = fixedDay ? elapsed.filter { $0.tokens > 0 } : points
         let segments: [Segment] = segSource.flatMap { point in
@@ -209,12 +308,13 @@ struct TrendChart: View, Equatable {
         let visibleAxisSet = Set(axisValues)
         let domain = points.map(\.id)
         let pointByID = Dictionary(points.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        let barWidth = Self.barWidthDimension(count: points.count, isFixedDayTimeline: fixedDay)
 
         Chart {
             ForEach(segments) { segment in
                 BarMark(x: .value("bucket", segment.bucket),
                         y: .value("tokens", segment.value),
-                        width: .ratio(fixedDay ? 0.66 : 0.62))
+                        width: barWidth)
                     .foregroundStyle(segment.kind.color.opacity(
                         hoverID == nil || hoverID == segment.bucket ? 0.9 : 0.42))
             }

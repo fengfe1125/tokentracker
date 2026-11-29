@@ -1163,3 +1163,11 @@
 "请检查磁盘空间与文件权限后重新启动 TokenTracker。\n\n{0}\n{1}" = "Check disk space and file permissions, then restart TokenTracker.\n\n{0}\n{1}";
 "退出" = "Quit";
 "这个版本没有提供安装包校验值，无法自动安装，请从发布页手动下载" = "This release has no installer checksum, so it can't be installed automatically. Download it from the release page instead.";
+
+/* Single-day and empty trend panels */
+"单日记录" = "Single-day record";
+"1 / {0} 天活跃" = "1 of {0} days active";
+"占比分布" = "Share breakdown";
+"输入侧" = "Input side";
+"缓存命中 {0}" = "Cache hit {0}";
+"出现 ≥ 2 个活跃日后自动切回趋势柱图" = "Switches to bar chart at 2+ active days";

@@ -2,18 +2,18 @@
 
 本机 AI 编程工具用量追踪器：扫描 Claude Code、Codex、Kimi Code、DSH / OpenCode Go、Pi、opencode、Hermes Agent、Antigravity 八类工具的本地日志，统计 Token、成本、订阅配额与 Agent 活动，并提供本机监听端口管理、刘海配额 HUD 与任务提醒/审批，以 macOS 原生状态栏 App（macOS 14+，Swift 6）和 CLI 呈现。Python 实现已移除，`swift/` 是唯一实现。
 
-## 程序现状（v0.6.5）
+## 程序现状（v0.6.6）
 
 - **版本与协议常量**（`TokenTrackerCore.swift` / `UsageStore.swift`）：
-  - 应用版本：`0.6.5`；数据库：`UsageStore.schemaVersion = 8`（`~/.tokentracker/usage.db`）；活动解析器：`v3`；冻结差分基线：`differentialFormatVersion = 4`；公开统计载荷：`publicStatsFormatVersion = 1`。
+  - 应用版本：`0.6.6`；数据库：`UsageStore.schemaVersion = 8`（`~/.tokentracker/usage.db`）；活动解析器：`v3`；冻结差分基线：`differentialFormatVersion = 4`；公开统计载荷：`publicStatsFormatVersion = 1`。
 - **支持的数据源（8 个，`Scanners/`）**：
   - 按事件明细扫描：`ClaudeScanner`（`~/.claude/projects/**/*.jsonl`）、`CodexScanner`（`~/.codex/sessions/**/*.jsonl` 与 `logs_*.sqlite`，同 turn 优先 JSONL）、`KimiScanner`（`~/.kimi-code/server/events/session_*.jsonl`）、`DshScanner`（`~/.dsh/sessions/**/session.jsonl.zstd`，需系统 `zstd`）、`PiScanner`（`~/.pi/agent/sessions/**/*.jsonl`）、`AntigravityScanner`（`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`，另含 T3 Code 以 ACP 模式启动的隔离目录 `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`，工作区由 `AntigravityWorkspaceMap` 合并 Antigravity 自带 `conversation_summaries.db`（只读 `conversation_id` / `workspace_uris`）与可选 Hook 映射，Hook 优先）。
   - 按累计快照差量扫描：`OpencodeScanner`（`~/.local/share/opencode/opencode.db`）、`HermesScanner`（`~/.hermes/**/*.db`）。
 - **桌面 App 架构与界面（`TokenTrackerApp/`）**：
   - **顶栏导航主窗口（`RootView` / `TopTabBar`）**：无侧栏，适配 macOS 26 统一无分隔线标题栏；顶栏居中 6 个主视图（`概览`、`用量`、`端口`、`活动`、`报告`、`账号`，快捷键 `⌘1`–`⌘6`）与右侧扫描按钮（`⌘R`），外加 `设置`。顶栏下方为固定高度页面栏，`概览 / 用量 / 活动` 共用全局时间范围（今天 / 近 7 天 / 本月 / 全部）与 Agent 筛选胶囊栏（`ScopeToolbar`）。会话详情与活动明细均在主窗口内下钻。
-  - **概览（`OverviewView`）**：主指标大数字 + 趋势区（今天活跃小时 ≤ 2 时自动展示 `TodayPulseView` 实时脉冲面板，含较昨日同刻对比、24 小时迷你节奏条与主要会话，可一键切换 24 小时固定槽 `TrendChart`；活跃小时 ≥ 3 时展示柱图）+ 账号配额卡片（位置可在卡片右上角或设置中切换为主图右侧 / 左侧 / 页面顶部 / 底部 / 隐藏，`overview_quota_position`）+ Token 热力图（`UsageHeatmapView`：今天/近 7 天为 24 小时网格，本月为周一至周日自然周月历网格附各周汇总，全部为按年自然周网格；单条 SQL 小时聚合与首屏预热缓存）。
+  - **概览（`OverviewView`）**：主指标大数字 + 趋势区（今天活跃小时 ≤ 2 时自动展示 `TodayPulseView` 实时脉冲面板，含较昨日同刻对比、24 小时迷你节奏条与主要会话，可一键切换 24 小时固定槽 `TrendChart`；活跃小时 ≥ 3 时展示柱图；非今天按自然日补齐槽位，仅 1 个活跃日时展示 `SingleBucketTrendView` 双栏单日快照，无数据时展示 `EmptyTrendPanel`）+ 账号配额卡片（位置可在卡片右上角或设置中切换为主图右侧 / 左侧 / 页面顶部 / 底部 / 隐藏，`overview_quota_position`）+ Token 热力图（`UsageHeatmapView`：今天/近 7 天为 24 小时网格，本月为周一至周日自然周月历网格附各周汇总，全部为按年自然周网格；单条 SQL 小时聚合与首屏预热缓存）。
   - **用量（`UsageView` / `UsageChartsView`）**：含 `项目`、`模型`、`会话` 三个子视图，均配齐原生 Swift Charts 可视化。
-    - `项目`（`ProjectsView`）：汇总指标下方置顶「项目占比」环形图（Tokens / 费用切换、联动高亮与点击下钻）与「项目 Token 构成」四类堆叠横条图，列表下方为 Agent 分布与模型分布；单项目下钻提供四类堆叠柱图 + 成本折线趋势及手动归属调整。
+    - `项目`（`ProjectsView`）：汇总指标下方置顶「项目占比」环形图（Tokens / 费用切换、联动高亮与点击下钻）与「项目 Token 构成」四类堆叠横条图，列表下方为 Agent 分布与模型分布；单项目下钻提供四类堆叠柱图 + 成本折线趋势（单日活跃切至 `SingleBucketTrendView`、无数据切至 `EmptyTrendPanel`）及手动归属调整。
     - `模型`：4 项顶部指标块（活跃模型 / 主力模型 / 费用合计 / 缓存命中率）、模型占比环形图、Token 构成堆叠图与缓存命中率对比图。
     - `会话`（`SessionsView` / `SessionDetailView` / `SessionMetadataView`）：未选中会话时底部展示可收起的「会话分布」面板（Agent 占比条 + 高消耗会话对比）；选中或下钻展示完整元数据（时间、工作目录、会话 ID、多模型构成、四类 Token 与成本）、「对话」预览（`SessionTranscriptView`：按需读取本机原始记录还原用户/助手/思考/工具调用，支持筛选、搜索与导出/复制 Markdown，解析在 `Transcript/SessionTranscriptReader`、`TranscriptMarkdown`）、执行时间线（`SessionTimelineView`）、源日志文件路径与 Finder 一键定位（`SessionSourceResolver`），并支持在 Terminal / iTerm2 / WezTerm / Ghostty 中恢复会话（`Resume`）。
   - **端口（`PortsView` / `PortsModel`）**：扫描本机 TCP 监听端口，解析绑定地址（区分仅本机与局域网可达）、RSS 内存占用、命令行与常见开发框架（Vite / Next.js / Wrangler / Uvicorn / FastAPI / Rails 等），按进程工作目录或命令行路径归属到项目并识别启动命令；支持搜索、默认过滤系统常驻进程、固定到状态栏、一键浏览器打开、终端内启停/重启项目及确认后关闭端口进程。
