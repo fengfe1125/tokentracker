@@ -107,4 +107,133 @@ final class QuotaRefreshTests: XCTestCase {
         try QuotaRefresh.record(store: store, cards: [agCard])
         XCTAssertEqual(try store.conn.scalarInt("SELECT COUNT(*) FROM quota_samples WHERE identity LIKE 'antigravity:%'"), 4)
     }
+
+    func testQuotaPresentationOrdersByDurationAndKeepsUrgentWindowsWithinLimit() throws {
+        // Codex：周占用高于 5 小时，但速览面板固定按周期从短到长排列（5 小时在前，周在后）。
+        let codexWindows = [
+            SubscriptionWindow(id: "secondary_window", duration: 604_800, usedPercent: 4),
+            SubscriptionWindow(id: "primary_window", duration: 18_000, usedPercent: 0),
+        ]
+        XCTAssertEqual(QuotaPresentation.panelWindows(from: codexWindows).map(\.id),
+                       ["primary_window", "secondary_window"])
+
+        // Claude 3 窗口：超出 2 槽上限时先挑最紧的 2 个，再按周期正序展示。
+        let claudeNormal = [
+            SubscriptionWindow(id: "five_hour", duration: 18_000, usedPercent: 42),
+            SubscriptionWindow(id: "seven_day", duration: 604_800, usedPercent: 18),
+            SubscriptionWindow(id: "seven_day_opus", name: "Opus", duration: 604_800, usedPercent: 0),
+        ]
+        XCTAssertEqual(QuotaPresentation.panelWindows(from: claudeNormal, limit: 2).map(\.id),
+                       ["five_hour", "seven_day"])
+
+        let claudeHotOpus = [
+            SubscriptionWindow(id: "five_hour", duration: 18_000, usedPercent: 42),
+            SubscriptionWindow(id: "seven_day", duration: 604_800, usedPercent: 18),
+            SubscriptionWindow(id: "seven_day_opus", name: "Opus", duration: 604_800, usedPercent: 95),
+        ]
+        XCTAssertEqual(QuotaPresentation.panelWindows(from: claudeHotOpus, limit: 2).map(\.id),
+                       ["five_hour", "seven_day_opus"])
+
+        // 分组模型池内即使接口逆序返回，也稳定按周期从短到长排列。
+        let reversedAG = [
+            SubscriptionWindow(id: "gemini-weekly", name: "Gemini", duration: 604_800, usedPercent: 29),
+            SubscriptionWindow(id: "gemini-5h", name: "Gemini", duration: 18_000, usedPercent: 16),
+            SubscriptionWindow(id: "3p-weekly", name: "Claude / GPT", duration: 604_800, usedPercent: 0),
+            SubscriptionWindow(id: "3p-5h", name: "Claude / GPT", duration: 18_000, usedPercent: 0),
+        ]
+        let groups = try XCTUnwrap(SubscriptionWindowGroup.groups(from: reversedAG))
+        XCTAssertEqual(groups[0].windows.map(\.id), ["gemini-5h", "gemini-weekly"])
+        XCTAssertEqual(groups[1].windows.map(\.id), ["3p-5h", "3p-weekly"])
+    }
+
+    func testQuotaPresentationTightestWindowTieBreakingAndResetSummary() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let inTwoHours = now.addingTimeInterval(2 * 3600)
+        let inFiveDays = now.addingTimeInterval(5 * 86_400)
+
+        // 占用率平局时优先选有重置时间、周期更短的窗口。
+        let tied = [
+            SubscriptionWindow(id: "weekly", duration: 604_800, usedPercent: 0, resetsAt: inFiveDays),
+            SubscriptionWindow(id: "five_hour", duration: 18_000, usedPercent: 0, resetsAt: inTwoHours),
+            SubscriptionWindow(id: "no_reset", duration: 18_000, usedPercent: 0, resetsAt: nil),
+        ]
+        XCTAssertEqual(QuotaPresentation.tightestWindow(in: tied)?.id, "five_hour")
+
+        let previous = L10n.language
+        defer { L10n.setLanguage(previous) }
+        L10n.setLanguage("zh-Hans")
+
+        // Codex 双窗口：带周期前缀，不再歧义。
+        let codex = [
+            SubscriptionWindow(id: "five_hour", duration: 18_000, usedPercent: 0, resetsAt: nil),
+            SubscriptionWindow(id: "weekly", duration: 604_800, usedPercent: 4, resetsAt: inFiveDays),
+        ]
+        let codexReset = try XCTUnwrap(QuotaPresentation.resetSummary(for: codex, grouped: false, now: now))
+        XCTAssertTrue(codexReset.hasPrefix("周 (7天) · "), "codex reset should include window duration: \(codexReset)")
+        XCTAssertTrue(codexReset.hasSuffix(" 重置"), "codex reset should end with 重置: \(codexReset)")
+
+        // Antigravity Gemini 组内：标明周期但不重复 Gemini 前缀。
+        let gemini = [
+            SubscriptionWindow(id: "gemini-5h", name: "Gemini", duration: 18_000, usedPercent: 16, resetsAt: inTwoHours),
+            SubscriptionWindow(id: "gemini-weekly", name: "Gemini", duration: 604_800, usedPercent: 29, resetsAt: inFiveDays),
+        ]
+        let geminiReset = try XCTUnwrap(QuotaPresentation.resetSummary(for: gemini, grouped: true, now: now))
+        XCTAssertTrue(geminiReset.hasPrefix("周 (7天) · "), "grouped reset should use duration only: \(geminiReset)")
+        XCTAssertFalse(geminiReset.contains("Gemini"), "grouped reset should omit redundant pool title: \(geminiReset)")
+
+        // Claude / GPT 组无重置时间：不占底部行。
+        let claudeGPT = [
+            SubscriptionWindow(id: "3p-5h", name: "Claude / GPT", duration: 18_000, usedPercent: 0, resetsAt: nil),
+            SubscriptionWindow(id: "3p-weekly", name: "Claude / GPT", duration: 604_800, usedPercent: 0, resetsAt: nil),
+        ]
+        XCTAssertNil(QuotaPresentation.resetSummary(for: claudeGPT, grouped: true, now: now))
+
+        // 单窗口账号：省略冗余周期前缀。
+        let single = [SubscriptionWindow(id: "credits", duration: 604_800, usedPercent: 10, resetsAt: inFiveDays)]
+        let singleReset = try XCTUnwrap(QuotaPresentation.resetSummary(for: single, grouped: false, now: now))
+        XCTAssertFalse(singleReset.contains(" · "), "single-window reset should omit duration prefix: \(singleReset)")
+
+        // 英文界面检查。
+        L10n.setLanguage("en")
+        let enReset = try XCTUnwrap(QuotaPresentation.resetSummary(for: gemini, grouped: true, now: now))
+        XCTAssertTrue(enReset.hasPrefix("Week (7 days) · Resets "), "English reset summary: \(enReset)")
+    }
+
+    func testQuotaPresentationDisambiguationAndTooltip() {
+        let codexA = SubscriptionCardGroup(cards: [SubscriptionCard(
+            account: SubscriptionAccount(provider: .codex, label: "first@example.com",
+                                         source: SubscriptionSource(tool: "Codex", location: "a"),
+                                         credential: SubscriptionCredential(kind: .oauth, token: "t1")),
+            snapshot: SubscriptionSnapshot(status: .current, windows: windows))])
+        let codexB = SubscriptionCardGroup(cards: [SubscriptionCard(
+            account: SubscriptionAccount(provider: .codex, label: "second@example.com",
+                                         source: SubscriptionSource(tool: "Codex", location: "b"),
+                                         credential: SubscriptionCredential(kind: .oauth, token: "t2")),
+            snapshot: SubscriptionSnapshot(status: .stale, windows: windows, problem: .rateLimited))])
+        let deepseek = SubscriptionCardGroup(cards: [SubscriptionCard(
+            account: SubscriptionAccount(provider: .deepseek, label: "",
+                                         source: SubscriptionSource(tool: "DSH", location: "c"),
+                                         credential: SubscriptionCredential(kind: .apiKey, token: "sk-test-token-d0ea")),
+            snapshot: SubscriptionSnapshot(status: .current, balances: [
+                SubscriptionBalance(currency: "CNY", total: Decimal(string: "15.33"),
+                                    granted: Decimal(string: "0.00"), toppedUp: Decimal(string: "15.33")),
+            ]))])
+
+        XCTAssertEqual(QuotaPresentation.disambiguatedProviders(in: [codexA, deepseek]), [])
+        XCTAssertEqual(QuotaPresentation.disambiguatedProviders(in: [codexA, codexB, deepseek]), [.codex])
+
+        let previous = L10n.language
+        defer { L10n.setLanguage(previous) }
+        L10n.setLanguage("zh-Hans")
+
+        XCTAssertEqual(QuotaPresentation.accountTooltip(for: codexA), "fir…@example.com")
+        let staleTip = QuotaPresentation.accountTooltip(for: codexB)
+        XCTAssertTrue(staleTip.contains("sec…@example.com"))
+        XCTAssertTrue(staleTip.contains("接口限流"))
+
+        let balanceTip = QuotaPresentation.accountTooltip(for: deepseek)
+        XCTAssertTrue(balanceTip.contains("API Key ····d0ea"))
+        XCTAssertTrue(balanceTip.contains("总余额 · CNY"))
+        XCTAssertTrue(balanceTip.contains("15.33"))
+    }
 }

@@ -134,6 +134,7 @@ struct OverviewView: View {
     /// 侧栏位置（左 / 右）纵向排列；页面顶部 / 底部时按宽度自适应多列。
     private func quotaCard(wide: Bool) -> some View {
         let groups = quotaGroups
+        let disambiguated = QuotaPresentation.disambiguatedProviders(in: groups)
         let limit = wide ? 12 : 8
         let shown = Array(groups.prefix(limit))
         return VStack(alignment: .leading, spacing: 4) {
@@ -159,10 +160,14 @@ struct OverviewView: View {
             if wide {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: Metrics.gridSpacing)],
                           alignment: .leading, spacing: 4) {
-                    ForEach(shown) { quotaButton($0) }
+                    ForEach(shown) { group in
+                        quotaButton(group, showAccountLabel: disambiguated.contains(group.primary.account.provider))
+                    }
                 }
             } else {
-                ForEach(shown) { quotaButton($0) }
+                ForEach(shown) { group in
+                    quotaButton(group, showAccountLabel: disambiguated.contains(group.primary.account.provider))
+                }
             }
             if groups.count > shown.count || unreadableAccounts > 0 {
                 HStack(spacing: 8) {
@@ -186,12 +191,12 @@ struct OverviewView: View {
         .card()
     }
 
-    private func quotaButton(_ group: SubscriptionCardGroup) -> some View {
+    private func quotaButton(_ group: SubscriptionCardGroup, showAccountLabel: Bool) -> some View {
         Button {
             state.accountFocus = group.id
             state.selection = .accounts
         } label: {
-            QuotaRow(group: group)
+            QuotaRow(group: group, showAccountLabel: showAccountLabel)
                 .padding(.vertical, 5)
                 .padding(.horizontal, 6)
                 .hoverHighlight()
@@ -521,14 +526,14 @@ enum OverviewQuotaPosition: String, CaseIterable, Identifiable {
     }
 }
 
-/// 概览配额列表里的一个账号：名称 + 最紧窗口的占用条与重置时间，或余额。
+/// 概览配额列表里的一个账号：名称 + 最紧窗口的占用条与重置时间，或同行右对齐余额。
 private struct QuotaRow: View {
     let group: SubscriptionCardGroup
+    let showAccountLabel: Bool
     private var card: SubscriptionCard { group.primary }
 
     private var tightest: SubscriptionWindow? {
-        card.snapshot.windows.filter { $0.usedPercent != nil }
-            .max { ($0.usedPercent ?? 0) < ($1.usedPercent ?? 0) }
+        QuotaPresentation.tightestWindow(in: card.snapshot.windows)
     }
 
     var body: some View {
@@ -536,18 +541,34 @@ private struct QuotaRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(providerColor(card.account.provider)).frame(width: 7, height: 7)
-                Text(card.account.provider.displayName).font(.callout.weight(.medium)).lineLimit(1)
+                Text(card.account.provider.displayName)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .layoutPriority(1)
                 if stale {
-                    Text(SubscriptionText.status(.stale)).font(.caption2).foregroundStyle(.orange)
+                    Text(SubscriptionText.status(.stale))
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+                if showAccountLabel {
+                    Text(SubscriptionText.account(group))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer(minLength: 6)
                 if let tightest {
                     Text(SubscriptionText.percent(tightest.usedPercent ?? 0))
                         .font(.callout.monospacedDigit().weight(.semibold))
                         .foregroundStyle(quotaColor(tightest.usedPercent))
+                        .layoutPriority(1)
                 } else if let balance = card.snapshot.balances.first {
                     Text(SubscriptionText.money(balance.total, currency: balance.currency))
                         .font(.callout.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(stale ? .secondary : .primary)
+                        .layoutPriority(1)
                 }
             }
             if let tightest {
@@ -556,16 +577,11 @@ private struct QuotaRow: View {
                 Text(SubscriptionText.window(tightest)
                      + (tightest.resetsAt.map { " · " + L10n.text("\(L10n.Template(verbatim: SubscriptionText.time($0, relative: true))) 重置") } ?? ""))
                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
-            } else {
-                Text(SubscriptionText.account(group))
-                    .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
         }
         .contentShape(Rectangle())
-        // 未能刷新时悬停说明原因（如网络超时），避免误以为登录失效。
-        .help(stale ? (SubscriptionText.problem(card.snapshot, autoDiscovered: card.account.isAutoDiscovered)
-                       ?? SubscriptionText.account(group))
-              : SubscriptionText.account(group))
+        // 账号标识、余额明细与刷新失败原因统一收进悬停提示，单账号保持清爽。
+        .help(QuotaPresentation.accountTooltip(for: group))
         .accessibilityElement(children: .combine)
     }
 }

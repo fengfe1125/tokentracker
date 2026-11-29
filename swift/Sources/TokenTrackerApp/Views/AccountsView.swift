@@ -142,8 +142,7 @@ enum AccountStatus {
     }
 
     static func tightest(_ card: SubscriptionCard) -> SubscriptionWindow? {
-        card.snapshot.windows.filter { $0.usedPercent != nil }
-            .max { ($0.usedPercent ?? 0) < ($1.usedPercent ?? 0) }
+        QuotaPresentation.tightestWindow(in: card.snapshot.windows)
     }
 
     static func hasData(_ card: SubscriptionCard) -> Bool {

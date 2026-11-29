@@ -61,6 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showMainPanel()
             self?.appState.selection = .accounts
         }
+        bar.onOpenAccount = { [weak self] accountID in
+            self?.showMainPanel()
+            self?.appState.accountFocus = accountID
+            self?.appState.selection = .accounts
+        }
         bar.install()
         statusItem = bar
         let hud = NotchHUDController(state: appState)

@@ -15,6 +15,7 @@ struct MenuBarPanelActions {
     var openMain: () -> Void = {}
     var openSession: (_ tool: String, _ sessionID: String) -> Void = { _, _ in }
     var openAccounts: () -> Void = {}
+    var openAccount: (_ groupID: String) -> Void = { _ in }
     var openSettings: () -> Void = {}
     var openPorts: () -> Void = {}
     var openPort: (_ port: Int) -> Void = { _ in }
@@ -32,11 +33,12 @@ struct MenuBarPanelView: View {
 
     private var yi: Bool { state.prefs.unitYi }
 
-    /// 有官方数据（新鲜或过期）的账号；读不到额度的只计数。同一账号的多把 API Key 只显示一行。
-    private var quotaCards: [SubscriptionCard] {
-        state.subscriptionGroups.map(\.primary).filter {
-            ($0.snapshot.status == .current || $0.snapshot.status == .stale)
-                && !($0.snapshot.windows.isEmpty && $0.snapshot.balances.isEmpty)
+    /// 有官方数据（新鲜或过期）的账号组；读不到额度的只计数。同一账号的多把 API Key 合并为一张卡。
+    private var quotaGroups: [SubscriptionCardGroup] {
+        state.subscriptionGroups.filter {
+            let snapshot = $0.primary.snapshot
+            return (snapshot.status == .current || snapshot.status == .stale)
+                && !(snapshot.windows.isEmpty && snapshot.balances.isEmpty)
         }
     }
 
@@ -60,7 +62,7 @@ struct MenuBarPanelView: View {
             if !risks.isEmpty {
                 section { riskList }
             }
-            if !quotaCards.isEmpty || unreadableCount > 0 {
+            if !quotaGroups.isEmpty || unreadableCount > 0 {
                 section(L10n.text("配额")) { quotas }
             }
             if !state.prefs.menubarPorts.isEmpty {
@@ -145,15 +147,22 @@ struct MenuBarPanelView: View {
     // ------------------------------------------------------------ 配额 ----
 
     private var quotas: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(quotaCards.prefix(3)) { card in
-                QuotaSummaryRow(card: card)
+        let groups = quotaGroups
+        let disambiguated = QuotaPresentation.disambiguatedProviders(in: groups)
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(groups.prefix(3)) { group in
+                QuotaSummaryCard(
+                    group: group,
+                    showAccountLabel: disambiguated.contains(group.primary.account.provider)
+                ) {
+                    actions.openAccount(group.id)
+                }
             }
-            if quotaCards.count > 3 || unreadableCount > 0 {
+            if groups.count > 3 || unreadableCount > 0 {
                 Button(action: actions.openAccounts) {
                     HStack(spacing: 4) {
-                        if quotaCards.count > 3 {
-                            Text(L10n.text("还有 \(quotaCards.count - 3) 个账号"))
+                        if groups.count > 3 {
+                            Text(L10n.text("还有 \(groups.count - 3) 个账号"))
                         }
                         if unreadableCount > 0 {
                             Text(L10n.text("\(unreadableCount) 个账号未能读取额度"))
@@ -162,6 +171,7 @@ struct MenuBarPanelView: View {
                         Image(systemName: "chevron.right").font(.caption2)
                     }
                     .font(.caption)
+                    .padding(.top, 2)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
@@ -245,99 +255,158 @@ struct MenuBarPanelView: View {
     }
 }
 
-/// 一个账号的配额摘要：名称 + 最紧的两个窗口（或按模型池分组的各周期窗口，或余额）。
-private struct QuotaSummaryRow: View {
-    let card: SubscriptionCard
+/// 速览面板里的单个账号微卡片：品牌色点 + 平台名 + 周期正序窗口（多模型池纵向分块）或右对齐余额。
+private struct QuotaSummaryCard: View {
+    let group: SubscriptionCardGroup
+    let showAccountLabel: Bool
+    let onSelect: () -> Void
 
-    private var windows: [SubscriptionWindow] {
-        card.snapshot.windows
-            .filter { $0.usedPercent != nil }
-            .sorted { ($0.usedPercent ?? 0) > ($1.usedPercent ?? 0) }
-    }
+    @State private var hovering = false
+
+    private var card: SubscriptionCard { group.primary }
+    private var stale: Bool { card.snapshot.status == .stale }
+    private var tooltip: String { QuotaPresentation.accountTooltip(for: group) }
 
     private var groupedWindows: [SubscriptionWindowGroup]? {
         let valid = card.snapshot.windows.filter { $0.usedPercent != nil }
         return SubscriptionWindowGroup.groups(from: valid)
     }
 
-    private func color(_ percent: Double?) -> Color {
-        switch MenuBarFmt.quotaUrgency(percent) {
-        case "quota_crit": return .red
-        case "quota_warn": return .orange
-        default: return .green
+    private var flatWindows: [SubscriptionWindow] {
+        QuotaPresentation.panelWindows(from: card.snapshot.windows, limit: 2)
+    }
+
+    /// 进度条左侧标签列宽：纯周期名紧凑对齐，消除中文多余空白；含自定义池名或英文时适当加宽。
+    private var labelWidth: CGFloat {
+        let hasNamedRow = groupedWindows == nil && flatWindows.contains { $0.name?.isEmpty == false }
+        if hasNamedRow {
+            return L10n.isEnglish ? 96 : 84
+        }
+        return L10n.isEnglish ? 82 : 52
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 6) {
+                header
+                if let groups = groupedWindows {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(groups.enumerated()), id: \.element.id) { index, pool in
+                            if index > 0 {
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.08))
+                                    .frame(height: 0.5)
+                                    .padding(.vertical, 6)
+                            }
+                            poolSection(pool)
+                        }
+                    }
+                } else if !flatWindows.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(flatWindows) { window in
+                            barRow(label: SubscriptionText.window(window), window: window)
+                        }
+                        if let reset = QuotaPresentation.resetSummary(for: flatWindows, grouped: false) {
+                            resetLine(reset)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(hovering ? 0.085 : 0.045), in: shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(hovering ? 0.12 : 0.07), lineWidth: 0.5))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(tooltip)
+    }
+
+    private var header: some View {
+        let balance = card.snapshot.balances.first
+        return HStack(alignment: .center, spacing: 6) {
+            Circle()
+                .fill(providerColor(card.account.provider))
+                .frame(width: 7, height: 7)
+            Text(card.account.provider.displayName)
+                .font(.callout.weight(.semibold))
+                .lineLimit(1)
+                .layoutPriority(1)
+            if stale {
+                Text(SubscriptionText.status(.stale))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
+            if showAccountLabel && balance != nil {
+                accountBadge
+            }
+            Spacer(minLength: 6)
+            if showAccountLabel && balance == nil {
+                accountBadge
+            }
+            if let balance {
+                Text(SubscriptionText.money(balance.total, currency: balance.currency))
+                    .font(.callout.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(stale ? .secondary : .primary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+            }
         }
     }
 
-    private func barRow(label: String, window: SubscriptionWindow, stale: Bool) -> some View {
-        HStack(spacing: 8) {
+    private var accountBadge: some View {
+        Text(SubscriptionText.account(group))
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+    }
+
+    private func poolSection(_ pool: SubscriptionWindowGroup) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(pool.title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary.opacity(0.82))
+                .lineLimit(1)
+            ForEach(pool.windows) { window in
+                barRow(label: SubscriptionText.windowInGroup(window), window: window)
+            }
+            if let reset = QuotaPresentation.resetSummary(for: pool.windows, grouped: true) {
+                resetLine(reset)
+            }
+        }
+    }
+
+    private func barRow(label: String, window: SubscriptionWindow) -> some View {
+        let tint = quotaColor(window.usedPercent)
+        let detail = SubscriptionText.windowDetail(window)
+        return HStack(spacing: 8) {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: 74, alignment: .leading)
+                .minimumScaleFactor(0.85)
+                .frame(width: labelWidth, alignment: .leading)
             MeterBar(fraction: (window.usedPercent ?? 0) / 100,
-                     tint: color(window.usedPercent).opacity(stale ? 0.5 : 1), height: 4)
+                     tint: tint.opacity(stale ? 0.5 : 1), height: 4.5)
             Text(window.usedPercent.map(SubscriptionText.percent) ?? "—")
                 .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(color(window.usedPercent))
-                .frame(width: 36, alignment: .trailing)
+                .foregroundStyle(tint)
+                .frame(width: 34, alignment: .trailing)
         }
-        .help(SubscriptionText.windowDetail(window))
+        .help(detail.isEmpty ? tooltip : detail)
     }
 
-    var body: some View {
-        let stale = card.snapshot.status == .stale
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(card.account.provider.displayName)
-                    .font(.callout.weight(.medium))
-                Text(SubscriptionText.account(card.account))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                if stale {
-                    Text(SubscriptionText.status(.stale))
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-            }
-            if let balance = card.snapshot.balances.first {
-                Text(L10n.text("总余额 · \(L10n.Template(verbatim: balance.currency))") + "  "
-                     + SubscriptionText.money(balance.total, currency: balance.currency))
-                    .font(.caption.monospacedDigit())
-            }
-            if let groups = groupedWindows {
-                ForEach(groups) { group in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(group.title)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        ForEach(group.windows) { window in
-                            barRow(label: SubscriptionText.windowInGroup(window), window: window, stale: stale)
-                        }
-                    }
-                    .padding(.top, group.id == groups.first?.id ? 0 : 2)
-                }
-                if let tightest = windows.first, let reset = tightest.resetsAt {
-                    Text(SubscriptionText.window(tightest) + " · "
-                         + L10n.text("\(L10n.Template(verbatim: SubscriptionText.time(reset, relative: true))) 重置"))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            } else {
-                ForEach(windows.prefix(2)) { window in
-                    barRow(label: SubscriptionText.window(window), window: window, stale: stale)
-                }
-                if let reset = windows.first?.resetsAt {
-                    Text(L10n.text("\(L10n.Template(verbatim: SubscriptionText.time(reset, relative: true))) 重置"))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
+    private func resetLine(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
+            .padding(.top, 1)
     }
 }
 

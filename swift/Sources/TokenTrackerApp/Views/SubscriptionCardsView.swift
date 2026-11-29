@@ -222,10 +222,121 @@ struct SubscriptionWindowGroup: Identifiable, Equatable {
         }
         return order.enumerated().map { index, key in
             let title = key.isEmpty ? L10n.text("额度") : SubscriptionText.localizedWindowName(key)
+            let sorted = (grouped[key] ?? []).enumerated().sorted { a, b in
+                QuotaPresentation.durationComesBefore(a.element.duration, b.element.duration,
+                                                      indexA: a.offset, indexB: b.offset)
+            }.map(\.element)
             return SubscriptionWindowGroup(
                 id: key.isEmpty ? "other-\(index)" : key,
                 title: title,
-                windows: grouped[key] ?? [])
+                windows: sorted)
         }
+    }
+}
+
+/// 速览面板、概览页与账号列表共用的配额排序、最紧窗口选取、重置说明与多账号区分逻辑。
+enum QuotaPresentation {
+    /// 周期从短到长稳定排序（5 小时 → 每日 → 周 → 月度；无周期置后，同周期保留输入顺序）。
+    static func durationComesBefore(_ lhs: Int?, _ rhs: Int?, indexA: Int, indexB: Int) -> Bool {
+        switch (lhs, rhs) {
+        case let (a?, b?) where a != b: return a < b
+        case (.some, .none): return true
+        case (.none, .some): return false
+        default: return indexA < indexB
+        }
+    }
+
+    /// 判断左侧窗口是否比右侧更紧迫：已用百分比高优先，平局依次看有重置时间、短周期、早重置、输入顺序。
+    static func isTighter(_ lhs: SubscriptionWindow, indexA: Int,
+                          than rhs: SubscriptionWindow, indexB: Int) -> Bool {
+        let lp = lhs.usedPercent ?? -1
+        let rp = rhs.usedPercent ?? -1
+        if lp != rp { return lp > rp }
+        let lHasReset = lhs.resetsAt != nil
+        let rHasReset = rhs.resetsAt != nil
+        if lHasReset != rHasReset { return lHasReset }
+        switch (lhs.duration, rhs.duration) {
+        case let (a?, b?) where a != b: return a < b
+        case (.some, .none): return true
+        case (.none, .some): return false
+        default: break
+        }
+        if let lr = lhs.resetsAt, let rr = rhs.resetsAt, lr != rr { return lr < rr }
+        return indexA < indexB
+    }
+
+    /// 过滤有效百分比窗口并按周期从短到长排序。
+    static func orderedByDuration(_ windows: [SubscriptionWindow]) -> [SubscriptionWindow] {
+        windows.enumerated()
+            .filter { $0.element.usedPercent != nil }
+            .sorted { durationComesBefore($0.element.duration, $1.element.duration,
+                                          indexA: $0.offset, indexB: $1.offset) }
+            .map(\.element)
+    }
+
+    /// 速览面板非分组账号展示的窗口：超出上限时先按紧迫度筛出最关键窗口，最终统一按周期从短到长排列。
+    static func panelWindows(from windows: [SubscriptionWindow], limit: Int = 2) -> [SubscriptionWindow] {
+        let valid = windows.enumerated().filter { $0.element.usedPercent != nil }
+        let picked: [(offset: Int, element: SubscriptionWindow)]
+        if valid.count <= limit {
+            picked = valid
+        } else {
+            picked = Array(valid.sorted {
+                isTighter($0.element, indexA: $0.offset, than: $1.element, indexB: $1.offset)
+            }.prefix(limit))
+        }
+        return picked.sorted {
+            durationComesBefore($0.element.duration, $1.element.duration,
+                                indexA: $0.offset, indexB: $1.offset)
+        }.map(\.element)
+    }
+
+    /// 确定性选出单个账号或区块里最紧的窗口。
+    static func tightestWindow(in windows: [SubscriptionWindow]) -> SubscriptionWindow? {
+        windows.enumerated()
+            .filter { $0.element.usedPercent != nil }
+            .min { isTighter($0.element, indexA: $0.offset, than: $1.element, indexB: $1.offset) }?
+            .element
+    }
+
+    /// 单个区块（单个模型池或非分组账号）底部的重置说明：取本区块有重置时间的最紧窗口，多窗口时标明周期。
+    static func resetSummary(for windows: [SubscriptionWindow], grouped: Bool, now: Date = Date()) -> String? {
+        let resettable = windows.enumerated().filter { $0.element.resetsAt != nil }
+        guard let chosen = resettable.min(by: {
+            isTighter($0.element, indexA: $0.offset, than: $1.element, indexB: $1.offset)
+        })?.element, let reset = chosen.resetsAt else {
+            return nil
+        }
+        let timeText = L10n.text("\(L10n.Template(verbatim: SubscriptionText.time(reset, relative: true, now: now))) 重置")
+        guard windows.count > 1 else { return timeText }
+        let label = grouped ? SubscriptionText.windowInGroup(chosen) : SubscriptionText.window(chosen)
+        return label + " · " + timeText
+    }
+
+    /// 统计同一供应商下存在多个可读账号的集合；单账号隐藏邮箱/Key，仅多账号时内联区分。
+    static func disambiguatedProviders(in groups: [SubscriptionCardGroup]) -> Set<SubscriptionProvider> {
+        var counts: [SubscriptionProvider: Int] = [:]
+        for group in groups {
+            counts[group.primary.account.provider, default: 0] += 1
+        }
+        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+    }
+
+    /// 账号微卡片 / 概览行的统一悬停说明：包含账号标识，异常时补充刷新失败原因，纯余额账号附带币种与明细。
+    static func accountTooltip(for group: SubscriptionCardGroup) -> String {
+        let card = group.primary
+        var parts = [SubscriptionText.account(group)]
+        if card.snapshot.status == .stale,
+           let problem = SubscriptionText.problem(card.snapshot, autoDiscovered: card.account.isAutoDiscovered) {
+            parts.append(problem)
+        } else if card.snapshot.windows.isEmpty, let balance = card.snapshot.balances.first {
+            let total = L10n.text("总余额 · \(L10n.Template(verbatim: balance.currency))")
+                + " " + SubscriptionText.money(balance.total, currency: balance.currency)
+            parts.append(total)
+            if balance.granted != nil || balance.toppedUp != nil {
+                parts.append(L10n.text("赠送 \(L10n.Template(verbatim: SubscriptionText.money(balance.granted, currency: balance.currency))) · 充值 \(L10n.Template(verbatim: SubscriptionText.money(balance.toppedUp, currency: balance.currency)))"))
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 }

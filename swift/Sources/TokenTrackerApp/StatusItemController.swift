@@ -55,6 +55,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     var onOpenTasks: (() -> Void)?
     var onOpenSession: ((String, String) -> Void)?
     var onOpenAccounts: (() -> Void)?
+    var onOpenAccount: ((String) -> Void)?
     var onQuit: (() -> Void)?
 
     init(appState: AppState) {
@@ -241,6 +242,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             openMain: { [weak self] in self?.closePanel(); self?.onOpenMain?() },
             openSession: { [weak self] tool, session in self?.closePanel(); self?.onOpenSession?(tool, session) },
             openAccounts: { [weak self] in self?.closePanel(); self?.onOpenAccounts?() },
+            openAccount: { [weak self] id in self?.closePanel(); self?.onOpenAccount?(id) },
             openSettings: { [weak self] in self?.closePanel(); self?.onOpenSettings?() },
             openPorts: { [weak self] in
                 guard let self else { return }

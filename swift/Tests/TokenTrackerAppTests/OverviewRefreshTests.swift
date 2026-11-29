@@ -79,8 +79,42 @@ final class OverviewRefreshTests: XCTestCase {
         for (key, value) in zip(keys, previous) {
             if let value { setenv(key, value, 1) } else { unsetenv(key) }
         }
-        // 预览模式自带虚构订阅卡片；再清空一次覆盖「什么都没有」的面板
-        for cards in [state.subscriptionCards, []] {
+        // 预览模式自带虚构订阅卡片；再覆盖截图同款高密度组合（Codex + Antigravity 4 项 + DeepSeek）和空状态
+        let now = Date()
+        let denseCards: [SubscriptionCard] = [
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .codex, label: "hkd@outlook.lv",
+                                             source: SubscriptionSource(tool: "Codex", location: "~/.codex/auth.json"),
+                                             isActive: true,
+                                             credential: SubscriptionCredential(kind: .oauth, token: "codex-a")),
+                snapshot: SubscriptionSnapshot(status: .current, windows: [
+                    SubscriptionWindow(id: "secondary_window", duration: 604_800, usedPercent: 4,
+                                       resetsAt: now.addingTimeInterval(6 * 86_400)),
+                    SubscriptionWindow(id: "primary_window", duration: 18_000, usedPercent: 0),
+                ], sampledAt: now)),
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .antigravity, label: "xiao@gmail.com",
+                                             source: SubscriptionSource(tool: "Antigravity", location: "钥匙串"),
+                                             isActive: true, isAutoDiscovered: true,
+                                             credential: SubscriptionCredential(kind: .oauth, token: "ag-a")),
+                snapshot: SubscriptionSnapshot(status: .current, windows: [
+                    SubscriptionWindow(id: "gemini-5h", name: "Gemini", duration: 18_000, usedPercent: 16,
+                                       resetsAt: now.addingTimeInterval(3 * 3600)),
+                    SubscriptionWindow(id: "gemini-weekly", name: "Gemini", duration: 604_800, usedPercent: 29,
+                                       resetsAt: now.addingTimeInterval(6 * 86_400)),
+                    SubscriptionWindow(id: "3p-5h", name: "Claude / GPT", duration: 18_000, usedPercent: 0),
+                    SubscriptionWindow(id: "3p-weekly", name: "Claude / GPT", duration: 604_800, usedPercent: 0),
+                ], sampledAt: now)),
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .deepseek, label: "",
+                                             source: SubscriptionSource(tool: "DSH", location: "~/.dsh/.credentials.yaml"),
+                                             credential: SubscriptionCredential(kind: .apiKey, token: "sk-deepseek-test-d0ea")),
+                snapshot: SubscriptionSnapshot(status: .current, balances: [
+                    SubscriptionBalance(currency: "CNY", total: Decimal(string: "15.33"),
+                                        granted: Decimal(string: "0.00"), toppedUp: Decimal(string: "15.33")),
+                ], sampledAt: now)),
+        ]
+        for cards in [state.subscriptionCards, denseCards, []] {
             state.subscriptionCards = cards
             let view = NSHostingView(rootView: MenuBarPanelView(state: state, actions: MenuBarPanelActions()))
             let size = view.fittingSize
@@ -89,6 +123,115 @@ final class OverviewRefreshTests: XCTestCase {
             XCTAssertGreaterThan(size.height, 100)
             XCTAssertLessThan(size.height, 760)
         }
+
+        guard let outDir = ProcessInfo.processInfo.environment["TT_VERIFY_QUOTA_UI_DIR"],
+              !outDir.isEmpty else { return }
+
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        try state.readStore.putEvent(tool: "codex", srcKey: "snap-1", sessionID: "s-1",
+                                     ts: Int64(now.timeIntervalSince1970 * 1000), input: 4_800_000, output: 120_000,
+                                     cacheRead: 83_140_000, cost: 33.64)
+        state.today = MenuBarToday(tokens: 88_060_000, cost: 33.64)
+        var hours = Array(repeating: 0.0, count: 24)
+        hours[14] = 8
+        hours[15] = 25
+        hours[16] = 78
+        hours[17] = 16
+        state.todayHours = hours
+
+        let extraCards: [SubscriptionCard] = [
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .kimi, label: "kimi@example.com",
+                                             source: SubscriptionSource(tool: "Kimi", location: "~/.kimi"),
+                                             credential: SubscriptionCredential(kind: .oauth, token: "kimi-a")),
+                snapshot: SubscriptionSnapshot(status: .current, windows: [
+                    SubscriptionWindow(id: "5h", duration: 18_000, usedPercent: 12),
+                ], sampledAt: now)),
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .grok, label: "grok@example.com",
+                                             source: SubscriptionSource(tool: "Grok", location: "~/.grok"),
+                                             credential: SubscriptionCredential(kind: .oauth, token: "grok-a")),
+                snapshot: SubscriptionSnapshot(status: .current, windows: [
+                    SubscriptionWindow(id: "weekly", duration: 604_800, usedPercent: 5),
+                ], sampledAt: now)),
+        ]
+
+        let multiAccountCards: [SubscriptionCard] = [
+            denseCards[0],
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .codex, label: "work.team@company.example.com",
+                                             source: SubscriptionSource(tool: "Codex", location: "work"),
+                                             credential: SubscriptionCredential(kind: .oauth, token: "codex-b")),
+                snapshot: SubscriptionSnapshot(status: .stale, windows: [
+                    SubscriptionWindow(id: "primary_window", duration: 18_000, usedPercent: 86,
+                                       resetsAt: now.addingTimeInterval(2 * 3600)),
+                    SubscriptionWindow(id: "secondary_window", duration: 604_800, usedPercent: 52,
+                                       resetsAt: now.addingTimeInterval(4 * 86_400)),
+                ], sampledAt: now, problem: .rateLimited)),
+            denseCards[2],
+            SubscriptionCard(
+                account: SubscriptionAccount(provider: .deepseek, label: "",
+                                             source: SubscriptionSource(tool: "DSH", location: "work"),
+                                             credential: SubscriptionCredential(kind: .apiKey, token: "sk-deepseek-test-694f")),
+                snapshot: SubscriptionSnapshot(status: .current, balances: [
+                    SubscriptionBalance(currency: "CNY", total: Decimal(string: "147.17"),
+                                        granted: Decimal(string: "0.00"), toppedUp: Decimal(string: "147.17")),
+                ], sampledAt: now)),
+        ]
+
+        func snapView<V: View>(_ view: V, name: String, size: NSSize? = nil, dark: Bool = false) throws {
+            let wrapped = view
+                .background(dark ? Color(nsColor: NSColor(white: 0.14, alpha: 1))
+                                 : Color(nsColor: NSColor(white: 0.96, alpha: 1)))
+            let hosting = NSHostingController(rootView: wrapped)
+            hosting.sizingOptions = size == nil ? [.preferredContentSize] : []
+            let win = NSWindow(contentViewController: hosting)
+            win.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            win.setContentSize(size ?? hosting.view.fittingSize)
+            win.orderFrontRegardless()
+            win.layoutIfNeeded()
+            win.displayIfNeeded()
+            let until = Date().addingTimeInterval(0.6)
+            while Date() < until {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            win.layoutIfNeeded()
+            win.displayIfNeeded()
+            win.contentView?.layoutSubtreeIfNeeded()
+            if let v = win.contentView,
+               let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                v.cacheDisplay(in: v.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try data.write(to: URL(fileURLWithPath: "\(outDir)/\(name).png"))
+                }
+            }
+            win.orderOut(nil)
+        }
+
+        let previousLang = L10n.language
+        defer { L10n.setLanguage(previousLang) }
+
+        L10n.setLanguage("zh-Hans")
+        state.subscriptionCards = denseCards + extraCards
+        try snapView(MenuBarPanelView(state: state, actions: MenuBarPanelActions()).appLanguage(),
+                     name: "panel_zh_light")
+        try snapView(MenuBarPanelView(state: state, actions: MenuBarPanelActions()).appLanguage(),
+                     name: "panel_zh_dark", dark: true)
+
+        L10n.setLanguage("en")
+        try snapView(MenuBarPanelView(state: state, actions: MenuBarPanelActions()).appLanguage(),
+                     name: "panel_en_light")
+
+        L10n.setLanguage("zh-Hans")
+        state.subscriptionCards = multiAccountCards
+        try snapView(MenuBarPanelView(state: state, actions: MenuBarPanelActions()).appLanguage(),
+                     name: "panel_multi_light")
+
+        state.subscriptionCards = denseCards + [multiAccountCards[1]]
+        state.selection = .overview
+        try snapView(RootView(state: state).appLanguage(),
+                     name: "overview_quota_light", size: NSSize(width: 1120, height: 680))
     }
 
     func testAgentFilterScopesStatisticsSessionsInsightsAndActivityTogether() async throws {
