@@ -57,6 +57,50 @@ final class InsightsTests: XCTestCase {
         _ = try ProjectBackfill.runBatch(store:store,roots:roots)
         XCTAssertEqual(try store.conn.scalarInt("SELECT COUNT(*) FROM usage_events"),1)
     }
+    func testHistoricalDirectoryAndGitRootShareProjectUsage() throws {
+        let temp = try TempDir()
+        let root = temp.path("repo")
+        let child = root + "/subdir"
+        let unrelated = temp.path("other/repo")
+        for path in [child, unrelated] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        let store = try UsageStore(path: ":memory:")
+        try store.putEvent(tool: "codex", srcKey: "old", sessionID: "shared", project: root, input: 3, cost: 1)
+        let oldID = try XCTUnwrap(store.projectSummaries(UsageQuery()).first?.id)
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["init", "--quiet", root]
+        try git.run()
+        git.waitUntilExit()
+        XCTAssertEqual(git.terminationStatus, 0)
+        try store.putEvent(tool: "codex", srcKey: "new", sessionID: "shared", project: child, input: 7, cost: 2)
+        try store.putEvent(tool: "pi", srcKey: "other", sessionID: "other", project: unrelated, input: 2)
+
+        let summaries = try store.projectSummaries(UsageQuery(), search: "repo")
+        XCTAssertEqual(summaries.count, 2)
+        let merged = try XCTUnwrap(summaries.first)
+        XCTAssertTrue(merged.id.hasPrefix("git:"))
+        XCTAssertEqual(merged.totals.tokens, 10)
+        XCTAssertEqual(merged.totals.cost, 3)
+        XCTAssertEqual(merged.totals.sessions, 1)
+        XCTAssertEqual(try store.projectRegistry().map(\.id).sorted(), summaries.map(\.id).sorted())
+        try store.saveBudget(BudgetRule(projectID: oldID, limit: 100))
+        XCTAssertEqual(try store.budgets().first?.projectID, merged.id)
+        for id in [merged.id, oldID] {
+            let query = UsageQuery(projectID: id)
+            XCTAssertEqual(try store.usageTotals(query).tokens, 10)
+            XCTAssertEqual(try store.projectSessions(query).map { $0.totals.tokens }, [10])
+        }
+        try store.renameProject(merged.id, name: "Renamed repository")
+        XCTAssertEqual(try store.projectSummaries(UsageQuery(), search: "Renamed").first?.totals.tokens, 10)
+        try store.assignDirectory(root, projectID: summaries.last?.id)
+        XCTAssertEqual(try store.usageTotals(UsageQuery(projectID: merged.id)).tokens, 7)
+        try store.assignDirectory(root, projectID: nil)
+        try store.renameProject(oldID, name: "Custom directory")
+        XCTAssertEqual(try store.usageTotals(UsageQuery(projectID: merged.id)).tokens, 7)
+        XCTAssertEqual(try store.usageTotals(UsageQuery(projectID: oldID)).tokens, 3)
+    }
     func testProjectConservationOverridesAndUnpriced() throws {
         let store=try UsageStore(path:":memory:")
         try store.putEvent(tool:"codex",srcKey:"a",sessionID:"s",project:"/imaginary/alpha",ts:1000,input:100)

@@ -83,13 +83,34 @@ extension UsageStore {
     CREATE INDEX IF NOT EXISTS idx_insight_session ON usage_events(tool,session_id);
     CREATE INDEX IF NOT EXISTS idx_health_history_time ON scan_health_history(at);
     """
+    // A root first seen without Git metadata can retain its directory ID even
+    // after a subdirectory or worktree discovers the same repository.
+    // A custom name on the directory ID keeps that project separate.
+    static let projectAliasJoin = """
+    LEFT JOIN projects git_project
+      ON stored_project.id GLOB 'directory:/*'
+      AND substr(stored_project.id,-length(stored_project.name)-1)='/' || stored_project.name
+      AND git_project.id='git:' || substr(stored_project.id,length('directory:')+1) || '/.git'
+    """
+    private static let projectAliasLookup = """
+    SELECT git_project.id FROM projects stored_project \(projectAliasJoin) WHERE stored_project.id=?
+    """
+    private static let assignedProject = "COALESCE(sm.project_id,pp.manual_id,pp.automatic_id)"
     static let insightJoin = """
     FROM usage_events u
     LEFT JOIN project_sources ps ON ps.tool=u.tool AND ps.src_key=u.src_key
     LEFT JOIN project_paths pp ON pp.path=ps.path
     LEFT JOIN project_sessions sm ON sm.tool=u.tool AND sm.session_id=u.session_id
+    LEFT JOIN projects stored_project
+      ON stored_project.id=\(assignedProject) AND stored_project.id GLOB 'directory:/*'
+    \(projectAliasJoin)
     """
-    static let resolvedProject = "COALESCE(sm.project_id,pp.manual_id,pp.automatic_id,'unassigned')"
+    static let resolvedProject = "COALESCE(git_project.id,\(assignedProject),'unassigned')"
+
+    public func canonicalProjectID(_ id: String) throws -> String {
+        guard id.hasPrefix("directory:/") else { return id }
+        return try conn.queryOne(Self.projectAliasLookup, [id])?.stringOrNil("id") ?? id
+    }
     static let insightAggregate = """
     COALESCE(SUM(u.input),0) input,COALESCE(SUM(u.output),0) output,
     COALESCE(SUM(u.cache_read),0) cache_read,COALESCE(SUM(u.cache_write),0) cache_write,
@@ -108,7 +129,15 @@ extension UsageStore {
         } else if excluded { terms.append("0") }
         if let model = query.model { terms.append("u.model=?"); args.append(model) }
         if let tool = query.tool { terms.append("u.tool=?"); args.append(tool) }
-        if let project = query.projectID { terms.append("\(Self.resolvedProject)=?"); args.append(project) }
+        if let project = query.projectID {
+            if project.hasPrefix("directory:/") {
+                terms.append("\(Self.resolvedProject)=COALESCE((\(Self.projectAliasLookup)),?)")
+                args += [project, project]
+            } else {
+                terms.append("\(Self.resolvedProject)=?")
+                args.append(project)
+            }
+        }
         return (terms.isEmpty ? "1" : terms.joined(separator: " AND "), args)
     }
     public func usageTotals(_ query: UsageQuery) throws -> UsageTotals {
@@ -247,7 +276,10 @@ public struct ProjectIdentity: Sendable, Identifiable {
 }
 extension UsageStore {
     public func projectRegistry() throws -> [ProjectIdentity] {
-        try conn.query("SELECT id,name FROM projects ORDER BY name,id").map{ProjectIdentity(id:$0.string("id"),name:$0.string("name"))}
+        try conn.query("""
+        SELECT stored_project.id,stored_project.name FROM projects stored_project \(Self.projectAliasJoin)
+        WHERE git_project.id IS NULL ORDER BY stored_project.name,stored_project.id
+        """).map { ProjectIdentity(id: $0.string("id"), name: $0.string("name")) }
     }
     public func createProject(id:String,name:String) throws {
         let name=name.trimmingCharacters(in:.whitespacesAndNewlines)

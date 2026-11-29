@@ -150,9 +150,8 @@ struct ProjectsView: View {
             }
         }
         .onChange(of: model.busy) { _, busy in
-            if !busy, let id = model.query.projectID,
-               let project = model.projects.first(where: { $0.id == id }) {
-                if selected?.id != id { rename = project.name }
+            if !busy, model.query.projectID != nil, let project = model.projects.first {
+                if selected?.id != project.id { rename = project.name }
                 selected = project
             } else if !busy, model.query.projectID == nil {
                 selected = nil

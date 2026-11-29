@@ -100,8 +100,11 @@ final class InsightsModel: NSObject, ObservableObject {
                 } else {
                     let loadedRegistry=try store.projectRegistry()
                     var results=try store.projectSummaries(query,search:search,offset:offset)
-                    if results.isEmpty,let id=query.projectID,let project=loadedRegistry.first(where:{$0.id==id}) {
-                        results=[ProjectSummary(id:project.id,name:project.name,totals:UsageTotals(),lastActivity:nil)]
+                    if results.isEmpty, let id = query.projectID {
+                        let canonicalID = try store.canonicalProjectID(id)
+                        if let project = loadedRegistry.first(where: { $0.id == canonicalID }) {
+                            results = [ProjectSummary(id: project.id, name: project.name, totals: UsageTotals(), lastActivity: nil)]
+                        }
                     }
                     registry=loadedRegistry; projects=results
                 }

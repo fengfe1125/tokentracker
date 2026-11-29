@@ -43,7 +43,9 @@ public struct ConsumptionExplanation: Codable, Sendable {
 extension UsageStore {
     public func budgets() throws -> [BudgetRule] {
         try conn.query("SELECT payload FROM budgets ORDER BY id").map {
-            try JSONDecoder().decode(BudgetRule.self,from:Data($0.string("payload").utf8))
+            var rule = try JSONDecoder().decode(BudgetRule.self, from: Data($0.string("payload").utf8))
+            rule.projectID = try rule.projectID.map(canonicalProjectID)
+            return rule
         }
     }
     public func saveBudget(_ budget: BudgetRule) throws {
