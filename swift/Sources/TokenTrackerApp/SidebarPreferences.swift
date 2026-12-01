@@ -18,7 +18,7 @@ enum SidebarNavigationItem: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: L10n.text("概览")
-        case .usage: L10n.text("用量")
+        case .usage: L10n.text("项目")
         case .ports: L10n.text("端口")
         case .activity: L10n.text("活动")
         case .reports: L10n.text("报告")

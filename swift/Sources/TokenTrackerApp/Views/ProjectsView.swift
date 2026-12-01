@@ -107,7 +107,7 @@ struct ProjectsView: View {
             .padding(.bottom, Metrics.pagePadding)
             .padding(.top, 10)
         }
-        .pageChrome(title: selected.map(projectDisplayName) ?? L10n.text("项目"),
+        .pageChrome(title: selected.map(projectDisplayName) ?? L10n.text("用量"),
                     subtitle: [selected.map(projectDisplayName), model.backfillProgress]
                         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
                     leading: {

@@ -176,10 +176,10 @@ struct RootView: View {
                     // 固定在范围栏右侧：切 项目 / 会话 / 模型 时不会随右侧搜索框增减而左右乱跳
                     PageActionDivider()
                     SegmentedPillPicker(
-                        accessibilityTitle: L10n.text("用量"),
+                        accessibilityTitle: L10n.text("项目"),
                         selection: $state.usageTab,
                         options: [
-                            SegmentedOption(value: UsageTab.projects, title: L10n.text("项目")),
+                            SegmentedOption(value: UsageTab.projects, title: L10n.text("用量")),
                             SegmentedOption(value: UsageTab.sessions, title: L10n.text("会话")),
                             SegmentedOption(value: UsageTab.models, title: L10n.text("模型")),
                         ]
