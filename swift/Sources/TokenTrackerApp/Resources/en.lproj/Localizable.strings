@@ -1171,3 +1171,9 @@
 "输入侧" = "Input side";
 "缓存命中 {0}" = "Cache hit {0}";
 "出现 ≥ 2 个活跃日后自动切回趋势柱图" = "Switches to bar chart at 2+ active days";
+
+/* Menu bar today heat strip */
+"今日暂无活跃" = "No activity today";
+"{0}时峰值 · 活跃 {1}h" = "{0}h peak · {1}h active";
+"无用量" = "No usage";
+"未到" = "Upcoming";

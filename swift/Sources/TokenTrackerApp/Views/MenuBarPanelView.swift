@@ -100,28 +100,104 @@ struct MenuBarPanelView: View {
     // ------------------------------------------------------------ 今日 ----
 
     private var today: some View {
-        HStack(alignment: .bottom, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.text("今日 Token"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(state.today.map { UIFormat.compact($0.tokens, yi: yi) } ?? "—")
-                    .font(.system(size: 28, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Text(costLine)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+        let shares = TodayHeatStripModel.toolShares(from: state.todayByTool)
+        let summary = TodayHeatStripModel.summary(hours: state.todayHours)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.text("今日 Token"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(state.today.map { UIFormat.compact($0.tokens, yi: yi) } ?? "—")
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(costLine)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .layoutPriority(1)
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 5) {
+                    todaySummaryPill(summary: summary)
+                    if !shares.isEmpty {
+                        todayToolBreakdown(shares)
+                    }
+                }
+                .padding(.top, 2)
             }
-            Spacer(minLength: 8)
-            HourBars(hours: state.todayHours)
-                .frame(width: 132, height: 40)
-                .help(L10n.text("今日按小时"))
+            TodayHeatStrip(hours: state.todayHours, yi: yi)
         }
         .padding(.horizontal, 14)
         .padding(.top, 14)
-        .padding(.bottom, 12)
+        .padding(.bottom, 10)
+    }
+
+    private func todaySummaryPill(summary: (maxVal: Double, peakHour: Int?, activeCount: Int)) -> some View {
+        Group {
+            if let peak = summary.peakHour, summary.activeCount > 0 {
+                let peakHourText = String(format: "%02d", peak)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.brand)
+                        .frame(width: 5, height: 5)
+                    Text(L10n.text("\(peakHourText)时峰值 · 活跃 \(summary.activeCount)h"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Color.brand)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.brand.opacity(0.14), in: Capsule())
+            } else {
+                Text(L10n.text("今日暂无活跃"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+        }
+    }
+
+    private func todayToolBreakdown(_ shares: [TodayHeatStripModel.ToolShare]) -> some View {
+        HStack(spacing: 6) {
+            if shares.count <= 2 {
+                ForEach(shares) { tool in
+                    toolShareLabel(tool)
+                }
+            } else if let top = shares.first {
+                toolShareLabel(top)
+                HStack(spacing: 2.5) {
+                    ForEach(shares.dropFirst().prefix(3)) { tool in
+                        Circle()
+                            .fill(toolColor(tool.id))
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                    Text(verbatim: "+\(shares.count - 1)")
+                        .font(.system(size: 10))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .lineLimit(1)
+    }
+
+    private func toolShareLabel(_ tool: TodayHeatStripModel.ToolShare) -> some View {
+        HStack(spacing: 3.5) {
+            Circle()
+                .fill(toolColor(tool.id))
+                .frame(width: 5.5, height: 5.5)
+            Text(verbatim: "\(tool.name) \(tool.percent)%")
+                .font(.system(size: 10))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var costLine: String {
@@ -410,26 +486,236 @@ private struct QuotaSummaryCard: View {
     }
 }
 
-/// 今日 24 小时迷你柱：当前小时高亮，未到的小时只画底线。
-private struct HourBars: View {
+/// 24 小时热力胶囊条的数据归约与悬停文案格式化（抽离纯计算以便单测）。
+enum TodayHeatStripModel {
+    struct ToolShare: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let percent: Int
+    }
+
+    struct HoverReadout: Equatable {
+        let range: String
+        let detail: String
+        let isActive: Bool
+    }
+
+    static func normalizedHours(_ hours: [Double]) -> [Double] {
+        (0..<24).map { idx in
+            guard idx < hours.count else { return 0 }
+            let val = hours[idx]
+            return val.isFinite && val > 0 ? val : 0
+        }
+    }
+
+    static func summary(hours: [Double]) -> (maxVal: Double, peakHour: Int?, activeCount: Int) {
+        let normalized = normalizedHours(hours)
+        var maxVal: Double = 0
+        var peakHour: Int?
+        var activeCount = 0
+        for (hour, value) in normalized.enumerated() where value > 0 {
+            activeCount += 1
+            if value > maxVal {
+                maxVal = value
+                peakHour = hour
+            }
+        }
+        return (maxVal, peakHour, activeCount)
+    }
+
+    static func toolShares(from byTool: [String: Int64]) -> [ToolShare] {
+        let positive = byTool.filter { $0.value > 0 }
+            .sorted { lhs, rhs in
+                lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
+            }
+        let total = positive.reduce(Int64(0)) { $0 + $1.value }
+        guard total > 0 else { return [] }
+
+        let exact = positive.map { Double($0.value) / Double(total) * 100.0 }
+        var floors = exact.map { Int(floor($0)) }
+        var remainder = 100 - floors.reduce(0, +)
+        let ranked = exact.enumerated()
+            .sorted { ($0.element - floor($0.element)) > ($1.element - floor($1.element)) }
+        for item in ranked where remainder > 0 {
+            floors[item.offset] += 1
+            remainder -= 1
+        }
+        return positive.enumerated().map { idx, item in
+            ToolShare(id: item.key, name: toolDisplayName(item.key), percent: floors[idx])
+        }
+    }
+
+    static func intensityLevel(value: Double, maxValue: Double) -> Int {
+        guard value > 0, maxValue > 0 else { return 0 }
+        let ratio = value / maxValue
+        if ratio < 0.18 { return 1 }
+        if ratio < 0.42 { return 2 }
+        if ratio < 0.72 { return 3 }
+        return 4
+    }
+
+    static func hoveredHourIndex(x: CGFloat, width: CGFloat) -> Int {
+        guard width > 0 else { return 0 }
+        let raw = Int(floor((x / width) * 24))
+        return min(23, max(0, raw))
+    }
+
+    static func hoverReadout(hour: Int, value: Double, currentHour: Int, yi: Bool) -> HoverReadout {
+        let clampedHour = min(23, max(0, hour))
+        let range = String(format: "%02d:00–%02d:00", clampedHour, clampedHour + 1)
+        if clampedHour > currentHour {
+            return HoverReadout(range: range, detail: L10n.text("未到"), isActive: false)
+        }
+        if value > 0 {
+            let formatted = UIFormat.compact(Int64(value.rounded()), yi: yi)
+            return HoverReadout(range: range, detail: L10n.text("\(formatted) Token"), isActive: true)
+        }
+        return HoverReadout(range: range, detail: L10n.text("无用量"), isActive: false)
+    }
+}
+
+/// 今日全宽 24 小时热力胶囊条：单小时活跃也能清晰呈现，鼠标划过即时显示时段与 Token 用量。
+private struct TodayHeatStrip: View {
     let hours: [Double]
+    let yi: Bool
+
+    @State private var hoveredHour: Int?
 
     var body: some View {
-        let top = max(hours.max() ?? 0, 1)
-        let current = Calendar.current.component(.hour, from: Date())
-        GeometryReader { geo in
-            HStack(alignment: .bottom, spacing: 1.5) {
-                ForEach(Array(hours.enumerated()), id: \.offset) { hour, value in
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(hour == current ? Color.brand
-                              : hour > current ? Color.primary.opacity(0.08)
-                              : Color.brand.opacity(0.45))
-                        .frame(height: max(2, geo.size.height * value / top))
+        let normalized = TodayHeatStripModel.normalizedHours(hours)
+        let maxValue = normalized.max() ?? 0
+        let currentHour = Calendar.current.component(.hour, from: Date())
+
+        VStack(alignment: .leading, spacing: 3) {
+            GeometryReader { geo in
+                HStack(alignment: .bottom, spacing: 2.5) {
+                    ForEach(0..<24, id: \.self) { hour in
+                        heatColumn(
+                            hour: hour,
+                            value: normalized[hour],
+                            maxValue: maxValue,
+                            isCurrent: hour == currentHour,
+                            isFuture: hour > currentHour,
+                            isHovered: hoveredHour == hour
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    switch phase {
+                    case .active(let location):
+                        let next = TodayHeatStripModel.hoveredHourIndex(x: location.x, width: geo.size.width)
+                        if hoveredHour != next {
+                            hoveredHour = next
+                        }
+                    case .ended:
+                        hoveredHour = nil
+                    }
                 }
             }
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            .frame(height: 20)
+            .animation(.easeOut(duration: 0.1), value: hoveredHour)
+            .onDisappear { hoveredHour = nil }
+
+            bottomScaleOrReadout(hours: normalized, currentHour: currentHour)
+                .frame(height: 15)
         }
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.text("今日按小时"))
+    }
+
+    private func heatColumn(
+        hour: Int,
+        value: Double,
+        maxValue: Double,
+        isCurrent: Bool,
+        isFuture: Bool,
+        isHovered: Bool
+    ) -> some View {
+        let level = TodayHeatStripModel.intensityLevel(value: value, maxValue: maxValue)
+        let shape = RoundedRectangle(cornerRadius: 3, style: .continuous)
+        let cellColor = cellFillColor(level: level, isFuture: isFuture)
+        let hoverBorderColor: Color = (level > 0 || isCurrent)
+            ? Color.brand
+            : Color.primary.opacity(0.45)
+
+        return VStack(spacing: 2) {
+            Circle()
+                .fill(isCurrent ? Color.brand : Color.clear)
+                .frame(width: 4, height: 4)
+            shape
+                .fill(cellColor)
+                .frame(height: 11)
+                .overlay {
+                    if isFuture {
+                        shape.strokeBorder(
+                            Color.primary.opacity(0.18),
+                            style: StrokeStyle(lineWidth: 0.75, dash: [2, 1.5])
+                        )
+                    } else if isHovered {
+                        shape.strokeBorder(hoverBorderColor, lineWidth: 1.5)
+                    } else if isCurrent {
+                        shape.strokeBorder(Color.brand, lineWidth: 1.25)
+                    }
+                }
+                .shadow(color: level == 4 ? Color.brand.opacity(0.28) : .clear, radius: 3, x: 0, y: 0)
+                .scaleEffect(y: isHovered ? 1.18 : 1.0, anchor: .bottom)
+        }
+    }
+
+    private func cellFillColor(level: Int, isFuture: Bool) -> Color {
+        if isFuture { return .clear }
+        switch level {
+        case 1: return Color.brand.opacity(0.22)
+        case 2: return Color.brand.opacity(0.38)
+        case 3: return Color.brand.opacity(0.62)
+        case 4: return Color.brand
+        default: return Color.primary.opacity(0.09)
+        }
+    }
+
+    @ViewBuilder
+    private func bottomScaleOrReadout(hours: [Double], currentHour: Int) -> some View {
+        if let hour = hoveredHour {
+            let readout = TodayHeatStripModel.hoverReadout(
+                hour: hour,
+                value: hours[hour],
+                currentHour: currentHour,
+                yi: yi
+            )
+            HStack(spacing: 4) {
+                Spacer(minLength: 0)
+                Text(verbatim: readout.range)
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Text(verbatim: "·")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Text(readout.detail)
+                    .font(.system(size: 10, weight: readout.isActive ? .semibold : .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(readout.isActive ? Color.brand : .secondary)
+                Spacer(minLength: 0)
+            }
+            .lineLimit(1)
+        } else {
+            HStack(spacing: 0) {
+                Text(verbatim: "00")
+                Spacer(minLength: 0)
+                Text(verbatim: "06")
+                Spacer(minLength: 0)
+                Text(verbatim: "12")
+                Spacer(minLength: 0)
+                Text(verbatim: "18")
+                Spacer(minLength: 0)
+                Text(verbatim: "24")
+            }
+            .font(.system(size: 9.5))
+            .monospacedDigit()
+            .foregroundStyle(.tertiary)
+        }
     }
 }
 
