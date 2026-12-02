@@ -130,9 +130,17 @@ private struct HeatmapChartPanel: View {
             VStack(alignment: .leading, spacing: 2) {
                 switch chart.style {
                 case .hourly:
-                    Text(L10n.text("每格 1 小时，浅色格为尚未到来的时段，灰格为无已记录用量；含输入、输出与缓存 Token。"))
+                    if chart.end <= chart.today {
+                        Text(L10n.text("每格 1 小时，灰格为无已记录用量；含输入、输出与缓存 Token。"))
+                    } else {
+                        Text(L10n.text("每格 1 小时，浅色格为尚未到来的时段，灰格为无已记录用量；含输入、输出与缓存 Token。"))
+                    }
                 case .monthCalendar:
-                    Text(L10n.text("每格 1 天，浅色格为本月尚未到来的日期，灰格为无已记录用量；含输入、输出与缓存 Token。"))
+                    if chart.end <= chart.today {
+                        Text(L10n.text("每格 1 天，灰格为无已记录用量；含输入、输出与缓存 Token。"))
+                    } else {
+                        Text(L10n.text("每格 1 天，浅色格为本月尚未到来的日期，灰格为无已记录用量；含输入、输出与缓存 Token。"))
+                    }
                 case .yearly:
                     Text(L10n.text("每格 1 天，范围前的日期以淡色显示，灰格为无已记录用量；含输入、输出与缓存 Token。"))
                 }

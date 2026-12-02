@@ -50,6 +50,8 @@
 "上传失败：{0}" = "Upload failed: {0}";
 "上传成功（{0} 字节）" = "Uploaded ({0} bytes)";
 "上传记录" = "Upload history";
+"上七天" = "Prev 7 days";
+"上个月" = "Last month";
 "上次成功：{0}" = "Last success: {0}";
 "上次成功：从未" = "Last success: Never";
 "上次错误：{0}" = "Last error: {0}";
@@ -276,7 +278,6 @@
 "暂无矩阵数据" = "No matrix data";
 "暂无符合条件的活动" = "No matching activity";
 "更新于 " = "Updated ";
-"最近 7 天" = "Last 7 days";
 "最近 Tool / Skill 活动" = "Recent Tool / Skill activity";
 "最近 {0}" = "Last used {0}";
 "最近 {0} 个会话（查询上限）" = "Latest {0} sessions (query limit)";
@@ -444,7 +445,7 @@
 "输出 {0} · " = "Output {0} · ";
 "达到 80%、90%、100% 时提示；费用预算含估算，非订阅账单。" = "Alerts at 80%, 90%, and 100%. Cost budgets include estimates, not subscription charges.";
 "过期" = "Stale";
-"近 7 天" = "Last 7 days";
+"近七天" = "Last 7 days";
 "还没有上传记录" = "No upload history yet";
 "还没有保存的账号。先在 Codex 登录，再点上面的按钮把当前登录存进来。" = "No saved accounts. Sign in to Codex, then save the current account using the button above.";
 "这个会话刚活动过。Codex 不允许恢复仍在运行的会话" = "This session was recently active. Codex cannot resume a session that is still running";
@@ -758,7 +759,9 @@
 "活跃小时" = "Active hours";
 "峰值小时" = "Peak hour";
 "每格 1 小时，浅色格为尚未到来的时段，灰格为无已记录用量；含输入、输出与缓存 Token。" = "Each cell is 1 hour; pale cells are hours still to come and gray cells have no recorded usage. Includes input, output and cache tokens.";
+"每格 1 小时，灰格为无已记录用量；含输入、输出与缓存 Token。" = "Each cell is 1 hour; gray cells have no recorded usage. Includes input, output and cache tokens.";
 "每格 1 天，浅色格为本月尚未到来的日期，灰格为无已记录用量；含输入、输出与缓存 Token。" = "Each cell is 1 day; pale cells are remaining days this month and gray cells have no recorded usage. Includes input, output and cache tokens.";
+"每格 1 天，灰格为无已记录用量；含输入、输出与缓存 Token。" = "Each cell is 1 day; gray cells have no recorded usage. Includes input, output and cache tokens.";
 "每格 1 天，范围前的日期以淡色显示，灰格为无已记录用量；含输入、输出与缓存 Token。" = "Each cell is 1 day; days before the range are faded and gray cells have no recorded usage. Includes input, output and cache tokens.";
 "周一" = "Mon";
 "周二" = "Tue";

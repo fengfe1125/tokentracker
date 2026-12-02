@@ -143,4 +143,41 @@ final class UsageHeatmapModelTests: XCTestCase {
         await refresh()
         XCTAssertNotEqual(model.chart?.id, monthID)
     }
+
+    func testPrevWeekFetchesHoursAndWeekPrewarmsLastMonth() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("usage.db").path
+        let writer = try UsageStore(path: path)
+        let cal = Calendar.current
+        let now = Date()
+        let today = cal.startOfDay(for: now)
+        let prevWeekDay = cal.date(byAdding: .day, value: -8, to: today)!.addingTimeInterval(3600)
+        let lastMonthDay = cal.date(byAdding: .day, value: -1, to: cal.dateInterval(of: .month, for: today)!.start)!.addingTimeInterval(3600)
+        try writer.putEvent(tool: "codex", srcKey: "pw", ts: Int64(prevWeekDay.timeIntervalSince1970 * 1000), input: 42)
+        try writer.putEvent(tool: "claude", srcKey: "lm", ts: Int64(lastMonthDay.timeIntervalSince1970 * 1000), input: 100)
+
+        let model = UsageHeatmapModel(path: path)
+        func refresh() async {
+            let done = expectation(description: "heatmap loaded")
+            let sub = model.$loading.dropFirst().filter { !$0 }.prefix(1).sink { _ in done.fulfill() }
+            model.refresh()
+            await fulfillment(of: [done], timeout: 5)
+            sub.cancel()
+        }
+
+        // Loading "week" prewarms "lastMonth" on main cache
+        model.request = HeatmapRequest(range: "week")
+        await refresh()
+        XCTAssertTrue(model.applyCachedIfAvailable(for: HeatmapRequest(range: "lastMonth")))
+        XCTAssertEqual(model.chart?.style, .monthCalendar)
+        XCTAssertGreaterThanOrEqual(model.chart?.totalTokens ?? 0, 100)
+
+        // Switching to "prevWeek" fetches hourly rows from SQLite
+        model.request = HeatmapRequest(range: "prevWeek")
+        await refresh()
+        XCTAssertEqual(model.chart?.unit, .hour)
+        XCTAssertEqual(model.chart?.totalTokens, 42)
+        XCTAssertEqual(model.chart?.activeHours, 1)
+    }
 }

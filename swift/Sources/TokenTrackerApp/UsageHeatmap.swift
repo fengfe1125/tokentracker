@@ -116,7 +116,13 @@ struct UsageHeatmap: Sendable {
         switch range {
         case "day": return (today, tomorrow)
         case "week": return (calendar.date(byAdding: .day, value: -6, to: today)!, tomorrow)
+        case "prevWeek":
+            let weekStart = calendar.date(byAdding: .day, value: -6, to: today)!
+            return (calendar.date(byAdding: .day, value: -13, to: today)!, weekStart)
         case "month": return (calendar.dateInterval(of: .month, for: today)!.start, tomorrow)
+        case "lastMonth":
+            let monthStart = calendar.dateInterval(of: .month, for: today)!.start
+            return (calendar.date(byAdding: .month, value: -1, to: monthStart)!, monthStart)
         default: return (min(dataset.days.keys.min() ?? today, today), tomorrow)
         }
     }
@@ -129,13 +135,13 @@ struct UsageHeatmap: Sendable {
                   hours: [], now: now, calendar: calendar)
     }
 
-    /// Today and last 7 days use hour cells; this month uses a monthly calendar grid; all history uses the annual day grid.
+    /// Today and 7-day ranges use hour cells; month ranges use a monthly calendar grid; all history uses the annual day grid.
     init(dataset: HeatmapDataset, request: HeatmapRequest, hours: [UsageStore.DailyRow] = [],
          now: Date = Date(), calendar: Calendar = .current) {
         let (lower, upper) = Self.bounds(request.range, dataset: dataset, now: now, calendar: calendar)
         let style: Style = switch request.range {
         case "all": .yearly
-        case "month": .monthCalendar
+        case "month", "lastMonth": .monthCalendar
         default: .hourly
         }
         self.init(dataset: dataset, style: style,

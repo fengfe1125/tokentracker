@@ -72,12 +72,11 @@ struct ActivityDetailView: View {
     private var filters: some View {
         HStack(spacing: 7) {
             Picker(L10n.text("范围"), selection: $range) {
-                Text(L10n.text("今天")).tag("day")
-                Text(L10n.text("最近 7 天")).tag("week")
-                Text(L10n.text("本月")).tag("month")
-                Text(L10n.text("全部")).tag("all")
+                ForEach(ScopeRange.options, id: \.key) { option in
+                    Text(L10n.text(option.title)).tag(option.key)
+                }
             }
-            .labelsHidden().frame(width: 92)
+            .labelsHidden().frame(width: 96)
             Picker("Agent", selection: $agent) {
                 Text(L10n.text("全部 Agent")).tag(String?.none)
                 ForEach(ScannerRegistry.all, id: \.self) { name in

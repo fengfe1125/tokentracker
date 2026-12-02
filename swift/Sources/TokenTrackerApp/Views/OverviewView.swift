@@ -104,7 +104,7 @@ struct OverviewView: View {
     private var displayedRange: String { state.loadedRange ?? state.range }
 
     private var rangeLabel: String {
-        ["day": L10n.text("今天"), "week": L10n.text("近 7 天"), "month": L10n.text("本月"), "all": L10n.text("全部")][displayedRange] ?? displayedRange
+        ScopeRange.title(for: displayedRange)
     }
 
     // -------------------------------------------------------- 配额条 ----

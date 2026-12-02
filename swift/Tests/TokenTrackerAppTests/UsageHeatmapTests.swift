@@ -260,4 +260,46 @@ final class UsageHeatmapTests: XCTestCase {
         XCTAssertEqual(week.activeDays, 1)
         XCTAssertEqual(week.hourlyExcludedTokens, 280, "Day-only rows are reported, not spread across hours")
     }
+
+    func testPrevWeekAndLastMonthHeatmapsHaveNoFuturePlaceholders() {
+        func row(_ day: String, _ tokens: Int64) -> UsageStore.DailyRow {
+            var stats = UsageStore.ToolStats(); stats.tokens = tokens; stats.input = tokens
+            return UsageStore.DailyRow(tool: "codex", day: day, stats: stats)
+        }
+        func hour(_ month: Int, _ day: Int, _ hour: Int, _ tokens: Int64) -> UsageStore.DailyRow {
+            let start = calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!
+            var stats = UsageStore.ToolStats(); stats.tokens = tokens; stats.input = tokens
+            return UsageStore.DailyRow(tool: "codex", day: String(Int64(start.timeIntervalSince1970 * 1000)), stats: stats)
+        }
+        // Now is Dec 2, 2026 12:00:
+        // week = Nov 26..Dec 2, prevWeek = Nov 19..Nov 25, lastMonth = Nov 1..Nov 30
+        let now = date(2026, 12, 2)
+        let data = HeatmapDataset(
+            rows: [row("2026-11-10", 50), row("2026-11-20", 120), row("2026-11-26", 300), row("2026-12-01", 400)],
+            calendar: calendar
+        )
+        let hours = [hour(11, 20, 14, 120), hour(11, 26, 9, 300)]
+
+        let prevWeek = UsageHeatmap(dataset: data, request: HeatmapRequest(range: "prevWeek"), hours: hours, now: now, calendar: calendar)
+        XCTAssertEqual(prevWeek.unit, .hour)
+        XCTAssertEqual(prevWeek.style, .hourly)
+        XCTAssertEqual(prevWeek.rowDays.count, 7)
+        XCTAssertEqual(prevWeek.rangeDays, 7)
+        XCTAssertEqual(prevWeek.elapsedHours, 168)
+        XCTAssertEqual(prevWeek.cells.compactMap { $0 }.count, 168)
+        XCTAssertEqual(prevWeek.totalTokens, 120)
+        XCTAssertEqual(prevWeek.activeHours, 1)
+        XCTAssertTrue(prevWeek.end <= prevWeek.today)
+
+        let lastMonth = UsageHeatmap(dataset: data, request: HeatmapRequest(range: "lastMonth"), now: now, calendar: calendar)
+        XCTAssertEqual(lastMonth.unit, .day)
+        XCTAssertEqual(lastMonth.style, .monthCalendar)
+        XCTAssertEqual(lastMonth.monthDaysCount, 30)
+        XCTAssertEqual(lastMonth.rangeDays, 30)
+        XCTAssertEqual(lastMonth.cells.compactMap { $0 }.count, 30, "All 30 days of Nov are elapsed")
+        XCTAssertEqual(lastMonth.totalTokens, 470)
+        XCTAssertEqual(lastMonth.activeDays, 3)
+        XCTAssertTrue(lastMonth.end <= lastMonth.today)
+        XCTAssertFalse(lastMonth.cells.compactMap { $0 }.contains { $0.date == lastMonth.today })
+    }
 }

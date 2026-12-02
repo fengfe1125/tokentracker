@@ -246,4 +246,77 @@ final class InsightsTests: XCTestCase {
         XCTAssertEqual(try store.usageTotals(UsageQuery()).tokens,77)
         XCTAssertTrue(try store.budgets().isEmpty)
     }
+
+    func testPrevWeekAndLastMonthBoundsMatchAcrossUsageStoreAndUsageQuery() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        let tz = TimeZone.current
+        calendar.timeZone = tz
+        calendar.firstWeekday = 2
+
+        // Case 1: 2026-12-02 14:30 -> week starts Nov 26, prevWeek is [Nov 19, Nov 26), lastMonth is [Nov 1, Dec 1)
+        let dec2 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 14, minute: 30))!
+        let store = try UsageStore(path: ":memory:")
+        store.nowMs = { Int64(dec2.timeIntervalSince1970 * 1000) }
+
+        func ms(_ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ min: Int = 0) -> Int64 {
+            Int64(calendar.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min))!.timeIntervalSince1970 * 1000)
+        }
+
+        let prevBounds = store.rangeBounds("prevWeek", calendar: calendar)
+        XCTAssertEqual(prevBounds.0, ms(2026, 11, 19))
+        XCTAssertEqual(prevBounds.1, ms(2026, 11, 26))
+        XCTAssertEqual(store.rangeBounds("week", calendar: calendar).0, prevBounds.1)
+
+        let lastMonthBounds = store.rangeBounds("lastMonth", calendar: calendar)
+        XCTAssertEqual(lastMonthBounds.0, ms(2026, 11, 1))
+        XCTAssertEqual(lastMonthBounds.1, ms(2026, 12, 1))
+        XCTAssertEqual(store.rangeBounds("month", calendar: calendar).0, lastMonthBounds.1)
+
+        let prevQuery = UsageQuery.period("prevWeek", now: dec2, timeZone: tz)
+        XCTAssertEqual(prevQuery.start, prevBounds.0)
+        XCTAssertEqual(prevQuery.end, prevBounds.1)
+        let lastMonthQuery = UsageQuery.period("lastMonth", now: dec2, timeZone: tz)
+        XCTAssertEqual(lastMonthQuery.start, lastMonthBounds.0)
+        XCTAssertEqual(lastMonthQuery.end, lastMonthBounds.1)
+
+        // Verify exact [lo, hi) filtering in both UsageStore and InsightsStore (no boundary leakage)
+        try store.putEvent(tool: "claude", srcKey: "oct31-late", sessionID: "oct31", ts: ms(2026, 10, 31, 23, 59), input: 1)
+        try store.putEvent(tool: "claude", srcKey: "nov1-start", sessionID: "nov1", ts: ms(2026, 11, 1, 0, 0), input: 10)
+        try store.putEvent(tool: "claude", srcKey: "nov18-late", sessionID: "nov18", ts: ms(2026, 11, 18, 23, 59), input: 20)
+        try store.putEvent(tool: "claude", srcKey: "nov19-start", sessionID: "nov19", ts: ms(2026, 11, 19, 0, 0), input: 30)
+        try store.putEvent(tool: "claude", srcKey: "nov25-late", sessionID: "nov25", ts: ms(2026, 11, 25, 23, 59), input: 40)
+        try store.putEvent(tool: "claude", srcKey: "nov26-start", sessionID: "nov26", ts: ms(2026, 11, 26, 0, 0), input: 50)
+        try store.putEvent(tool: "claude", srcKey: "dec1-start", sessionID: "dec1", ts: ms(2026, 12, 1, 0, 0), input: 60)
+
+        try store.recordActivity(agent: "claude", srcKey: "act-nov19", rawName: "Read", startedAt: ms(2026, 11, 19, 0, 0))
+        try store.recordActivity(agent: "claude", srcKey: "act-nov26", rawName: "Read", startedAt: ms(2026, 11, 26, 0, 0))
+        try store.recordActivity(agent: "claude", srcKey: "act-nov1", rawName: "Bash", startedAt: ms(2026, 11, 1, 0, 0))
+        try store.recordActivity(agent: "claude", srcKey: "act-dec1", rawName: "Bash", startedAt: ms(2026, 12, 1, 0, 0))
+
+        XCTAssertEqual(try store.usageTotals(prevQuery).tokens, 70)
+        XCTAssertEqual(try store.usageTotals(lastMonthQuery).tokens, 150)
+
+        XCTAssertEqual(try store.stats(rangeKey: "prevWeek").total.tokens, 70)
+        XCTAssertEqual(try store.stats(rangeKey: "lastMonth").total.tokens, 150)
+        XCTAssertEqual(try store.activitySummary(rangeKey: "prevWeek").first?.calls, 1)
+        XCTAssertEqual(try store.activitySummary(rangeKey: "lastMonth").reduce(0) { $0 + $1.calls }, 3)
+        XCTAssertEqual(try store.sessions(rangeKey: "prevWeek", includeMetadata: false).map(\.sessionID), ["nov25", "nov19"])
+        XCTAssertEqual(try store.sessions(rangeKey: "lastMonth", includeMetadata: false).map(\.sessionID),
+                       ["nov26", "nov25", "nov19", "nov18", "nov1"])
+
+        // Case 2: Cross-year (Jan 5 -> Dec of previous year) and leap year (Mar 10, 2024 -> Feb 2024)
+        let jan5 = calendar.date(from: DateComponents(year: 2026, month: 1, day: 5, hour: 10))!
+        store.nowMs = { Int64(jan5.timeIntervalSince1970 * 1000) }
+        let decBounds = store.rangeBounds("lastMonth", calendar: calendar)
+        XCTAssertEqual(decBounds.0, ms(2025, 12, 1))
+        XCTAssertEqual(decBounds.1, ms(2026, 1, 1))
+        XCTAssertEqual(UsageQuery.period("lastMonth", now: jan5, timeZone: tz).start, decBounds.0)
+        XCTAssertEqual(UsageQuery.period("lastMonth", now: jan5, timeZone: tz).end, decBounds.1)
+
+        let mar10 = calendar.date(from: DateComponents(year: 2024, month: 3, day: 10, hour: 10))!
+        store.nowMs = { Int64(mar10.timeIntervalSince1970 * 1000) }
+        let febBounds = store.rangeBounds("lastMonth", calendar: calendar)
+        XCTAssertEqual(febBounds.0, ms(2024, 2, 1))
+        XCTAssertEqual(febBounds.1, ms(2024, 3, 1))
+    }
 }

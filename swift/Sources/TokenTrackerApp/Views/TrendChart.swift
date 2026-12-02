@@ -100,26 +100,38 @@ enum TodayTrendBuilder {
     }
 }
 
-/// 跨天周期趋势（近 7 天 / 本月 / 全部 / 项目趋势）的纯数据整理与单日判定（无 UI 依赖，便于单元测试）。
+/// 跨天周期趋势（近 7 天 / 上 7 天 / 本月 / 上个月 / 全部 / 项目趋势）的纯数据整理与单日判定（无 UI 依赖，便于单元测试）。
 enum PeriodTrendBuilder {
-    /// 按范围补齐连续自然日槽位（"week" 为近 7 天，"month" 为本月 1 日至今天）；其他范围保持原样。
+    /// 按范围补齐连续自然日槽位（"week" 为近 7 天，"prevWeek" 为上 7 天，"month" 为本月 1 日至今天，"lastMonth" 为上个月全月）；其他范围保持原样。
     static func calendarDaySlots(from points: [TrendPoint],
                                  rangeKey: String,
                                  now: Date = Date(),
                                  calendar: Calendar = .current) -> [TrendPoint] {
         let today = calendar.startOfDay(for: now)
         let start: Date?
+        let end: Date?
         switch rangeKey {
         case "week":
             start = calendar.date(byAdding: .day, value: -6, to: today)
+            end = today
+        case "prevWeek":
+            start = calendar.date(byAdding: .day, value: -13, to: today)
+            end = calendar.date(byAdding: .day, value: -7, to: today)
         case "month":
             var comps = calendar.dateComponents([.year, .month], from: today)
             comps.day = 1
             start = calendar.date(from: comps)
+            end = today
+        case "lastMonth":
+            var comps = calendar.dateComponents([.year, .month], from: today)
+            comps.day = 1
+            let thisMonthStart = calendar.date(from: comps)
+            start = thisMonthStart.flatMap { calendar.date(byAdding: .month, value: -1, to: $0) }
+            end = thisMonthStart.flatMap { calendar.date(byAdding: .day, value: -1, to: $0) }
         default:
             return points
         }
-        guard let windowStart = start else { return points }
+        guard let windowStart = start, let windowEnd = end else { return points }
 
         let formatter = DateFormatter()
         formatter.calendar = calendar
@@ -131,7 +143,7 @@ enum PeriodTrendBuilder {
         var slots: [TrendPoint] = []
         var generatedIDs = Set<String>()
         var cursor = windowStart
-        while cursor <= today {
+        while cursor <= windowEnd {
             let id = formatter.string(from: cursor)
             generatedIDs.insert(id)
             if let existing = byID[id] {

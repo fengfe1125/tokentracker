@@ -407,13 +407,13 @@ default:
     tt-swift — TokenTracker 原生 CLI
       tt-swift detect            查看各工具数据源是否被识别
       tt-swift scan [--full]     扫描日志入库（增量，可重复执行）
-      tt-swift stats [--range day|week|month|all]
-      tt-swift sessions [--range day|week|month|all] [--tool NAME] [--limit 30] [--query TEXT]
+      tt-swift stats [--range day|week|prevWeek|month|lastMonth|all]
+      tt-swift sessions [--range day|week|prevWeek|month|lastMonth|all] [--tool NAME] [--limit 30] [--query TEXT]
       tt-swift transcript --tool NAME --session ID [--thinking] [--system] [--no-tools]
                           [--lang zh|en] [--out FILE]
                                  把单个会话的本地对话记录导出为 Markdown
       tt-swift antigravity-hook [--status|--install|--remove] [--dry-run] [--path PATH]
-      tt-swift activity [--range day|week|month|all] [--group agent|tool|skill]
+      tt-swift activity [--range day|week|prevWeek|month|lastMonth|all] [--group agent|tool|skill]
                         [--agent NAME] [--confidence exact|derived|all] [--json]
       tt-swift quotas            终端查看全部配额窗口
       tt-swift subscriptions [--list-only] [--import-keys] [--debug]

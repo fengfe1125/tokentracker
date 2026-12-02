@@ -16,15 +16,40 @@ public struct UsageQuery: Sendable, Equatable, Codable {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone; calendar.firstWeekday = 2
         let day = calendar.startOfDay(for: now)
         let start: Date?
+        let end: Date?
         switch key {
-        case "day": start = day
-        case "week": start = calendar.date(byAdding: .day, value: -6, to: day)
-        case "calendarWeek": start = calendar.dateInterval(of: .weekOfYear, for: now)?.start
-        case "month": start = calendar.dateInterval(of: .month, for: now)?.start
-        default: start = nil
+        case "day":
+            start = day
+            end = nil
+        case "week":
+            start = calendar.date(byAdding: .day, value: -6, to: day)
+            end = nil
+        case "prevWeek":
+            start = calendar.date(byAdding: .day, value: -13, to: day)
+            end = calendar.date(byAdding: .day, value: -6, to: day)
+        case "calendarWeek":
+            start = calendar.dateInterval(of: .weekOfYear, for: now)?.start
+            end = nil
+        case "month":
+            start = calendar.dateInterval(of: .month, for: now)?.start
+            end = nil
+        case "lastMonth":
+            let thisMonth = calendar.dateInterval(of: .month, for: now)?.start
+            start = thisMonth.flatMap { calendar.date(byAdding: .month, value: -1, to: $0) }
+            end = thisMonth
+        default:
+            start = nil
+            end = nil
+        }
+        let endMs: Int64? = if let end {
+            Int64(end.timeIntervalSince1970 * 1000)
+        } else if start != nil {
+            Int64(now.timeIntervalSince1970 * 1000) + 1
+        } else {
+            nil
         }
         return UsageQuery(start: start.map { Int64($0.timeIntervalSince1970 * 1000) },
-                          end: start == nil ? nil : Int64(now.timeIntervalSince1970 * 1000) + 1,
+                          end: endMs,
                           timeZoneID: timeZone.identifier)
     }
 }

@@ -215,6 +215,33 @@ final class TrendChartTests: XCTestCase {
         // all: unchanged
         let allOut = PeriodTrendBuilder.calendarDaySlots(from: [activeNov30], rangeKey: "all", now: nov30, calendar: calendar)
         XCTAssertEqual(allOut, [activeNov30])
+
+        // prevWeek: 7 consecutive days immediately preceding week (Nov 17..Nov 23 when now is Nov 30)
+        let prevWeek = PeriodTrendBuilder.calendarDaySlots(from: [], rangeKey: "prevWeek", now: nov30, calendar: calendar)
+        XCTAssertEqual(prevWeek.map(\.id), [
+            "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23"
+        ])
+
+        // lastMonth on Dec 2: 30 days of Nov (Nov 1..Nov 30)
+        let dec2 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 9, minute: 0))!
+        let lastMonthNov = PeriodTrendBuilder.calendarDaySlots(from: [activeNov30], rangeKey: "lastMonth", now: dec2, calendar: calendar)
+        XCTAssertEqual(lastMonthNov.count, 30)
+        XCTAssertEqual(lastMonthNov.first?.id, "2026-11-01")
+        XCTAssertEqual(lastMonthNov.last?.id, "2026-11-30")
+        XCTAssertEqual(lastMonthNov.last?.tokens, 321_000)
+
+        // lastMonth cross-year (Jan 5 -> Dec 1..Dec 31) and leap year (Mar 10, 2024 -> Feb 1..Feb 29)
+        let jan5 = calendar.date(from: DateComponents(year: 2026, month: 1, day: 5, hour: 9))!
+        let lastMonthDec = PeriodTrendBuilder.calendarDaySlots(from: [], rangeKey: "lastMonth", now: jan5, calendar: calendar)
+        XCTAssertEqual(lastMonthDec.count, 31)
+        XCTAssertEqual(lastMonthDec.first?.id, "2025-12-01")
+        XCTAssertEqual(lastMonthDec.last?.id, "2025-12-31")
+
+        let mar10 = calendar.date(from: DateComponents(year: 2024, month: 3, day: 10, hour: 9))!
+        let lastMonthFeb = PeriodTrendBuilder.calendarDaySlots(from: [], rangeKey: "lastMonth", now: mar10, calendar: calendar)
+        XCTAssertEqual(lastMonthFeb.count, 29)
+        XCTAssertEqual(lastMonthFeb.first?.id, "2024-02-01")
+        XCTAssertEqual(lastMonthFeb.last?.id, "2024-02-29")
     }
 
     func testSingleActivePointDetection() {
