@@ -247,6 +247,47 @@ final class InsightsTests: XCTestCase {
         XCTAssertTrue(try store.budgets().isEmpty)
     }
 
+    func testSteppingBackUsesContiguousLocalPeriods() throws {
+        let calendar = Calendar.current
+        func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0) -> Date {
+            calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+        }
+        func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000) }
+
+        let now = date(2026, 12, 2, 15)
+        let store = try UsageStore(path: ":memory:")
+        store.nowMs = { ms(now) }
+        let cases: [(current: String, first: String, second: String, firstStart: Date, secondStart: Date)] = [
+            ("day", "day@1", "day@2", date(2026, 12, 1), date(2026, 11, 30)),
+            ("week", "prevWeek", "week@2", date(2026, 11, 19), date(2026, 11, 12)),
+            ("month", "lastMonth", "month@2", date(2026, 11, 1), date(2026, 10, 1)),
+        ]
+        for item in cases {
+            XCTAssertEqual(UsagePeriod(key: item.current)?.previousKey, item.first)
+            XCTAssertEqual(UsagePeriod(key: item.first)?.previousKey, item.second)
+            let bounds = store.rangeBounds(item.second)
+            XCTAssertEqual(bounds.0, ms(item.secondStart))
+            XCTAssertEqual(bounds.1, ms(item.firstStart))
+            let query = UsageQuery.period(item.second, now: now, timeZone: calendar.timeZone)
+            XCTAssertEqual(query.start, bounds.0)
+            XCTAssertEqual(query.end, bounds.1)
+        }
+        XCTAssertNil(UsagePeriod(key: "all")?.previousKey)
+
+        try store.putEvent(tool: "claude", srcKey: "nov30", sessionID: "older",
+                           ts: ms(date(2026, 11, 30, 21)), input: 800)
+        try store.putEvent(tool: "claude", srcKey: "dec1", sessionID: "newer",
+                           ts: ms(date(2026, 12, 1)), input: 100)
+        try store.recordActivity(agent: "claude", srcKey: "older", rawName: "Read",
+                                 startedAt: ms(date(2026, 11, 30, 21)))
+        try store.recordActivity(agent: "claude", srcKey: "newer", rawName: "Read",
+                                 startedAt: ms(date(2026, 12, 1)))
+        XCTAssertEqual(try store.stats(rangeKey: "day@2").total.tokens, 800)
+        XCTAssertEqual(try store.daily(rangeKey: "day@2").map(\.day), ["21:00"])
+        XCTAssertEqual(try store.sessions(rangeKey: "day@2", includeMetadata: false).map(\.sessionID), ["older"])
+        XCTAssertEqual(try store.activitySummary(rangeKey: "day@2").first?.calls, 1)
+    }
+
     func testPrevWeekAndLastMonthBoundsMatchAcrossUsageStoreAndUsageQuery() throws {
         var calendar = Calendar(identifier: .gregorian)
         let tz = TimeZone.current

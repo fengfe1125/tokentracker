@@ -30,12 +30,6 @@ struct RootView: View {
         VStack(spacing: 0) {
             // 页面栏和内容是同一块背景，中间不画分隔线
             Color.clear.frame(height: showsPageBar ? Self.pageBarHeight : 0)
-            if scoped {
-                HistoryScopeBar(range: $state.range)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, Metrics.pagePadding)
-                    .padding(.bottom, 4)
-            }
             page.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlayPreferenceValue(PageChromeKey.self, alignment: .top) { chrome in
@@ -200,6 +194,14 @@ struct RootView: View {
                         .lineLimit(1)
                         .layoutPriority(-1)
                 }
+                if let period = UsagePeriod(key: state.range), period.offset > 0 {
+                    Text(ScopeRange.title(for: state.range))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(-1)
+                }
+                PreviousPeriodButton(state: state)
             } else if let chrome, state.detail != nil || !chrome.subtitle.isEmpty {
                 // 页面名已在顶栏标签上；只有详情页或带副标题（如周报的日期）时才写标题
                 HStack(alignment: .firstTextBaseline, spacing: 8) {

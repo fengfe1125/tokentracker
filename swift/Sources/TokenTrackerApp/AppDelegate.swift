@@ -98,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 appState.selection = env["TT_UI_TEST_PAGE"].flatMap(SidebarNavigationItem.init(rawValue:))?.selection
                     ?? .activity
             }
-            if let rawRange = env["TT_UI_TEST_RANGE"], UsageStore.supportedRanges.contains(rawRange) {
+            if let rawRange = env["TT_UI_TEST_RANGE"], UsagePeriod(key: rawRange) != nil {
                 appState.range = rawRange
             }
             if let rawTab = env["TT_UI_TEST_SETTINGS_TAB"], !rawTab.isEmpty {

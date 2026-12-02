@@ -794,47 +794,17 @@ public final class UsageStore {
         + " COALESCE(SUM(CASE WHEN time_quality='unallocated' THEN \(UsageStore.tokensExpr) ELSE 0 END),0) AS unallocated_tokens,"
         + " COALESCE(SUM(cost),0) AS cost"
 
-    public static let supportedRanges = ["day", "week", "prevWeek", "month", "lastMonth", "all"]
-
     /// 测试可覆盖范围边界（对齐 Python 测试 patch db._range_bounds）。
     public var rangeBoundsOverride: (Int64, Int64)?
 
     public func rangeBounds(_ rangeKey: String, calendar: Calendar = .current) -> (Int64, Int64) {
         if let override = rangeBoundsOverride { return override }
         let now = Date(timeIntervalSince1970: TimeInterval(nowMs()) / 1000)
-        let cal = calendar
-        let today = cal.startOfDay(for: now)
-        let openEnd = Date(timeIntervalSince1970: now.timeIntervalSince1970 + 1)
-        let start: Date
-        let end: Date
-        switch rangeKey {
-        case "day":
-            start = today
-            end = openEnd
-        case "week":
-            start = cal.startOfDay(for: cal.date(byAdding: .day, value: -6, to: today)!)
-            end = openEnd
-        case "prevWeek":
-            let weekStart = cal.startOfDay(for: cal.date(byAdding: .day, value: -6, to: today)!)
-            start = cal.startOfDay(for: cal.date(byAdding: .day, value: -13, to: today)!)
-            end = weekStart
-        case "month":
-            var c = cal.dateComponents([.year, .month], from: today)
-            c.day = 1
-            start = cal.date(from: c)!
-            end = openEnd
-        case "lastMonth":
-            var c = cal.dateComponents([.year, .month], from: today)
-            c.day = 1
-            let thisMonthStart = cal.date(from: c)!
-            start = cal.date(byAdding: .month, value: -1, to: thisMonthStart)!
-            end = thisMonthStart
-        default:
-            start = Date(timeIntervalSince1970: 0)
-            end = openEnd
-        }
-        return (Int64(start.timeIntervalSince1970 * 1000),
-                Int64(end.timeIntervalSince1970 * 1000))
+        let openEnd = Int64((now.timeIntervalSince1970 + 1) * 1000)
+        guard let period = UsagePeriod(key: rangeKey),
+              let bounds = period.calendarBounds(now: now, calendar: calendar) else { return (0, openEnd) }
+        return (Int64(bounds.lowerBound.timeIntervalSince1970 * 1000),
+                period.offset == 0 ? openEnd : Int64(bounds.upperBound.timeIntervalSince1970 * 1000))
     }
 
     private func countable(_ lo: Int64, _ hi: Int64) -> (String, [Any?]) {
@@ -848,7 +818,8 @@ public final class UsageStore {
         if rangeKey == "all" {
             sql = "1"; args = []
         } else {
-            (sql, args) = countable(rangeBounds(rangeKey).0, rangeBounds(rangeKey).1)
+            let (start, end) = rangeBounds(rangeKey)
+            (sql, args) = countable(start, end)
         }
         if let tool { sql += " AND tool=?"; args.append(tool) }
         if let modelPrefix { sql += " AND model LIKE ?"; args.append(modelPrefix + "%") }
@@ -979,7 +950,7 @@ public final class UsageStore {
     }
 
     public func daily(rangeKey: String = "all") throws -> [DailyRow] {
-        let bucket = rangeKey == "day" ? "hour" : "day"
+        let bucket = UsagePeriod(key: rangeKey)?.span == .day ? "hour" : "day"
         let label = bucket == "hour"
             ? "strftime('%H:00', ts/1000, 'unixepoch', 'localtime')"
             : bucketExpr("ts", bucket)
@@ -1133,7 +1104,7 @@ public final class UsageStore {
                                 sessionID: String?, skill: Bool,
                                 eventKind: ActivityKind? = nil,
                                 status: String? = nil) throws -> (String, [Any?]) {
-        guard Self.supportedRanges.contains(rangeKey),
+        guard UsagePeriod(key: rangeKey) != nil,
               ["exact", "derived", "all"].contains(confidence) else {
             throw SQLiteError(message: "Invalid activity filter")
         }

@@ -10,6 +10,7 @@
 
 import Charts
 import SwiftUI
+import TokenTrackerCore
 
 /// 每个时间桶跨工具聚合后的用量点
 struct TrendPoint: Identifiable, Equatable {
@@ -40,11 +41,12 @@ enum TodayTrendBuilder {
     /// 活跃小时数 ≤ 2 时默认展示今日实时脉冲面板；≥ 3 时自动切回 24 小时柱图。
     static let sparseHourThreshold = 2
 
-    /// 将今天非空小时桶补齐为固定 24 小时槽（00:00–23:00），并标记当前与未来时段。
+    /// 将非空小时桶补齐为固定 24 小时槽，只有今天标记当前与未来时段。
     static func daySlots(from points: [TrendPoint],
                          now: Date = Date(),
-                         calendar: Calendar = .current) -> [TrendPoint] {
-        let currentHour = calendar.component(.hour, from: now)
+                         calendar: Calendar = .current,
+                         completeDay: Bool = false) -> [TrendPoint] {
+        let currentHour = completeDay ? nil : calendar.component(.hour, from: now)
         let byID = Dictionary(points.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         return (0..<24).map { hour in
             let id = String(format: "%02d:00", hour)
@@ -61,7 +63,7 @@ enum TodayTrendBuilder {
             return TrendPoint(
                 id: id, day: id,
                 input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0,
-                isFuture: hour > currentHour,
+                isFuture: currentHour.map { hour > $0 } ?? false,
                 isCurrent: hour == currentHour
             )
         }
@@ -102,36 +104,13 @@ enum TodayTrendBuilder {
 
 /// 跨天周期趋势（近 7 天 / 上 7 天 / 本月 / 上个月 / 全部 / 项目趋势）的纯数据整理与单日判定（无 UI 依赖，便于单元测试）。
 enum PeriodTrendBuilder {
-    /// 按范围补齐连续自然日槽位（"week" 为近 7 天，"prevWeek" 为上 7 天，"month" 为本月 1 日至今天，"lastMonth" 为上个月全月）；其他范围保持原样。
+    /// 按自然日补齐七天和月度周期的趋势槽位。
     static func calendarDaySlots(from points: [TrendPoint],
                                  rangeKey: String,
                                  now: Date = Date(),
                                  calendar: Calendar = .current) -> [TrendPoint] {
-        let today = calendar.startOfDay(for: now)
-        let start: Date?
-        let end: Date?
-        switch rangeKey {
-        case "week":
-            start = calendar.date(byAdding: .day, value: -6, to: today)
-            end = today
-        case "prevWeek":
-            start = calendar.date(byAdding: .day, value: -13, to: today)
-            end = calendar.date(byAdding: .day, value: -7, to: today)
-        case "month":
-            var comps = calendar.dateComponents([.year, .month], from: today)
-            comps.day = 1
-            start = calendar.date(from: comps)
-            end = today
-        case "lastMonth":
-            var comps = calendar.dateComponents([.year, .month], from: today)
-            comps.day = 1
-            let thisMonthStart = calendar.date(from: comps)
-            start = thisMonthStart.flatMap { calendar.date(byAdding: .month, value: -1, to: $0) }
-            end = thisMonthStart.flatMap { calendar.date(byAdding: .day, value: -1, to: $0) }
-        default:
-            return points
-        }
-        guard let windowStart = start, let windowEnd = end else { return points }
+        guard let period = UsagePeriod(key: rangeKey), period.span != .day,
+              let bounds = period.calendarBounds(now: now, calendar: calendar) else { return points }
 
         let formatter = DateFormatter()
         formatter.calendar = calendar
@@ -142,8 +121,8 @@ enum PeriodTrendBuilder {
         let byID = Dictionary(points.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         var slots: [TrendPoint] = []
         var generatedIDs = Set<String>()
-        var cursor = windowStart
-        while cursor <= windowEnd {
+        var cursor = bounds.lowerBound
+        while cursor < bounds.upperBound {
             let id = formatter.string(from: cursor)
             generatedIDs.insert(id)
             if let existing = byID[id] {
@@ -283,7 +262,7 @@ struct TrendChart: View, Equatable {
     }
 
     private var currentBoundaryID: String? {
-        guard isFixedDayTimeline else { return nil }
+        guard isFixedDayTimeline, currentTimeLabel != nil else { return nil }
         return points.first(where: \.isCurrent)?.id ?? points.last(where: { !$0.isFuture })?.id
     }
 

@@ -28,6 +28,25 @@ enum ScopeRange {
         if let match = options.first(where: { $0.key == key }) {
             return L10n.text(match.title)
         }
+        if key == "day@1" { return L10n.text("昨天") }
+        let calendar = Calendar.current
+        if let period = UsagePeriod(key: key),
+           let bounds = period.calendarBounds(now: Date(), calendar: calendar) {
+            let format = Date.FormatStyle.dateTime.year().month().day().locale(L10n.locale)
+            switch period.span {
+            case .day:
+                return bounds.lowerBound.formatted(format)
+            case .month:
+                return bounds.lowerBound.formatted(.dateTime.year().month(.wide).locale(L10n.locale))
+            case .week:
+                let last = bounds.upperBound.addingTimeInterval(-1)
+                let firstFormat = calendar.isDate(bounds.lowerBound, equalTo: last, toGranularity: .year)
+                    ? Date.FormatStyle.dateTime.month().day().locale(L10n.locale) : format
+                return bounds.lowerBound.formatted(firstFormat) + " – " + last.formatted(format)
+            case .all:
+                break
+            }
+        }
         return key
     }
 }
@@ -107,16 +126,30 @@ struct ScopeBar<Leading: View>: View {
     }
 }
 
-struct HistoryScopeBar: View {
+struct PreviousPeriodButton: View {
     @ObservedObject private var language = LanguageManager.shared
-    @Binding var range: String
+    @ObservedObject var state: AppState
 
     var body: some View {
-        SegmentedPillPicker(
-            accessibilityTitle: L10n.text("历史周期"),
-            selection: $range,
-            options: ScopeRange.historyOptions.map { SegmentedOption(value: $0.key, title: L10n.text($0.title)) }
-        )
+        let period = UsagePeriod(key: state.range)
+        let previous = period?.previousKey
+        Button {
+            if let next = UsagePeriod(key: state.range)?.previousKey {
+                state.insights.customRange = false
+                state.range = next
+            }
+        } label: {
+            Label(L10n.text("上一周期"), systemImage: "chevron.left")
+                .font(.system(size: PageControl.fontSize, weight: .medium))
+                .padding(.horizontal, 11)
+                .frame(height: PageControl.height)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(PagePillButtonStyle(activeTint: (period?.offset ?? 0) > 0 ? .brand : nil))
+        .fixedSize()
+        .disabled(previous == nil)
+        .opacity(previous == nil ? 0.5 : 1)
+        .help(previous.map { ScopeRange.title(for: $0) } ?? L10n.text("上一周期"))
     }
 }
 

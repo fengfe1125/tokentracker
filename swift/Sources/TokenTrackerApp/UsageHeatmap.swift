@@ -113,18 +113,10 @@ struct UsageHeatmap: Sendable {
     static func bounds(_ range: String, dataset: HeatmapDataset, now: Date, calendar: Calendar) -> (Date, Date) {
         let today = calendar.startOfDay(for: now)
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
-        switch range {
-        case "day": return (today, tomorrow)
-        case "week": return (calendar.date(byAdding: .day, value: -6, to: today)!, tomorrow)
-        case "prevWeek":
-            let weekStart = calendar.date(byAdding: .day, value: -6, to: today)!
-            return (calendar.date(byAdding: .day, value: -13, to: today)!, weekStart)
-        case "month": return (calendar.dateInterval(of: .month, for: today)!.start, tomorrow)
-        case "lastMonth":
-            let monthStart = calendar.dateInterval(of: .month, for: today)!.start
-            return (calendar.date(byAdding: .month, value: -1, to: monthStart)!, monthStart)
-        default: return (min(dataset.days.keys.min() ?? today, today), tomorrow)
+        if let bounds = UsagePeriod(key: range)?.calendarBounds(now: now, calendar: calendar) {
+            return (bounds.lowerBound, bounds.upperBound)
         }
+        return (min(dataset.days.keys.min() ?? today, today), tomorrow)
     }
 
     /// A full calendar year of days; days after `now` stay blank.
@@ -139,10 +131,10 @@ struct UsageHeatmap: Sendable {
     init(dataset: HeatmapDataset, request: HeatmapRequest, hours: [UsageStore.DailyRow] = [],
          now: Date = Date(), calendar: Calendar = .current) {
         let (lower, upper) = Self.bounds(request.range, dataset: dataset, now: now, calendar: calendar)
-        let style: Style = switch request.range {
-        case "all": .yearly
-        case "month", "lastMonth": .monthCalendar
-        default: .hourly
+        let style: Style = switch UsagePeriod(key: request.range)?.span {
+        case .month: .monthCalendar
+        case .day, .week: .hourly
+        default: .yearly
         }
         self.init(dataset: dataset, style: style,
                   lower: lower, upper: upper, hours: hours, now: now, calendar: calendar)

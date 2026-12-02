@@ -66,6 +66,11 @@ final class TrendChartTests: XCTestCase {
         XCTAssertEqual(slots[23].id, "23:00")
         XCTAssertTrue(slots[23].isFuture)
         XCTAssertEqual(TodayTrendBuilder.currentTimeLabel(now: now, calendar: calendar), "00:12")
+
+        let past = TodayTrendBuilder.daySlots(from: active, now: now, calendar: calendar, completeDay: true)
+        XCTAssertEqual(past.count, 24)
+        XCTAssertEqual(past[0].tokens, 1000)
+        XCTAssertFalse(past.contains { $0.isCurrent || $0.isFuture })
     }
 
     func testPulsePanelActivatesOnlyForOneOrTwoActiveHours() {

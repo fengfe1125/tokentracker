@@ -64,7 +64,8 @@ private final class HeatmapLoader: @unchecked Sendable {
         }
         try cancellation.check()
         var rows: [UsageStore.DailyRow] = []
-        if request.range == "day" || request.range == "week" || request.range == "prevWeek" {
+        let span = UsagePeriod(key: request.range)?.span
+        if span == .day || span == .week {
             let (lower, upper) = UsageHeatmap.bounds(request.range, dataset: dataset!, now: now, calendar: calendar)
             var missingStart: Date?
             var date = lower

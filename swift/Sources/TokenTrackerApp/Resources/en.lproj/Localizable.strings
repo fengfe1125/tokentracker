@@ -271,7 +271,8 @@
 "时间未知" = "Unknown time";
 "时间线读取失败" = "Could not load timeline";
 "时间范围" = "Date range";
-"历史周期" = "Previous periods";
+"上一周期" = "Previous period";
+"昨天" = "Yesterday";
 "暂无会话" = "No sessions";
 "暂无可用活动证据" = "No activity evidence available";
 "暂无数据" = "No data";

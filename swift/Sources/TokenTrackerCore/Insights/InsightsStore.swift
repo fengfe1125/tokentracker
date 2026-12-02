@@ -14,30 +14,15 @@ public struct UsageQuery: Sendable, Equatable, Codable {
     }
     public static func period(_ key: String, now: Date = Date(), timeZone: TimeZone = .current) -> UsageQuery {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone; calendar.firstWeekday = 2
-        let day = calendar.startOfDay(for: now)
         let start: Date?
         let end: Date?
-        switch key {
-        case "day":
-            start = day
-            end = nil
-        case "week":
-            start = calendar.date(byAdding: .day, value: -6, to: day)
-            end = nil
-        case "prevWeek":
-            start = calendar.date(byAdding: .day, value: -13, to: day)
-            end = calendar.date(byAdding: .day, value: -6, to: day)
-        case "calendarWeek":
+        if key == "calendarWeek" {
             start = calendar.dateInterval(of: .weekOfYear, for: now)?.start
             end = nil
-        case "month":
-            start = calendar.dateInterval(of: .month, for: now)?.start
-            end = nil
-        case "lastMonth":
-            let thisMonth = calendar.dateInterval(of: .month, for: now)?.start
-            start = thisMonth.flatMap { calendar.date(byAdding: .month, value: -1, to: $0) }
-            end = thisMonth
-        default:
+        } else if let period = UsagePeriod(key: key), let bounds = period.calendarBounds(now: now, calendar: calendar) {
+            start = bounds.lowerBound
+            end = period.offset > 0 ? bounds.upperBound : nil
+        } else {
             start = nil
             end = nil
         }

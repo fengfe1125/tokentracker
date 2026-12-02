@@ -75,6 +75,9 @@ struct ActivityDetailView: View {
                 ForEach(ScopeRange.options, id: \.key) { option in
                     Text(L10n.text(option.title)).tag(option.key)
                 }
+                if !ScopeRange.options.contains(where: { $0.key == range }) {
+                    Text(ScopeRange.title(for: range)).tag(range)
+                }
             }
             .labelsHidden().frame(width: 96)
             Picker("Agent", selection: $agent) {

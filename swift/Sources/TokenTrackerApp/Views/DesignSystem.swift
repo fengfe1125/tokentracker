@@ -319,7 +319,7 @@ struct PageMenuPill<Label: View, Content: View>: View {
     }
 }
 
-private struct PagePillButtonStyle: ButtonStyle {
+struct PagePillButtonStyle: ButtonStyle {
     let activeTint: Color?
 
     func makeBody(configuration: Configuration) -> some View {

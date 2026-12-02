@@ -296,7 +296,7 @@ final class AppState: ObservableObject {
         if !preview {
             let defaults = UserDefaults.standard
             if let saved = defaults.string(forKey: Self.scopeRangeKey),
-               UsageStore.supportedRanges.contains(saved) { range = saved }
+               UsagePeriod(key: saved) != nil { range = saved }
             if let saved = defaults.string(forKey: Self.scopeAgentKey),
                ScannerRegistry.all.contains(saved) { agentFilter = saved }
         }

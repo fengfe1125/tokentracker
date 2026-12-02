@@ -243,14 +243,15 @@ struct OverviewView: View {
         let unpriced = total.events > 0 && total.unpriced == total.events
         let rawPoints = trendPoints
         let isToday = displayedRange == "day"
+        let isHourly = UsagePeriod(key: displayedRange)?.span == .day
         let hasData = PeriodTrendBuilder.hasActiveData(in: rawPoints)
         let todayPulseEligible = isToday && TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: rawPoints)
         let showsTodayPulse = todayPulseEligible && !forceTodayBarChart
-        let daySlots = isToday ? TodayTrendBuilder.daySlots(from: rawPoints) : []
-        let periodSlots = isToday
+        let daySlots = isHourly ? TodayTrendBuilder.daySlots(from: rawPoints, completeDay: !isToday) : []
+        let periodSlots = isHourly
             ? daySlots
             : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange)
-        let singleActive = !isToday ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
+        let singleActive = !isHourly ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
         return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(scopeLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -306,7 +307,7 @@ struct OverviewView: View {
                 let badgeOnLeading = currentHour >= 17
                 ZStack(alignment: badgeOnLeading ? .topLeading : .topTrailing) {
                     TrendChart(points: periodSlots,
-                               isHourly: isToday,
+                               isHourly: isHourly,
                                yi: yi,
                                currentTimeLabel: isToday ? TodayTrendBuilder.currentTimeLabel() : nil)
                         .equatable()
