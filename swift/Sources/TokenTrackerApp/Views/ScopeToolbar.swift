@@ -10,14 +10,19 @@ import SwiftUI
 import TokenTrackerCore
 
 enum ScopeRange {
-    static let options: [(key: String, title: L10n.Template)] = [
+    static let primaryOptions: [(key: String, title: L10n.Template)] = [
         ("day", "今天"),
         ("week", "近七天"),
-        ("prevWeek", "上七天"),
         ("month", "本月"),
-        ("lastMonth", "上个月"),
         ("all", "全部"),
     ]
+
+    static let historyOptions: [(key: String, title: L10n.Template)] = [
+        ("prevWeek", "上七天"),
+        ("lastMonth", "上个月"),
+    ]
+
+    static let options = primaryOptions + historyOptions
 
     static func title(for key: String) -> String {
         if let match = options.first(where: { $0.key == key }) {
@@ -45,7 +50,7 @@ struct ScopeBar<Leading: View>: View {
                 SegmentedPillPicker(
                     accessibilityTitle: L10n.text("时间范围"),
                     selection: $state.range,
-                    options: ScopeRange.options.map { SegmentedOption(value: $0.key, title: L10n.text($0.title)) }
+                    options: ScopeRange.primaryOptions.map { SegmentedOption(value: $0.key, title: L10n.text($0.title)) }
                 )
                 rangeMenu
             }
@@ -53,21 +58,24 @@ struct ScopeBar<Leading: View>: View {
         }
     }
 
-    /// 窄窗或英文环境页面栏放不下 6 段胶囊时退回下拉胶囊，保留全部范围选项且不裁剪右侧控件。
+    /// 窄窗页面栏放不下四段胶囊时退回下拉菜单。
     private var rangeMenu: some View {
-        PageMenuPill {
+        let selected = ScopeRange.primaryOptions.first { $0.key == state.range }
+        return PageMenuPill {
             Image(systemName: "calendar")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
-            Text(ScopeRange.title(for: state.range))
+            Text(L10n.text(selected?.title ?? "时间范围"))
         } content: {
-            Picker(L10n.text("时间范围"), selection: $state.range) {
-                ForEach(ScopeRange.options, id: \.key) { option in
-                    Text(L10n.text(option.title)).tag(option.key)
+            ForEach(ScopeRange.primaryOptions, id: \.key) { option in
+                Button { state.range = option.key } label: {
+                    if option.key == selected?.key {
+                        Label(L10n.text(option.title), systemImage: "checkmark")
+                    } else {
+                        Text(L10n.text(option.title))
+                    }
                 }
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
         }
         .help(L10n.text("时间范围"))
     }
@@ -96,6 +104,19 @@ struct ScopeBar<Leading: View>: View {
             .labelsHidden()
         }
         .help(L10n.text("只看某个 Agent 的用量"))
+    }
+}
+
+struct HistoryScopeBar: View {
+    @ObservedObject private var language = LanguageManager.shared
+    @Binding var range: String
+
+    var body: some View {
+        SegmentedPillPicker(
+            accessibilityTitle: L10n.text("历史周期"),
+            selection: $range,
+            options: ScopeRange.historyOptions.map { SegmentedOption(value: $0.key, title: L10n.text($0.title)) }
+        )
     }
 }
 

@@ -30,6 +30,12 @@ struct RootView: View {
         VStack(spacing: 0) {
             // 页面栏和内容是同一块背景，中间不画分隔线
             Color.clear.frame(height: showsPageBar ? Self.pageBarHeight : 0)
+            if scoped {
+                HistoryScopeBar(range: $state.range)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Metrics.pagePadding)
+                    .padding(.bottom, 4)
+            }
             page.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlayPreferenceValue(PageChromeKey.self, alignment: .top) { chrome in
