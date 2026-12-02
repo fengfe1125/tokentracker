@@ -1,3 +1,7 @@
+# schema v9
+
+v9 为 `usage_events` 新增三列可空/默认空计时字段：`duration_ms`（输出生成耗时，毫秒；有首帧时间时为首字至结束，否则为端到端总耗时）、`ttft_ms`（首帧/首字延迟，毫秒）与 `timing_quality`（`""` 不可用 / `exact` / `derived`），不改动既有 Token、费用与时间质量口径。升级前先做一致性备份并在单事务内补列；`UsageTotals` 的 JSON 解码对历史周报快照保持向后兼容。各扫描器通过游标 `timing_parser_version` 在下次扫描时为支持的日志自动补填计时，缺失字段不显示为零。v8 二进制拒绝打开 v9 库。
+
 # schema v8
 
 v8 只清理和规整 `weekly_reports` 数据，不改表结构，也不触碰 `usage_events` 与 `session_meta`。v7 及以前，周报主键由时区标识和毫秒起点拼接（`<TimeZone>:<startMs>`），系统时区切换（如跨时区差旅或自动时区变化）会导致同一自然周写入多份重复周报快照。升级时将已有周报按自然周周一日期统一为规范主键 `week:yyyy-MM-dd`，同一自然周只保留最新生成的一份，并在 `migration_history` 中记录去重前后的汇总条数。照常先做一致性备份；v7 二进制拒绝打开 v8 库。

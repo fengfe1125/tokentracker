@@ -148,36 +148,58 @@ public struct AntigravityScanner: ScannerAdapter {
         }
     }
 
+    private struct PendingPlanner {
+        var sourceKey: String
+        var startedAt: Int64
+        var outputTokens: Int64
+    }
+
     private func scanLine(_ obj: [String: Any], fallbackKey: String, sessionID: String,
                           workspace: String, mtimeMs: Int64, prices: PriceTable,
                           store: UsageStore,
-                          pendingCalls: inout [(srcKey: String, startedAt: Int64)]) throws -> (Int, Int, Int, Int, String?) {
+                          pendingCalls: inout [(srcKey: String, startedAt: Int64)],
+                          pendingPlanner: inout PendingPlanner?) throws -> (Int, Int, Int, Int, String?) {
         let kind = obj["type"] as? String ?? ""
         if kind == "USER_INPUT" {
             pendingCalls.removeAll()
+            pendingPlanner = nil
             let title = userText(obj)
             return (0, 0, 0, 0, title.isEmpty ? nil : title)
         }
-        if kind == "GENERIC", (obj["source"] as? String) != "USER_EXPLICIT", !pendingCalls.isEmpty {
-            let current = pendingCalls.removeFirst()
-            let status = resultStatus(obj)
-            guard status != "unknown" else {
-                // 仍在 RUNNING：放回队首等待后续增量扫描拿到终态
-                pendingCalls.insert(current, at: 0)
-                return (0, 0, 0, 0, nil)
+        if kind == "GENERIC", (obj["source"] as? String) != "USER_EXPLICIT" {
+            let stepTs = ms(from: obj, fallback: mtimeMs)
+            if let planner = pendingPlanner {
+                pendingPlanner = nil
+                if stepTs > planner.startedAt {
+                    try store.updateEventTiming(
+                        tool: name, srcKey: planner.sourceKey,
+                        outputTokens: planner.outputTokens,
+                        durationMs: stepTs - planner.startedAt,
+                        ttftMs: nil, timingQuality: "derived")
+                }
             }
-            let endedAt = ms(from: obj, fallback: mtimeMs)
-            let duration: Int64? = endedAt >= current.startedAt ? endedAt - current.startedAt : nil
-            let updated = try store.completeActivityBySrcKey(
-                agent: name, srcKey: current.srcKey, status: status,
-                endedAt: endedAt, durationMs: duration)
-            return (0, 0, 0, updated, nil)
+            if !pendingCalls.isEmpty {
+                let current = pendingCalls.removeFirst()
+                let status = resultStatus(obj)
+                guard status != "unknown" else {
+                    // 仍在 RUNNING：放回队首等待后续增量扫描拿到终态
+                    pendingCalls.insert(current, at: 0)
+                    return (0, 0, 0, 0, nil)
+                }
+                let duration: Int64? = stepTs >= current.startedAt ? stepTs - current.startedAt : nil
+                let updated = try store.completeActivityBySrcKey(
+                    agent: name, srcKey: current.srcKey, status: status,
+                    endedAt: stepTs, durationMs: duration)
+                return (0, 0, 0, updated, nil)
+            }
+            return (0, 0, 0, 0, nil)
         }
         guard kind == "PLANNER_RESPONSE" else {
             return (0, 0, 0, 0, nil)
         }
 
         pendingCalls.removeAll()
+        pendingPlanner = nil
         let ts = ms(from: obj, fallback: mtimeMs)
         let stepID = jsonIdentifier(obj["step_index"])
         let stepTag = stepID.isEmpty ? fallbackKey : "step_\(stepID)"
@@ -228,6 +250,10 @@ public struct AntigravityScanner: ScannerAdapter {
 
         let model = jsonOrString(obj["model"], obj["model_name"])
         let sourceKey = "\(sessionID)|\(stepTag)"
+        let hasToolCalls = !((obj["tool_calls"] as? [Any])?.isEmpty ?? true)
+        if hasToolCalls && outp > 0 {
+            pendingPlanner = PendingPlanner(sourceKey: sourceKey, startedAt: ts, outputTokens: outp)
+        }
         let old = try store.conn.queryOne(
             "SELECT input,output,cache_read,cache_write,project FROM usage_events WHERE tool=? AND src_key=?",
             [name, sourceKey])
@@ -294,6 +320,7 @@ public struct AntigravityScanner: ScannerAdapter {
         let effectiveFull = full
             || (cursor["parser_version"] as? NSNumber)?.intValue != Self.parserVersion
             || activityNeedsBackfill(cursor)
+            || UsageTiming.needsBackfill(cursor)
         var outcome = ScanOutcome()
         // Hook 映射 + Antigravity 自带会话索引；内容摘要变化（含首次升级）时回填已扫会话的项目归属。
         let workspaceMap = AntigravityWorkspaceMap.load(path: workspaceMapPath, roots: roots)
@@ -333,12 +360,13 @@ public struct AntigravityScanner: ScannerAdapter {
             }
 
             var pendingCalls: [(srcKey: String, startedAt: Int64)] = []
+            var pendingPlanner: PendingPlanner?
             if delta == nil {
                 for (lineno, obj) in iterJSONL(path) {
                     let (a, u, aa, au, t) = try scanLine(
                         obj, fallbackKey: String(lineno), sessionID: sessionID,
                         workspace: workspace, mtimeMs: mtimeMs, prices: prices, store: store,
-                        pendingCalls: &pendingCalls)
+                        pendingCalls: &pendingCalls, pendingPlanner: &pendingPlanner)
                     outcome.added += a; outcome.updated += u
                     outcome.activityAdded += aa; outcome.activityUpdated += au
                     if let t, title == nil { title = t }
@@ -351,11 +379,17 @@ public struct AntigravityScanner: ScannerAdapter {
                         return (srcKey: key, startedAt: jsonInt(item["t"]))
                     }
                 }
+                if let savedPlanner = (cursor[path] as? [String: Any])?["pending_planner"] as? [String: Any],
+                   let key = savedPlanner["k"] as? String, !key.isEmpty {
+                    pendingPlanner = PendingPlanner(sourceKey: key,
+                                                    startedAt: jsonInt(savedPlanner["t"]),
+                                                    outputTokens: jsonInt(savedPlanner["o"]))
+                }
                 for (lineOffset, obj) in delta {
                     let (a, u, aa, au, t) = try scanLine(
                         obj, fallbackKey: "b\(lineOffset)", sessionID: sessionID,
                         workspace: workspace, mtimeMs: mtimeMs, prices: prices, store: store,
-                        pendingCalls: &pendingCalls)
+                        pendingCalls: &pendingCalls, pendingPlanner: &pendingPlanner)
                     outcome.added += a; outcome.updated += u
                     outcome.activityAdded += aa; outcome.activityUpdated += au
                     if let t, title == nil { title = t }
@@ -366,6 +400,13 @@ public struct AntigravityScanner: ScannerAdapter {
             snapshot["o"] = newOffset
             if !pendingCalls.isEmpty {
                 snapshot["pending"] = pendingCalls.map { ["k": $0.srcKey, "t": $0.startedAt] }
+            }
+            if let pendingPlanner {
+                snapshot["pending_planner"] = [
+                    "k": pendingPlanner.sourceKey,
+                    "t": pendingPlanner.startedAt,
+                    "o": pendingPlanner.outputTokens,
+                ]
             }
             cursor[path] = snapshot
             if let title {
@@ -386,6 +427,7 @@ public struct AntigravityScanner: ScannerAdapter {
 
         cursor["parser_version"] = Self.parserVersion
         markActivityCurrent(&cursor)
+        UsageTiming.markCurrent(&cursor)
         try store.setScanCursor(tool: name, cursor: cursor)
         return outcome
     }

@@ -88,6 +88,8 @@ final class AppState: ObservableObject {
     var dataError: String? { dataErrorTemplate.map(L10n.text) }
     @Published var modelRows: [UsageStore.ModelRow] = []
     @Published var sessionRows: [UsageStore.SessionRow] = []
+    /// 实时探测到的正在进行或刚刚活跃的会话（每 2s 轻量尾部读取，不写库）
+    @Published var liveSessions: [LiveSessionSnapshot] = []
     @Published var sessionSearch = ""
     /// 表格选中行；详情面板跟着它走，所以放在 AppState 而不是视图 @State
     @Published var selectedSessionID: String?
@@ -158,16 +160,21 @@ final class AppState: ObservableObject {
     private let publishQueue = DispatchQueue(label: "tokentracker.publish")
     /// 5s 轮询文件变更检测队列：不在主线程读磁盘或解码 JSON。
     private let pollQueue = DispatchQueue(label: "tokentracker.poll", qos: .utility)
+    /// 2s 实时会话尾部探测队列（只读最近活跃文件）。
+    private let liveQueue = DispatchQueue(label: "tokentracker.live", qos: .utility)
     private let isPreview = ProcessInfo.processInfo.environment["TT_UI_PREVIEW"] == "1"
     private let publishTokenStore: KeychainPublishTokenStore
     private let publishHistoryStore: PublishHistoryStore
     private let publisher: PublicStatsPublisher
     private var pollTimer: Timer?
+    private var liveTimer: Timer?
     private var refreshTimer: Timer?
     private var priceSyncTimer: Timer?
     private var priceSyncTask: Task<Void, Never>?
     private var settingsFingerprint: String = ""
     private var pollInFlight = false
+    private var liveInFlight = false
+    private var previousLiveInProgressIDs: Set<String> = []
     private let pollStateBox = PollFileStateBox()
 
     /// 数值刷新闪光（状态栏动画）；由 StatusItemController 消费。
@@ -374,6 +381,13 @@ final class AppState: ObservableObject {
                 self?.pollTick()
             }
         }
+        // 2s 轻量实时会话探测（仅窗口可见或已有进行中任务时读磁盘）
+        liveTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollLiveSessions()
+            }
+        }
+        pollLiveSessions()
         // 60s 数据刷新
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshVisibleData(); self?.refreshQuotas() }
@@ -397,6 +411,60 @@ final class AppState: ObservableObject {
         if ProcessInfo.processInfo.environment["TT_UI_PREVIEW"] == "1" { insights.refresh(); return }
         scanning = true   // 立即反馈；真实状态以 poll 为准
         scheduler.request(full: full, source: "manual")
+    }
+
+    /// 跳转到实时会话对应的会话详情；若尚未落库则先触发一次增量扫描并临时补一行以便下钻。
+    func openLiveSession(_ live: LiveSessionSnapshot) {
+        if !sessionRows.contains(where: { "\($0.tool)|\($0.sessionID)" == live.id }) {
+            var stats = UsageStore.ToolStats()
+            stats.tool = live.tool
+            stats.tokens = live.recentTokens
+            stats.output = live.recentOutputTokens
+            let placeholder = UsageStore.SessionRow(
+                tool: live.tool,
+                sessionID: live.sessionID,
+                project: live.project,
+                lastSeen: nil,
+                firstTs: live.stepStartedAtMs ?? live.lastActivityAtMs,
+                ts: live.lastActivityAtMs,
+                model: live.model,
+                models: live.model.isEmpty ? [] : [live.model],
+                title: live.title,
+                stats: stats)
+            sessionRows.insert(placeholder, at: 0)
+            if !isPreview {
+                _ = scheduler?.request(tools: [live.tool], full: false, source: "live_open")
+            }
+        }
+        selectedSessionID = live.id
+        showSessionDetail()
+    }
+
+    /// 每 2s 探测正在进行或刚结束的会话；空闲且主窗口不可见时直接跳过，避免后台耗电。
+    func pollLiveSessions() {
+        guard !isPreview, !liveInFlight else { return }
+        let mainVisible = NSApp?.windows.contains { $0.isVisible && !$0.isMiniaturized && $0.level == .normal } ?? true
+        guard mainVisible || !previousLiveInProgressIDs.isEmpty else { return }
+        liveInFlight = true
+        let roots = scanRoots
+        liveQueue.async { [weak self] in
+            let snapshots = LiveSessionProbe.probe(roots: roots)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.liveInFlight = false
+                if self.liveSessions != snapshots {
+                    self.liveSessions = snapshots
+                }
+                let currentInProgress = Set(snapshots.filter(\.isInProgress).map(\.id))
+                let finished = self.previousLiveInProgressIDs.subtracting(currentInProgress)
+                self.previousLiveInProgressIDs = currentInProgress
+                if !finished.isEmpty {
+                    let tools = Array(Set(finished.compactMap { $0.split(separator: "|").first.map(String.init) }))
+                    _ = self.scheduler?.request(tools: tools.isEmpty ? nil : tools,
+                                                full: false, source: "live_finish")
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ 轮询 ----

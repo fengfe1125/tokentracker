@@ -1182,3 +1182,29 @@
 "{0}时峰值 · 活跃 {1}h" = "{0}h peak · {1}h active";
 "无用量" = "No usage";
 "未到" = "Upcoming";
+
+/* Token speed, TTFT, and live activity monitor */
+"当前范围无有效计时样本（该工具日志未提供耗时）" = "No valid timing samples in this range (this tool's logs do not include duration)";
+"输出速度（按输出 Token 加权平均）· 有效样本 {0} / {1} 条（{2}）" = "Output speed (output-token weighted average) · {0} / {1} valid samples ({2})";
+"当前范围无首帧延迟样本（该工具日志未记录首字时间）" = "No TTFT samples in this range (this tool's logs do not record first-token time)";
+"首帧延迟（TTFT 均值）· 有效样本 {0} / {1} 条（{2}）" = "Time to first token (average TTFT) · {0} / {1} valid samples ({2})";
+"首帧 {0}" = "TTFT {0}";
+"实时读取" = "Live Monitor";
+"当前空闲" = "Idle";
+"检测到进行中的对话时，这里会实时展开当前 Token、输出速度与首帧延迟" = "Expands automatically when an active session is detected to show live tokens, speed, and TTFT";
+"{0} 个进行中" = "{0} active";
+"刚刚活跃" = "Recently active";
+"另有 {0} 个活跃会话" = "{0} more active sessions";
+"等待首帧" = "Waiting for TTFT";
+"生成中" = "Generating";
+"执行 {0}" = "Running {0}";
+"刚完成" = "Just finished";
+"速度" = "Speed";
+"首帧" = "TTFT";
+"输出速度" = "Output Speed";
+"首帧延迟" = "TTFT";
+"输出速度 {0} · 首帧 {1}" = "Speed {0} · TTFT {1}";
+"无计时样本" = "No timing data";
+"无首帧样本" = "No TTFT data";
+"{0}/{1} 样本" = "{0}/{1} samples";
+"输出 {0}" = "Output {0}";

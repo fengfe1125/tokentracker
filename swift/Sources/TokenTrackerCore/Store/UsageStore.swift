@@ -16,7 +16,7 @@ import Darwin
 #endif
 
 public final class UsageStore {
-    public static let schemaVersion: Int32 = 8
+    public static let schemaVersion: Int32 = 9
     public static let migrationBackupsKept = 2
     /// Completion lookups otherwise scan an agent's whole history (or the whole
     /// table) for every tool result during a backfill.
@@ -36,6 +36,7 @@ public final class UsageStore {
         time_quality TEXT NOT NULL DEFAULT 'exact', interval_start INTEGER,
         cost_source TEXT NOT NULL DEFAULT 'estimate',
         source_kind TEXT NOT NULL DEFAULT '', source_scope TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER, ttft_ms INTEGER, timing_quality TEXT NOT NULL DEFAULT '',
         UNIQUE(tool, src_key)
     );
     CREATE INDEX IF NOT EXISTS idx_events_tool_ts ON usage_events(tool, ts);
@@ -196,6 +197,15 @@ public final class UsageStore {
             }
             if !eventColumns.contains("price_version_id") {
                 _ = try conn.execute("ALTER TABLE usage_events ADD COLUMN price_version_id TEXT")
+            }
+            if !eventColumns.contains("duration_ms") {
+                _ = try conn.execute("ALTER TABLE usage_events ADD COLUMN duration_ms INTEGER")
+            }
+            if !eventColumns.contains("ttft_ms") {
+                _ = try conn.execute("ALTER TABLE usage_events ADD COLUMN ttft_ms INTEGER")
+            }
+            if !eventColumns.contains("timing_quality") {
+                _ = try conn.execute("ALTER TABLE usage_events ADD COLUMN timing_quality TEXT NOT NULL DEFAULT ''")
             }
             if legacy && version < 6 {
                 _ = try conn.execute("UPDATE usage_events SET provider='anthropic' WHERE tool='claude' AND provider=''")
@@ -417,7 +427,9 @@ public final class UsageStore {
                          timeQuality: String = "exact", intervalStart: Int64? = nil,
                          costSource: String = "estimate", sourceKind: String = "",
                          sourceScope: String = "", provider inputProvider: String = "",
-                         priceVersionID: String? = nil) throws -> Int {
+                         priceVersionID: String? = nil,
+                         durationMs: Int64? = nil, ttftMs: Int64? = nil,
+                         timingQuality: String = "") throws -> Int {
         var quality = timeQuality
         var ts = input0
         if let putEventHook { try putEventHook(tool, sourceKind) }
@@ -434,18 +446,54 @@ public final class UsageStore {
             if tool == "dsh" && model.lowercased().hasPrefix("deepseek-") { provider = "deepseek" }
             if tool == "antigravity" { provider = AntigravityScanner.inferredProvider(for: model) }
         }
+        let timing = UsageTiming.sanitize(durationMs: durationMs, ttftMs: ttftMs,
+                                          outputTokens: output, quality: timingQuality)
         let verb = replace ? "INSERT OR REPLACE" : "INSERT OR IGNORE"
         let changed = try conn.execute(
             "\(verb) INTO usage_events (tool,src_key,session_id,project,ts,model,input,output,cache_read,cache_write,cost,"
-                + "time_quality,interval_start,cost_source,source_kind,source_scope,provider,price_version_id) "
-                + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                + "time_quality,interval_start,cost_source,source_kind,source_scope,provider,price_version_id,"
+                + "duration_ms,ttft_ms,timing_quality) "
+                + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [tool, srcKey, sessionID, project, ts, model, input, output, cacheRead, cacheWrite,
              cost as Any, quality, intervalStart as Any, costSource, sourceKind, sourceScope,
-             provider, priceVersionID as Any])
+             provider, priceVersionID as Any,
+             timing.durationMs as Any, timing.ttftMs as Any, timing.quality])
+        if !replace && changed == 0 && (timing.durationMs != nil || timing.ttftMs != nil) {
+            try updateEventTiming(tool: tool, srcKey: srcKey, outputTokens: output,
+                                  durationMs: timing.durationMs, ttftMs: timing.ttftMs,
+                                  timingQuality: timing.quality)
+        }
         if ["codex", "pi", "dsh", "kimi", "antigravity"].contains(tool), project.hasPrefix("/"), !srcKey.hasPrefix("cli|") {
             try recordProjectPath(tool: tool, srcKey: srcKey, path: project)
         }
         return changed
+    }
+
+    /// 仅补充或升级既有事件的计时信息（不改变 Token/成本与 added/updated 计数）。
+    /// 不以 derived 覆盖已有的 exact；允许同质量下更新更大的 duration_ms（如流式多块追加）。
+    public func updateEventTiming(tool: String, srcKey: String, outputTokens: Int64,
+                                  durationMs: Int64?, ttftMs: Int64?,
+                                  timingQuality: String) throws {
+        let timing = UsageTiming.sanitize(durationMs: durationMs, ttftMs: ttftMs,
+                                          outputTokens: outputTokens, quality: timingQuality)
+        guard timing.durationMs != nil || timing.ttftMs != nil else { return }
+        _ = try conn.execute("""
+            UPDATE usage_events
+            SET duration_ms=CASE
+                    WHEN ? IS NOT NULL AND (duration_ms IS NULL OR timing_quality!='exact' OR ?='exact') THEN ?
+                    ELSE duration_ms END,
+                ttft_ms=CASE
+                    WHEN ? IS NOT NULL AND (ttft_ms IS NULL OR timing_quality!='exact' OR ?='exact') THEN ?
+                    ELSE ttft_ms END,
+                timing_quality=CASE
+                    WHEN timing_quality='exact' THEN 'exact'
+                    WHEN ?!='' THEN ?
+                    ELSE timing_quality END
+            WHERE tool=? AND src_key=?
+            """, [timing.durationMs as Any, timing.quality, timing.durationMs as Any,
+                  timing.ttftMs as Any, timing.quality, timing.ttftMs as Any,
+                  timing.quality, timing.quality,
+                  tool, srcKey])
     }
 
     @discardableResult
@@ -792,7 +840,12 @@ public final class UsageStore {
         + " COALESCE(SUM(CASE WHEN cost IS NULL THEN 1 ELSE 0 END),0) AS unpriced,"
         + " COALESCE(SUM(CASE WHEN time_quality='observed' THEN \(UsageStore.tokensExpr) ELSE 0 END),0) AS estimated_tokens,"
         + " COALESCE(SUM(CASE WHEN time_quality='unallocated' THEN \(UsageStore.tokensExpr) ELSE 0 END),0) AS unallocated_tokens,"
-        + " COALESCE(SUM(cost),0) AS cost"
+        + " COALESCE(SUM(cost),0) AS cost,"
+        + " COALESCE(SUM(CASE WHEN duration_ms > 0 AND output > 0 THEN output ELSE 0 END),0) AS timed_output,"
+        + " COALESCE(SUM(CASE WHEN duration_ms > 0 AND output > 0 THEN duration_ms ELSE 0 END),0) AS timed_duration_ms,"
+        + " COALESCE(SUM(CASE WHEN duration_ms > 0 AND output > 0 THEN 1 ELSE 0 END),0) AS timed_events,"
+        + " COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE 0 END),0) AS ttft_sum_ms,"
+        + " COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END),0) AS ttft_events"
 
     /// 测试可覆盖范围边界（对齐 Python 测试 patch db._range_bounds）。
     public var rangeBoundsOverride: (Int64, Int64)?
@@ -897,6 +950,8 @@ public final class UsageStore {
         public var tokens: Int64 = 0, events: Int64 = 0, unpriced: Int64 = 0
         public var estimatedTokens: Int64 = 0, unallocatedTokens: Int64 = 0
         public var cost: Double = 0
+        public var timedOutput: Int64 = 0, timedDurationMs: Int64 = 0, timedEvents: Int64 = 0
+        public var ttftSumMs: Int64 = 0, ttftEvents: Int64 = 0
 
         /// 缓存命中只属于输入侧；模型输出不能进入命中率分母。
         public var inputSideTokens: Int64 { input + cacheRead + cacheWrite }
@@ -908,6 +963,18 @@ public final class UsageStore {
             return Double(cacheRead) / Double(inputSide) * 100
         }
 
+        /// 加权平均输出速度（tokens / 秒）；无有效计时样本时返回 nil。
+        public var outputTokensPerSecond: Double? {
+            guard timedDurationMs > 0, timedOutput > 0 else { return nil }
+            return Double(timedOutput) * 1000.0 / Double(timedDurationMs)
+        }
+
+        /// 平均首帧/首字延迟（毫秒）；无有效 TTFT 样本时返回 nil。
+        public var averageTtftMs: Double? {
+            guard ttftEvents > 0, ttftSumMs > 0 else { return nil }
+            return Double(ttftSumMs) / Double(ttftEvents)
+        }
+
         init(row: Row) {
             tool = row.string("tool")
             sessions = row.int("sessions")
@@ -917,6 +984,11 @@ public final class UsageStore {
             estimatedTokens = row.int("estimated_tokens")
             unallocatedTokens = row.int("unallocated_tokens")
             cost = row.double("cost")
+            timedOutput = row.int("timed_output")
+            timedDurationMs = row.int("timed_duration_ms")
+            timedEvents = row.int("timed_events")
+            ttftSumMs = row.int("ttft_sum_ms")
+            ttftEvents = row.int("ttft_events")
         }
         public init() {}
     }
@@ -938,6 +1010,11 @@ public final class UsageStore {
             total.estimatedTokens += row.estimatedTokens
             total.unallocatedTokens += row.unallocatedTokens
             total.cost += row.cost
+            total.timedOutput += row.timedOutput
+            total.timedDurationMs += row.timedDurationMs
+            total.timedEvents += row.timedEvents
+            total.ttftSumMs += row.ttftSumMs
+            total.ttftEvents += row.ttftEvents
         }
         total.cost = roundHalfEven(total.cost, 6)
         return (rows, total, try timeSummary(rangeKey: rangeKey, tool: tool))
@@ -1381,6 +1458,22 @@ public final class UsageStore {
         public var activityExact: Int64 = 0
         public var activityDerived: Int64 = 0
         public var skills: Int64 = 0
+
+        public init(tool: String, sessionID: String, project: String,
+                    workspacePath: String = "", workspaceExists: Bool = false,
+                    filePath: String = "", fileExists: Bool = false,
+                    lastSeen: String? = nil, firstTs: Int64? = nil, ts: Int64? = nil,
+                    model: String, models: [String] = [], title: String? = nil,
+                    stats: ToolStats, activityExact: Int64 = 0,
+                    activityDerived: Int64 = 0, skills: Int64 = 0) {
+            self.tool = tool; self.sessionID = sessionID; self.project = project
+            self.workspacePath = workspacePath; self.workspaceExists = workspaceExists
+            self.filePath = filePath; self.fileExists = fileExists
+            self.lastSeen = lastSeen; self.firstTs = firstTs; self.ts = ts
+            self.model = model; self.models = models; self.title = title
+            self.stats = stats; self.activityExact = activityExact
+            self.activityDerived = activityDerived; self.skills = skills
+        }
     }
 
     public func sessions(rangeKey: String = "all", tool: String? = nil,

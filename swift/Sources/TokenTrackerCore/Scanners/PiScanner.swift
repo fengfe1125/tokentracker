@@ -35,7 +35,7 @@ public struct PiScanner: ScannerAdapter {
 
     public func scan(_ store: UsageStore, _ prices: PriceTable, full: Bool) throws -> ScanOutcome {
         var cursor = try store.getScanCursor(tool: name)
-        let effectiveFull = full || activityNeedsBackfill(cursor)
+        let effectiveFull = full || activityNeedsBackfill(cursor) || UsageTiming.needsBackfill(cursor)
         var outcome = ScanOutcome()
         for base in roots {
             var files: [String] = []
@@ -119,13 +119,29 @@ public struct PiScanner: ScannerAdapter {
                         model: model, input: inp, output: outp, cacheRead: cr,
                         cacheWrite: cw, eventAtMs: ts)
                     let cost = sourceCost > 0 ? sourceCost : quote?.cost
+                    let explicitDuration = (msg["durationMs"] as? NSNumber)?.int64Value
+                    let objTS = parseTS(obj["timestamp"])
+                    let msgTS = parseTS(msg["timestamp"])
+                    let durationMs: Int64?
+                    let timingQuality: String
+                    if let explicitDuration, explicitDuration > 0 {
+                        durationMs = explicitDuration
+                        timingQuality = "exact"
+                    } else if objTS > 0, msgTS > 0, objTS > msgTS {
+                        durationMs = objTS - msgTS
+                        timingQuality = "derived"
+                    } else {
+                        durationMs = nil
+                        timingQuality = ""
+                    }
                     outcome.added += try store.putEvent(
                         tool: name, srcKey: key, sessionID: sessionID, project: project,
                         ts: ts, model: model, input: inp, output: outp,
                         cacheRead: cr, cacheWrite: cw, cost: cost,
                         costSource: sourceCost > 0 ? "native" : "estimate",
                         provider: quote?.provider ?? sourceProvider,
-                        priceVersionID: sourceCost > 0 ? nil : quote?.priceVersionID)
+                        priceVersionID: sourceCost > 0 ? nil : quote?.priceVersionID,
+                        durationMs: durationMs, ttftMs: nil, timingQuality: timingQuality)
                 }
                 cursor[path] = statKey.asDict
                 if let title {
@@ -134,6 +150,7 @@ public struct PiScanner: ScannerAdapter {
             }
         }
         markActivityCurrent(&cursor)
+        UsageTiming.markCurrent(&cursor)
         try store.setScanCursor(tool: name, cursor: cursor)
         return outcome
     }

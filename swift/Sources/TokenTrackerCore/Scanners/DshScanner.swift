@@ -44,6 +44,7 @@ public struct DshScanner: ScannerAdapter {
     public func scan(_ store: UsageStore, _ prices: PriceTable, full: Bool) throws -> ScanOutcome {
         var cursor = try store.getScanCursor(tool: name)
         let effectiveFull = full || activityNeedsBackfill(cursor)
+            || UsageTiming.needsBackfill(cursor)
             || jsonInt(cursor["dsh_usage_parser_version"]) != 1
         var outcome = ScanOutcome()
         var files: [String] = []
@@ -67,6 +68,7 @@ public struct DshScanner: ScannerAdapter {
             var sessionID = ""
             var project = parts.count >= 1 ? parts[0] : ""
             var model = ""
+            var stepStarts: [String: Int64] = [:]
             for (lineno, obj) in reader(path) {
                 let type = obj["type"] as? String ?? ""
                 if type == "session" {
@@ -74,6 +76,12 @@ public struct DshScanner: ScannerAdapter {
                     sessionID = !id.isEmpty ? id : (parts.count >= 2 ? parts[1] : "")
                     let cwd = obj["cwd"] as? String ?? ""
                     project = !cwd.isEmpty ? cwd : project
+                } else if type == "step/start" || type == "assistant/attempt" {
+                    let data = obj["data"] as? [String: Any] ?? [:]
+                    let turn = data["turn"].map { String(describing: $0) } ?? "None"
+                    let step = data["step"].map { String(describing: $0) } ?? "None"
+                    let startTs = jsonInt(obj["time"])
+                    if startTs > 0 { stepStarts["\(turn)|\(step)"] = startTs }
                 } else if type == "request/header" {
                     let data = obj["data"] as? [String: Any] ?? [:]
                     let header = data["header"] as? [String: Any] ?? [:]
@@ -153,6 +161,32 @@ public struct DshScanner: ScannerAdapter {
                     let turn = data["turn"].map { String(describing: $0) } ?? "None"
                     let step = data["step"].map { String(describing: $0) } ?? "None"
                     let key = "\(sid)|\(turn)|\(step)"
+                    let stepStartTs = stepStarts["\(turn)|\(step)"]
+                    var ttftMs: Int64?
+                    var durationMs: Int64?
+                    var timingQuality = ""
+                    if type == "assistant/message", let stream = data["stream"] as? [[String: Any]] {
+                        let times = stream.compactMap { entry -> Int64? in
+                            let t = jsonInt(entry["time"])
+                            return t > 0 ? t : nil
+                        }
+                        if let firstChunk = times.min(), let lastChunk = times.max() {
+                            if let stepStartTs, firstChunk > stepStartTs {
+                                ttftMs = firstChunk - stepStartTs
+                            }
+                            if lastChunk > firstChunk {
+                                durationMs = lastChunk - firstChunk
+                                timingQuality = "exact"
+                            } else if let stepStartTs, ts > stepStartTs {
+                                durationMs = ts - stepStartTs
+                                timingQuality = "derived"
+                            }
+                        }
+                    }
+                    if durationMs == nil, let stepStartTs, ts > stepStartTs {
+                        durationMs = ts - stepStartTs
+                        timingQuality = "derived"
+                    }
                     let quote = prices.quote(model: usageModel, input: inp, output: outp,
                                               cacheRead: cr, cacheWrite: cw, eventAtMs: ts)
                     outcome.added += try store.putEvent(
@@ -160,7 +194,8 @@ public struct DshScanner: ScannerAdapter {
                         ts: ts, model: usageModel, input: inp, output: outp,
                         cacheRead: cr, cacheWrite: cw, cost: quote?.cost,
                         provider: quote?.provider ?? (usageModel.lowercased().hasPrefix("deepseek-") ? "deepseek" : ""),
-                        priceVersionID: quote?.priceVersionID)
+                        priceVersionID: quote?.priceVersionID,
+                        durationMs: durationMs, ttftMs: ttftMs, timingQuality: timingQuality)
                     if sessionID.isEmpty {
                         let oldKey = "\(oldFallback)|\(turn)|\(step)"
                         outcome.updated += try replaceOldFallback(
@@ -196,6 +231,7 @@ public struct DshScanner: ScannerAdapter {
         }
         cursor["dsh_usage_parser_version"] = 1
         markActivityCurrent(&cursor)
+        UsageTiming.markCurrent(&cursor)
         try store.setScanCursor(tool: name, cursor: cursor)
         return outcome
     }

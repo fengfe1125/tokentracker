@@ -186,7 +186,9 @@ struct SessionDetailView: View {
                                         .font(.callout.monospacedDigit())
                                 }
                                 Text(UIFormat.sessionTokenBreakdown(model.stats, yi: yi)
-                                     + " · " + UIFormat.sessionCost(model.stats))
+                                     + " · " + UIFormat.sessionCost(model.stats)
+                                     + " · " + UIFormat.tokenSpeed(model.stats.outputTokensPerSecond)
+                                     + " · " + L10n.text("首帧 \(UIFormat.ttft(model.stats.averageTtftMs))"))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }

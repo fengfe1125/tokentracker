@@ -162,6 +162,21 @@ struct SessionMetadataRows: View {
                 }
             }
 
+            row(label: L10n.text("速度"), alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(L10n.text("输出 \(UIFormat.tokenSpeed(stats.outputTokensPerSecond))"))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(stats.outputTokensPerSecond != nil ? .primary : .tertiary)
+                        .help(UIFormat.speedTooltip(timedEvents: stats.timedEvents, totalEvents: stats.events))
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text(L10n.text("首帧 \(UIFormat.ttft(stats.averageTtftMs))"))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(stats.averageTtftMs != nil ? .primary : .tertiary)
+                        .help(UIFormat.ttftTooltip(ttftEvents: stats.ttftEvents, totalEvents: stats.events))
+                }
+            }
+
             row(label: L10n.text("文件"), alignment: .center) {
                 HStack(alignment: .center, spacing: 8) {
                     if displayFilePath.isEmpty {

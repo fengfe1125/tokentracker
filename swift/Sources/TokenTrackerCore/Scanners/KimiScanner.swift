@@ -76,6 +76,7 @@ public struct KimiScanner: ScannerAdapter {
             var project = ""
             var modelHint = ""
             var title: String?
+            var lastStepStartTs: Int64?
             for (_, obj) in iterJSONL(path) {
                 let kind = obj["kind"] as? String
                 let envelope = obj["envelope"] as? [String: Any] ?? [:]
@@ -133,9 +134,11 @@ public struct KimiScanner: ScannerAdapter {
                         agent: name, callID: callID, status: status,
                         endedAt: activityTS == 0 ? nil : activityTS,
                         durationMs: (payload["durationMs"] as? NSNumber)?.int64Value)
+                    if activityTS > 0 { lastStepStartTs = activityTS }
                 }
-                if title == nil && kind == "event" && envelope["type"] as? String == "turn.started" {
-                    if let prompt = payload["prompt"] as? String,
+                if kind == "event" && envelope["type"] as? String == "turn.started" {
+                    if activityTS > 0 { lastStepStartTs = activityTS }
+                    if title == nil, let prompt = payload["prompt"] as? String,
                        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         title = cleanSessionTitle(prompt)
                     }
@@ -160,6 +163,8 @@ public struct KimiScanner: ScannerAdapter {
                 // 事件日志不携带模型字段，默认 kimi-code（k3 家族）
                 let model = modelHint.isEmpty ? "kimi-code" : modelHint
                 let ts = parseTS(jsonOrAny(envelope["timestamp"], obj["time"]))
+                let durationMs: Int64? = (lastStepStartTs != nil && ts > lastStepStartTs!) ? (ts - lastStepStartTs!) : nil
+                lastStepStartTs = nil
                 let key = "\(sessionID)|step|\((obj["seq"] as? NSNumber).map { $0.stringValue } ?? "None")"
                 let quote = prices.quote(provider: "moonshot", model: model, input: inp, output: outp,
                                          cacheRead: cr, cacheWrite: cw, eventAtMs: ts)
@@ -167,7 +172,8 @@ public struct KimiScanner: ScannerAdapter {
                     tool: name, srcKey: key, sessionID: sessionID, project: project,
                     ts: ts, model: model, input: inp, output: outp,
                     cacheRead: cr, cacheWrite: cw, cost: quote?.cost,
-                    provider: quote?.provider ?? "moonshot", priceVersionID: quote?.priceVersionID)
+                    provider: quote?.provider ?? "moonshot", priceVersionID: quote?.priceVersionID,
+                    durationMs: durationMs, ttftMs: nil, timingQuality: durationMs != nil ? "derived" : "")
             }
             cursor[path] = statKey.asDict
             if let title {
@@ -210,10 +216,11 @@ public struct KimiScanner: ScannerAdapter {
 
     public func scan(_ store: UsageStore, _ prices: PriceTable, full: Bool) throws -> ScanOutcome {
         var cursor = try store.getScanCursor(tool: name)
-        let effectiveFull = full || activityNeedsBackfill(cursor)
+        let effectiveFull = full || activityNeedsBackfill(cursor) || UsageTiming.needsBackfill(cursor)
         let journal = try scanJournal(store, prices, cursor: &cursor, full: effectiveFull)
         let cli = try scanCLI(store, prices, cursor: &cursor, full: effectiveFull)
         markActivityCurrent(&cursor)
+        UsageTiming.markCurrent(&cursor)
         try store.setScanCursor(tool: name, cursor: cursor)
         return ScanOutcome(added: journal.added + cli.added,
                            updated: journal.updated + cli.updated,

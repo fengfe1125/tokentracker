@@ -286,6 +286,76 @@ final class StoreMigrationTests: XCTestCase {
         XCTAssertEqual(backups.count, 1)
     }
 
+    func testV8ToV9AddsTimingColumnsAndPreservesWeeklyReports() throws {
+        let tmp = try TempDir()
+        let path = tmp.path("usage.db")
+        // 手动构造不含 v9 计时列的 v8 数据库以及旧版周报 JSON
+        do {
+            let conn = try SQLiteConnection(path: path)
+            _ = try conn.execute("""
+                CREATE TABLE usage_events (
+                    id INTEGER PRIMARY KEY, tool TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+                    project TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
+                    input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+                    cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0,
+                    cost REAL, src_key TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '', price_version_id TEXT,
+                    time_quality TEXT NOT NULL DEFAULT 'exact', interval_start INTEGER,
+                    cost_source TEXT NOT NULL DEFAULT 'estimate',
+                    source_kind TEXT NOT NULL DEFAULT '', source_scope TEXT NOT NULL DEFAULT '',
+                    UNIQUE(tool, src_key)
+                )
+                """)
+            for stmt in UsageStore.insightsSchema.split(separator: ";") {
+                let s = stmt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { _ = try conn.execute(s) }
+            }
+            _ = try conn.execute(
+                "INSERT INTO usage_events(tool,session_id,ts,model,input,output,src_key) VALUES ('claude','s1',1796230800000,'claude-opus-5-5',1000,200,'k1')")
+            let legacyReportJSON = """
+                {"id":"week:2026-11-09","generatedAt":1000,"ruleVersion":1,"query":{"start":1794153600000,"end":1794758400000,"timeZoneID":"Asia/Shanghai"},"totals":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"records":1,"sessions":1,"unpriced":0,"estimatedTokens":0,"cost":0.1,"unallocatedTokens":0,"unallocatedCost":0},"previous":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"records":0,"sessions":0,"unpriced":0,"estimatedTokens":0,"cost":0,"unallocatedTokens":0,"unallocatedCost":0},"projects":[],"models":[],"costSources":[],"budgets":[],"health":[],"activityCount":0}
+                """
+            _ = try conn.execute("INSERT INTO weekly_reports VALUES ('week:2026-11-09', 1000, ?)", [legacyReportJSON])
+            _ = try conn.execute("PRAGMA user_version=8")
+            try conn.commit()
+        }
+
+        let store = try UsageStore(path: path)
+        XCTAssertEqual(try store.conn.scalarInt("PRAGMA user_version"), Int64(UsageStore.schemaVersion))
+        let cols = Set(try store.conn.query("PRAGMA table_info(usage_events)").map { $0.string("name") })
+        XCTAssertTrue(cols.contains("duration_ms"))
+        XCTAssertTrue(cols.contains("ttft_ms"))
+        XCTAssertTrue(cols.contains("timing_quality"))
+
+        let reports = try store.weeklyReports()
+        XCTAssertEqual(reports.count, 1)
+        XCTAssertEqual(reports[0].totals.tokens, 150)
+        XCTAssertNil(reports[0].totals.outputTokensPerSecond)
+
+        // 写入带计时事件，验证加权输出速度与首帧延迟聚合
+        try store.putEvent(tool: "claude", srcKey: "k2", sessionID: "s1", ts: 1_796_230_805_000,
+                           model: "claude-opus-5-5", input: 500, output: 300,
+                           durationMs: 3_000, ttftMs: 1_500, timingQuality: "derived")
+        try store.putEvent(tool: "claude", srcKey: "k3", sessionID: "s1", ts: 1_796_230_815_000,
+                           model: "claude-opus-5-5", input: 500, output: 100,
+                           durationMs: 1_000, ttftMs: 500, timingQuality: "derived")
+        let stats = try store.stats().total
+        // (300 + 100) / (3s + 1s) = 100 tok/s，k1 无计时不进入分母
+        XCTAssertEqual(try XCTUnwrap(stats.outputTokensPerSecond), 100.0, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(stats.averageTtftMs), 1000.0, accuracy: 1e-6)
+        XCTAssertEqual(stats.timedEvents, 2)
+        XCTAssertEqual(stats.ttftEvents, 2)
+        XCTAssertEqual(stats.events, 3)
+
+        let totals = try store.usageTotals(UsageQuery())
+        XCTAssertEqual(try XCTUnwrap(totals.outputTokensPerSecond), 100.0, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(totals.averageTtftMs), 1000.0, accuracy: 1e-6)
+
+        let backups = try FileManager.default.contentsOfDirectory(atPath: tmp.url.path)
+            .filter { $0.hasPrefix("usage.db.v8.backup-") }
+        XCTAssertEqual(backups.count, 1)
+    }
+
     /// 对齐 test_failed_upgrade_rolls_back_schema_and_values。
     func testFailedUpgradeRollsBack() throws {
         let tmp = try TempDir()

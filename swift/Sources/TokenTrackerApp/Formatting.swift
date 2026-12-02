@@ -163,6 +163,70 @@ enum UIFormat {
     static func percent(_ v: Double?) -> String {
         v.map { String(format: "%.1f%%", $0) } ?? "—"
     }
+
+    /// 输出速度格式化：如 "112 tok/s" 或 "58.4 tok/s"，缺失返回 "—"。
+    static func tokenSpeed(_ tokPerSec: Double?) -> String {
+        guard let v = tokPerSec, v.isFinite, v > 0 else { return "—" }
+        if v >= 100 {
+            return "\(Int(v.rounded())) tok/s"
+        }
+        return String(format: "%.1f tok/s", v)
+    }
+
+    /// 首帧/首字延迟格式化：如 "420ms" / "1.82s" / "12.4s"，缺失返回 "—"。
+    static func ttft(_ ms: Double?) -> String {
+        guard let ms, ms.isFinite, ms > 0 else { return "—" }
+        if ms < 1000 {
+            return "\(Int(ms.rounded()))ms"
+        }
+        let sec = ms / 1000
+        if sec < 10 {
+            return String(format: "%.2fs", sec)
+        }
+        if sec < 60 {
+            return String(format: "%.1fs", sec)
+        }
+        return String(format: "%.1fm", sec / 60)
+    }
+
+    /// 实时耗时格式化：如 "14s" 或 "2m 08s"。
+    static func elapsedSeconds(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        if total < 60 { return "\(total)s" }
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%dm %02ds", mins, secs)
+    }
+
+    /// 输出速度悬停说明（注明有效计时样本占比）。
+    static func speedTooltip(timedEvents: Int64, totalEvents: Int64) -> String {
+        guard timedEvents > 0, totalEvents > 0 else {
+            return L10n.text("当前范围无有效计时样本（该工具日志未提供耗时）")
+        }
+        let pct = share(timedEvents, of: totalEvents)
+        return L10n.text("输出速度（按输出 Token 加权平均）· 有效样本 \(timedEvents) / \(totalEvents) 条（\(pct)）")
+    }
+
+    /// 首帧延迟悬停说明（注明有效 TTFT 样本占比）。
+    static func ttftTooltip(ttftEvents: Int64, totalEvents: Int64) -> String {
+        guard ttftEvents > 0, totalEvents > 0 else {
+            return L10n.text("当前范围无首帧延迟样本（该工具日志未记录首字时间）")
+        }
+        let pct = share(ttftEvents, of: totalEvents)
+        return L10n.text("首帧延迟（TTFT 均值）· 有效样本 \(ttftEvents) / \(totalEvents) 条（\(pct)）")
+    }
+
+    /// 紧凑单行性能摘要（如 "112 tok/s · 首帧 1.82s"），均缺失返回 nil。
+    static func performanceCompact(speed: Double?, ttftMs: Double?) -> String? {
+        var parts: [String] = []
+        if let speed, speed.isFinite, speed > 0 {
+            parts.append(tokenSpeed(speed))
+        }
+        if let ttftMs, ttftMs.isFinite, ttftMs > 0 {
+            parts.append(L10n.text("首帧 \(ttft(ttftMs))"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 }
 
 extension UIFormat {

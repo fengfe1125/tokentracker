@@ -10,7 +10,7 @@ import Foundation
 
 public enum TokenTrackerCore {
     /// ~/.tokentracker/usage.db 的 schema 版本。
-    public static let schemaVersion = 8
+    public static let schemaVersion = 9
 
     /// 冻结差分基线 Fixtures/differential/expected.json 的格式版本。
     public static let differentialFormatVersion = 4
@@ -20,5 +20,5 @@ public enum TokenTrackerCore {
     public static let publicStatsFormatVersion = 1
 
     /// 应用版本，打包脚本写入 Info.plist。
-    public static let version = "0.6.9-beta.2"
+    public static let version = "0.6.9"
 }

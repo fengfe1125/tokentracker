@@ -236,6 +236,22 @@ struct SessionsView: View {
                     .help(UIFormat.sessionTokenBreakdown(row.stats, yi: yi))
             }
             .width(min: 58, ideal: 64, max: 96)
+            TableColumn(L10n.text("速度"), value: \SessionRowModel.sortSpeed) { row in
+                Text(row.speedLabel)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(row.stats.outputTokensPerSecond != nil ? .primary : .tertiary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .help(UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
+            }
+            .width(min: 62, ideal: 72, max: 96)
+            TableColumn(L10n.text("首帧"), value: \SessionRowModel.sortTtft) { row in
+                Text(row.ttftLabel)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(row.stats.averageTtftMs != nil ? .secondary : .tertiary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .help(UIFormat.ttftTooltip(ttftEvents: row.stats.ttftEvents, totalEvents: row.stats.events))
+            }
+            .width(min: 52, ideal: 60, max: 84)
             TableColumn(L10n.text("成本"), value: \SessionRowModel.cost) { row in
                 Text(row.costLabel)
                     .font(.callout.monospacedDigit())
@@ -337,6 +353,8 @@ struct SessionRowModel: Identifiable {
     let dateText: String?
     let fullTimeText: String
     let costLabel: String
+    let speedLabel: String
+    let ttftLabel: String
 
     init(row: UsageStore.SessionRow) {
         self.init(row: row, today: UIFormat.todayString)
@@ -412,6 +430,8 @@ struct SessionRowModel: Identifiable {
             firstMs: row.firstTs, lastMs: row.ts, fallbackLastSeen: row.lastSeen
         )
         self.costLabel = UIFormat.sessionCost(row.stats)
+        self.speedLabel = UIFormat.tokenSpeed(row.stats.outputTokensPerSecond)
+        self.ttftLabel = UIFormat.ttft(row.stats.averageTtftMs)
     }
 
     var tool: String { row.tool }
@@ -432,6 +452,8 @@ struct SessionRowModel: Identifiable {
     var skills: Int64 { row.skills }
     var tokens: Int64 { row.stats.tokens }
     var cost: Double { row.stats.cost }
+    var sortSpeed: Double { row.stats.outputTokensPerSecond ?? -1 }
+    var sortTtft: Double { row.stats.averageTtftMs ?? -1 }
     var isUnpriced: Bool { row.stats.events > 0 && row.stats.unpriced == row.stats.events }
 }
 

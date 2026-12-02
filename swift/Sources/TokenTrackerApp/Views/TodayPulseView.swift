@@ -348,6 +348,9 @@ struct TodayPulseView: View {
         if row.folderShort != "—" { parts.append(row.folderShort) }
         let time = compactTodayTimeRange(row.fullTimeText, todayPrefix: todayPrefix)
         if time != "—" { parts.append(time) }
+        if let speed = row.stats.outputTokensPerSecond {
+            parts.append(UIFormat.tokenSpeed(speed))
+        }
         return parts.joined(separator: " · ")
     }
 

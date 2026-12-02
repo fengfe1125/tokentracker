@@ -199,7 +199,9 @@ public struct CodexScanner: ScannerAdapter {
     private func put(_ store: UsageStore, _ prices: PriceTable, key: String, sid: String,
                      turn: String, model: String, ts: Int64,
                      counts: (Int64, Int64, Int64, Int64), kind: String,
-                     project: String = "", quality: String = "exact") throws -> (Int, Int) {
+                     project: String = "", quality: String = "exact",
+                     durationMs: Int64? = nil, ttftMs: Int64? = nil,
+                     timingQuality: String = "") throws -> (Int, Int) {
         let n = normalized(counts)
         let quote = prices.quote(provider: "openai", model: model, input: n.0, output: n.1,
                                  cacheRead: n.2, cacheWrite: n.3, eventAtMs: ts)
@@ -211,7 +213,8 @@ public struct CodexScanner: ScannerAdapter {
                            cost: quote?.cost, replace: true,
                            timeQuality: ts > 0 ? quality : "unallocated",
                            costSource: "estimate", sourceKind: kind, sourceScope: turn,
-                           provider: quote?.provider ?? "openai", priceVersionID: quote?.priceVersionID)
+                           provider: quote?.provider ?? "openai", priceVersionID: quote?.priceVersionID,
+                           durationMs: durationMs, ttftMs: ttftMs, timingQuality: timingQuality)
         return exists ? (0, 1) : (1, 0)
     }
 
@@ -371,6 +374,49 @@ public struct CodexScanner: ScannerAdapter {
 
     // -------------------------------------------------------- JSONL 源 ----
 
+    /// 从 logs_*.sqlite 读取每个 thread 的流式首个输出项到达时间（毫秒），用于推导 Codex TTFT。
+    private func loadSQLiteStreamStarts() -> [String: [Int64]] {
+        guard FileManager.default.fileExists(atPath: logsDB),
+              let src = try? sqliteRO(logsDB),
+              let rows = try? src.query(
+                "SELECT thread_id,ts,ts_nanos FROM logs WHERE target='codex_core::stream_events_utils' "
+                    + "AND thread_id IS NOT NULL AND thread_id!='' "
+                    + "AND feedback_log_body LIKE '%try_run_sampling_request%Output item%' "
+                    + "AND feedback_log_body NOT LIKE '%handle_output_item_done%' "
+                    + "ORDER BY id")
+        else { return [:] }
+        var map: [String: [Int64]] = [:]
+        for row in rows {
+            let tid = row.string("thread_id")
+            guard !tid.isEmpty else { continue }
+            let tsRaw = row.int64OrZero("ts")
+            guard tsRaw > 0 else { continue }
+            let ms: Int64
+            if tsRaw > Int64(1e14) {
+                ms = tsRaw / 1_000_000
+            } else if tsRaw < Int64(1e11) {
+                ms = tsRaw * 1000 + row.int("ts_nanos") / 1_000_000
+            } else {
+                ms = tsRaw
+            }
+            map[tid, default: []].append(ms)
+        }
+        for key in map.keys { map[key]?.sort() }
+        return map
+    }
+
+    private func firstStreamStart(in sorted: [Int64]?, after startMs: Int64, through endMs: Int64) -> Int64? {
+        guard let sorted, !sorted.isEmpty, endMs > startMs else { return nil }
+        // 二分查找首个 > startMs 且 <= endMs 的时间戳
+        var lo = 0, hi = sorted.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sorted[mid] <= startMs { lo = mid + 1 } else { hi = mid }
+        }
+        guard lo < sorted.count, sorted[lo] <= endMs else { return nil }
+        return sorted[lo]
+    }
+
     struct RolloutEvent {
         var key: String?
         var sid = ""
@@ -380,16 +426,22 @@ public struct CodexScanner: ScannerAdapter {
         var counts = (Int64(0), Int64(0), Int64(0), Int64(0))
         var project = ""
         var quality = "exact"
+        var durationMs: Int64?
+        var ttftMs: Int64?
+        var timingQuality = ""
         var title: String?
     }
 
-    private func rolloutEvents(_ path: String) -> [RolloutEvent] {
+    private func rolloutEvents(_ path: String, streamStartsByThread: [String: [Int64]] = [:]) -> [RolloutEvent] {
         var events: [RolloutEvent] = []
         var sid = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
         var project = (path as NSString).deletingLastPathComponent
         var model = "", turn = ""
         var sidFromMeta = false
         var previous: (Int64, Int64, Int64, Int64)?
+        var stepStartTs: Int64?
+        var pendingNextStartTs: Int64?
+        var lastAssistantEndTs: Int64?
         struct FallbackKey: Hashable {
             let turn: String
             let ts: Int64
@@ -413,6 +465,7 @@ public struct CodexScanner: ScannerAdapter {
             }
             let payload = obj["payload"] as? [String: Any] ?? [:]
             let kind = obj["type"] as? String
+            let lineTs = timestamp(obj["timestamp"])
             if kind == "session_meta" {
                 // 子代理/fork 的 rollout 会重放父会话的 session_meta：只有首条（自身）
                 // 有权决定 sid，否则子会话用量记到父会话头上，且子会话的 SQLite
@@ -427,17 +480,34 @@ public struct CodexScanner: ScannerAdapter {
             if kind == "turn_context" {
                 if let m = payload["model"] as? String, !m.isEmpty { model = m }
                 if let t = payload["turn_id"] as? String, !t.isEmpty { turn = t }
+                if lineTs > 0 { stepStartTs = lineTs; pendingNextStartTs = nil; lastAssistantEndTs = nil }
                 continue
             }
             if kind == "event_msg" && payload["type"] as? String == "task_started" {
                 turn = (payload["turn_id"] as? String) ?? ""
+                if lineTs > 0 && stepStartTs == nil { stepStartTs = lineTs }
                 continue
             }
             if kind == "event_msg" && ["task_complete", "turn_aborted"].contains(payload["type"] as? String) {
                 turn = ""
+                stepStartTs = nil; pendingNextStartTs = nil; lastAssistantEndTs = nil
                 continue
             }
-            let ts = timestamp(obj["timestamp"])
+            if kind == "response_item", lineTs > 0 {
+                let itemType = payload["type"] as? String ?? ""
+                let role = payload["role"] as? String ?? ""
+                if CodexScanner.toolOutputTypes.contains(itemType) {
+                    // 工具输出紧邻本步 token_count 之前到达：暂存为下一步的请求起点，不覆盖本步起点
+                    pendingNextStartTs = lineTs
+                } else if role == "user" {
+                    stepStartTs = lineTs; pendingNextStartTs = nil; lastAssistantEndTs = nil
+                } else if CodexScanner.toolCallTypes.contains(itemType)
+                    || itemType == "reasoning"
+                    || (itemType == "message" && role == "assistant") {
+                    lastAssistantEndTs = lineTs
+                }
+            }
+            let ts = lineTs
             let quality = "exact"
             let eventTurn = (payload["turn_id"] as? String) ?? (obj["turn_id"] as? String) ?? turn
             var counts: (Int64, Int64, Int64, Int64)?
@@ -485,9 +555,30 @@ public struct CodexScanner: ScannerAdapter {
             }
             guard let finalCounts = counts,
                   finalCounts != (Int64(0), Int64(0), Int64(0), Int64(0)) else { continue }
+            var durationMs: Int64?
+            var ttftMs: Int64?
+            var timingQuality = ""
+            let endTs = lastAssistantEndTs ?? ts
+            if let start = stepStartTs, endTs > start {
+                if let firstStart = firstStreamStart(in: streamStartsByThread[sid], after: start, through: endTs) {
+                    ttftMs = firstStart - start
+                    let decodeMs = endTs - firstStart
+                    durationMs = decodeMs >= UsageTiming.minDurationMs ? decodeMs : (endTs - start)
+                    timingQuality = "derived"
+                } else {
+                    durationMs = endTs - start
+                    timingQuality = "derived"
+                }
+            }
+            if ts > 0 {
+                stepStartTs = pendingNextStartTs ?? ts
+            }
+            pendingNextStartTs = nil
+            lastAssistantEndTs = nil
             events.append(RolloutEvent(key: "legacy|\(path)|\(lineno)", sid: sid,
                                        turn: eventTurn, model: model, ts: ts,
-                                       counts: finalCounts, project: project, quality: quality))
+                                       counts: finalCounts, project: project, quality: quality,
+                                       durationMs: durationMs, ttftMs: ttftMs, timingQuality: timingQuality))
         }
         if let title {
             events.append(RolloutEvent(key: nil, sid: sid, project: project, title: title))
@@ -687,11 +778,12 @@ public struct CodexScanner: ScannerAdapter {
             }
         }
         allFiles.sort()
-        for path in allFiles {
-            if !full && !fingerprintChanged(cursor: cursor, path: path) { continue }
+        let changedFiles = allFiles.filter { full || fingerprintChanged(cursor: cursor, path: $0) }
+        let streamStartsByThread = changedFiles.isEmpty ? [:] : loadSQLiteStreamStarts()
+        for path in changedFiles {
             guard let statKey = StatKey(path: path) else { continue }
             files += 1
-            for event in rolloutEvents(path) {
+            for event in rolloutEvents(path, streamStartsByThread: streamStartsByThread) {
                 guard let key = event.key else {   // 会话标题事件：首个真实用户消息
                     if let title = event.title {
                         try store.setSessionTitle(tool: name, sessionID: event.sid, title: title)
@@ -703,7 +795,9 @@ public struct CodexScanner: ScannerAdapter {
                 let (a, u) = try put(store, prices, key: key, sid: event.sid, turn: event.turn,
                                      model: event.model, ts: event.ts, counts: event.counts,
                                      kind: CodexScanner.kindJSONL, project: event.project,
-                                     quality: event.quality)
+                                     quality: event.quality,
+                                     durationMs: event.durationMs, ttftMs: event.ttftMs,
+                                     timingQuality: event.timingQuality)
                 try replaceSQLiteScope(store, prices, event: event, previousJSONL: previousJSONL)
                 added += a
                 updated += u
@@ -723,6 +817,7 @@ public struct CodexScanner: ScannerAdapter {
         let effectiveFull = full
             || (cursor["parser_version"] as? NSNumber)?.intValue != CodexScanner.parserVersion
             || activityNeedsBackfill(cursor)
+            || UsageTiming.needsBackfill(cursor)
         // 数据源删除、插入、游标移动一起回滚（即使调用方捕获后继续其他工具）。
         _ = try store.conn.execute("SAVEPOINT codex_scan")
         do {
@@ -742,6 +837,7 @@ public struct CodexScanner: ScannerAdapter {
             }
             cursor["parser_version"] = CodexScanner.parserVersion
             markActivityCurrent(&cursor)
+            UsageTiming.markCurrent(&cursor)
             let cursorJSON = String(data: try JSONSerialization.data(withJSONObject: cursor),
                                     encoding: .utf8) ?? "{}"
             _ = try store.conn.execute("INSERT OR REPLACE INTO scan_state(tool,cursor) VALUES (?,?)",

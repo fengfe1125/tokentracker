@@ -28,13 +28,90 @@ public struct ClaudeScanner: ScannerAdapter {
         return fallback
     }
 
+    private struct MessageTiming {
+        var requestTs: Int64?
+        var requestIsApiRequest: Bool
+        var firstTokenTs: Int64?
+        var firstBlockTs: Int64
+        var lastBlockTs: Int64
+    }
+
+    private struct TimingTracker {
+        var lastApiRequestTs: Int64?
+        var lastUserTriggerTs: Int64?
+        var messages: [String: MessageTiming] = [:]
+
+        mutating func observeNonUsage(type: String, ts: Int64) {
+            guard ts > 0 else { return }
+            if type == "api-request" {
+                lastApiRequestTs = ts
+            } else if type == "user" {
+                lastUserTriggerTs = ts
+                lastApiRequestTs = nil
+            }
+        }
+
+        mutating func recordAssistant(sourceKey: String, ts: Int64,
+                                      thinkingDurationMs: Int64?,
+                                      toolInputStreamMs: Int64?) -> (durationMs: Int64?, ttftMs: Int64?, quality: String) {
+            let candidateFirst: Int64? = {
+                if let td = thinkingDurationMs, td > 0 { return ts - td }
+                if let tsMs = toolInputStreamMs, tsMs > 0 { return ts - tsMs }
+                return nil
+            }()
+            var state: MessageTiming
+            if var existing = messages[sourceKey] {
+                existing.firstBlockTs = min(existing.firstBlockTs, ts)
+                existing.lastBlockTs = max(existing.lastBlockTs, ts)
+                if existing.firstTokenTs == nil, let candidateFirst {
+                    existing.firstTokenTs = candidateFirst
+                }
+                state = existing
+            } else {
+                let reqTs = lastApiRequestTs ?? lastUserTriggerTs
+                let isApi = lastApiRequestTs != nil
+                lastApiRequestTs = nil
+                lastUserTriggerTs = nil
+                state = MessageTiming(
+                    requestTs: reqTs,
+                    requestIsApiRequest: isApi,
+                    firstTokenTs: candidateFirst,
+                    firstBlockTs: ts,
+                    lastBlockTs: ts)
+            }
+            messages[sourceKey] = state
+
+            var durationMs: Int64?
+            var ttftMs: Int64?
+            if let firstTokenTs = state.firstTokenTs {
+                let span = state.lastBlockTs - firstTokenTs
+                if span > 0 { durationMs = span }
+                if state.requestIsApiRequest, let req = state.requestTs, firstTokenTs > req {
+                    ttftMs = firstTokenTs - req
+                }
+            } else if let req = state.requestTs, state.lastBlockTs > req {
+                durationMs = state.lastBlockTs - req
+            } else if state.lastBlockTs > state.firstBlockTs {
+                durationMs = state.lastBlockTs - state.firstBlockTs
+            }
+            let quality = (durationMs != nil || ttftMs != nil) ? "derived" : ""
+            return (durationMs, ttftMs, quality)
+        }
+    }
+
     /// 解析一行 → (added, 标题候选)。标题 = 首个真实用户消息。
     private func scanLine(_ obj: [String: Any], fallbackKey: String, sessionID: String,
                           slug: String, mtimeMs: Int64, prices: PriceTable,
-                          store: UsageStore) throws -> (Int, Int, Int, Int, String?) {
+                          store: UsageStore,
+                          timing: inout TimingTracker) throws -> (Int, Int, Int, Int, String?) {
         let title = userText(obj)
         let msg = obj["message"] as? [String: Any] ?? [:]
-        let ts = ms(fromTS: obj["timestamp"] as? String, fallback: mtimeMs)
+        let rawLineType = obj["type"] as? String ?? ""
+        let parsedTs = (obj["timestamp"] as? String).flatMap(parseISODateMs)
+        let ts = parsedTs ?? mtimeMs
+        if rawLineType == "api-request" || rawLineType == "user" {
+            timing.observeNonUsage(type: rawLineType, ts: parsedTs ?? 0)
+        }
         var activityAdded = 0, activityUpdated = 0
         for (index, value) in (msg["content"] as? [Any] ?? []).enumerated() {
             guard let part = value as? [String: Any] else { continue }
@@ -67,6 +144,13 @@ public struct ClaudeScanner: ScannerAdapter {
         let model = jsonOrString(msg["model"], obj["model"])
         let key = (msg["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "\(sessionID)|\(fallbackKey)"
         let sourceKey = "\(sessionID)|\(key)"
+        let thinkingDur = (obj["thinkingDurationMs"] as? NSNumber)?.int64Value
+        let toolStreamDur = (obj["toolInputStreamMs"] as? NSNumber)?.int64Value
+        let measured = parsedTs != nil
+            ? timing.recordAssistant(sourceKey: sourceKey, ts: parsedTs!,
+                                     thinkingDurationMs: thinkingDur,
+                                     toolInputStreamMs: toolStreamDur)
+            : (durationMs: nil as Int64?, ttftMs: nil as Int64?, quality: "")
         if let cwd = obj["cwd"] as? String {
             try store.recordProjectPath(tool: name, srcKey: sourceKey, path: cwd)
         }
@@ -82,6 +166,11 @@ public struct ClaudeScanner: ScannerAdapter {
             cw = max(cw, old.int("cache_write"))
             if (inp, outp, cr, cw) == (old.int("input"), old.int("output"),
                                        old.int("cache_read"), old.int("cache_write")) {
+                if measured.durationMs != nil || measured.ttftMs != nil {
+                    try store.updateEventTiming(tool: name, srcKey: sourceKey, outputTokens: outp,
+                                                durationMs: measured.durationMs, ttftMs: measured.ttftMs,
+                                                timingQuality: measured.quality)
+                }
                 return (0, 0, activityAdded, activityUpdated, title.isEmpty ? nil : title)
             }
         }
@@ -92,7 +181,9 @@ public struct ClaudeScanner: ScannerAdapter {
                                        model: model, input: inp, output: outp,
                                        cacheRead: cr, cacheWrite: cw, cost: quote?.cost,
                                        replace: old != nil,
-                                       provider: quote?.provider ?? "anthropic", priceVersionID: quote?.priceVersionID)
+                                       provider: quote?.provider ?? "anthropic", priceVersionID: quote?.priceVersionID,
+                                       durationMs: measured.durationMs, ttftMs: measured.ttftMs,
+                                       timingQuality: measured.quality)
         return old == nil
             ? (added, 0, activityAdded, activityUpdated, title.isEmpty ? nil : title)
             : (0, 1, activityAdded, activityUpdated, title.isEmpty ? nil : title)
@@ -102,6 +193,7 @@ public struct ClaudeScanner: ScannerAdapter {
         var cursor = try store.getScanCursor(tool: name)
         let effectiveFull = full || (cursor["parser_version"] as? NSNumber)?.intValue != Self.parserVersion
             || activityNeedsBackfill(cursor)
+            || UsageTiming.needsBackfill(cursor)
         var outcome = ScanOutcome()
         guard let enumerator = FileManager.default.enumerator(atPath: root) else { return outcome }
         // 收集 (dirpath, filename)；os.walk 跨目录顺序无关（结果集按 src_key 落库后排序导出），
@@ -143,30 +235,39 @@ public struct ClaudeScanner: ScannerAdapter {
                     newOffset = offset
                 }
             }
+            var timing = TimingTracker()
             if delta == nil {
                 // 全量解析：行号兜底键，与历史数据幂等
                 for (lineno, obj) in iterJSONL(path) {
                     let (a, u, aa, au, t) = try scanLine(obj, fallbackKey: String(lineno),
                                               sessionID: sessionID, slug: slug,
-                                              mtimeMs: mtimeMs, prices: prices, store: store)
+                                              mtimeMs: mtimeMs, prices: prices, store: store,
+                                              timing: &timing)
                     outcome.added += a; outcome.updated += u
                     outcome.activityAdded += aa; outcome.activityUpdated += au
                     if let t, title == nil { title = t }
                 }
                 newOffset = statKey.s
             } else if let delta {
+                if let savedReq = (cursor[path] as? [String: Any])?["last_req_ts"] as? NSNumber {
+                    timing.lastApiRequestTs = savedReq.int64Value
+                }
                 // 增量解析：字节偏移兜底键（仅追加文件中稳定）
                 for (lineOffset, obj) in delta {
                     let (a, u, aa, au, t) = try scanLine(obj, fallbackKey: "b\(lineOffset)",
                                               sessionID: sessionID, slug: slug,
-                                              mtimeMs: mtimeMs, prices: prices, store: store)
+                                              mtimeMs: mtimeMs, prices: prices, store: store,
+                                              timing: &timing)
                     outcome.added += a; outcome.updated += u
                     outcome.activityAdded += aa; outcome.activityUpdated += au
                     if let t, title == nil { title = t }
                 }
             }
-            var snapshot = statKey.asDict
+            var snapshot: [String: Any] = statKey.asDict
             snapshot["o"] = newOffset
+            if let reqTs = timing.lastApiRequestTs {
+                snapshot["last_req_ts"] = reqTs
+            }
             cursor[path] = snapshot
             if let title {
                 // 增量只读到新增的行：已有标题时保留首条消息，不被后面的消息顶掉
@@ -176,6 +277,7 @@ public struct ClaudeScanner: ScannerAdapter {
         }
         cursor["parser_version"] = Self.parserVersion
         markActivityCurrent(&cursor)
+        UsageTiming.markCurrent(&cursor)
         try store.setScanCursor(tool: name, cursor: cursor)
         return outcome
     }

@@ -24,6 +24,16 @@ struct TotalsView: View {
 
     private func compact(_ value: Int64) -> String { UIFormat.compact(value, yi: yi) }
 
+    private var speedCaption: String {
+        guard totals.timedEvents > 0, totals.records > 0 else { return L10n.text("无计时样本") }
+        return L10n.text("\(totals.timedEvents)/\(totals.records) 样本")
+    }
+
+    private var ttftCaption: String {
+        guard totals.ttftEvents > 0, totals.records > 0 else { return L10n.text("无首帧样本") }
+        return L10n.text("\(totals.ttftEvents)/\(totals.records) 样本")
+    }
+
     @ViewBuilder
     private var tiles: some View {
         Group {
@@ -36,14 +46,20 @@ struct TotalsView: View {
             StatTile(title: L10n.text("缓存命中率"), value: UIFormat.percent(cacheHitRate)) {
                 MeterBar(fraction: (cacheHitRate ?? 0) / 100).padding(.top, 5)
             }
+            StatTile(title: L10n.text("输出速度"), value: UIFormat.tokenSpeed(totals.outputTokensPerSecond),
+                     caption: speedCaption)
+                .help(UIFormat.speedTooltip(timedEvents: totals.timedEvents, totalEvents: totals.records))
+            StatTile(title: L10n.text("首帧延迟"), value: UIFormat.ttft(totals.averageTtftMs),
+                     caption: ttftCaption)
+                .help(UIFormat.ttftTooltip(ttftEvents: totals.ttftEvents, totalEvents: totals.records))
         }
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 放得下就一行四块；窄处（如报告页右栏）退成 2×2，数字不被压缩
-            AdaptiveTileGridLayout(maxColumns: 4, fallbackColumns: 2,
+            // 放得下就一行六块；窄处（如报告页右栏）退成 2 列，数字不被压缩
+            AdaptiveTileGridLayout(maxColumns: 6, fallbackColumns: 2,
                                    minColumnWidth: 118, spacing: Metrics.gridSpacing) {
                 tiles
             }
@@ -591,6 +607,10 @@ private struct ProjectListRow: View, Equatable {
         if let last = project.lastActivity {
             subtitle += " · " + UIFormat.abbreviatedDate(ms: last, locale: locale)
         }
+        if let perf = UIFormat.performanceCompact(speed: totals.outputTokensPerSecond,
+                                                  ttftMs: totals.averageTtftMs) {
+            subtitle += " · " + perf
+        }
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(projectDisplayName(project))
@@ -629,6 +649,6 @@ private struct ProjectListRow: View, Equatable {
         .padding(.horizontal, Metrics.cardPadding)
         .padding(.vertical, 11)
         .hoverHighlight()
-        .help(totals.tokens.formatted(.number) + " Token")
+        .help("\(totals.tokens.formatted(.number)) Token\n\(L10n.text("输出速度 \(UIFormat.tokenSpeed(totals.outputTokensPerSecond)) · 首帧 \(UIFormat.ttft(totals.averageTtftMs))"))")
     }
 }

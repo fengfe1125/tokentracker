@@ -36,18 +36,24 @@ struct OverviewView: View {
                 switch quotaPosition {
                 case .left:
                     AdaptiveLeadingFixedLayout(leadingWidth: 300, minTrailingWidth: 480, spacing: Metrics.gridSpacing) {
-                        quotaCard(wide: false)
+                        sideColumn
                         heroCard
                     }
                 case .top:
+                    if !filteredLiveSessions.isEmpty {
+                        liveCard(wide: true)
+                    }
                     quotaCard(wide: true)
                     heroCard
                 case .right:
                     AdaptiveSplitLayout(minLeadingWidth: 480, trailingWidth: 300, spacing: Metrics.gridSpacing) {
                         heroCard
-                        quotaCard(wide: false)
+                        sideColumn
                     }
                 case .bottom, .hidden:
+                    if !filteredLiveSessions.isEmpty {
+                        liveCard(wide: true)
+                    }
                     heroCard
                 }
                 UsageHeatmapView(model: heatmap, yi: yi)
@@ -107,10 +113,33 @@ struct OverviewView: View {
         ScopeRange.title(for: displayedRange)
     }
 
-    // -------------------------------------------------------- 配额条 ----
+    // -------------------------------------------------------- 配额与实时 ----
 
     private var quotaPosition: OverviewQuotaPosition {
         OverviewQuotaPosition(rawValue: state.prefs.overviewQuotaPosition) ?? .right
+    }
+
+    private var filteredLiveSessions: [LiveSessionSnapshot] {
+        guard let agent = state.agentFilter else { return state.liveSessions }
+        return state.liveSessions.filter { $0.tool == agent }
+    }
+
+    private func liveCard(wide: Bool) -> some View {
+        LiveActivityCard(
+            sessions: filteredLiveSessions,
+            yi: yi,
+            wide: wide,
+            onSelect: { state.openLiveSession($0) }
+        )
+    }
+
+    /// 侧栏纵向堆叠：上方「实时读取」（空闲时自动收起为精简一行），下方「配额」自然衔接。
+    private var sideColumn: some View {
+        VStack(alignment: .leading, spacing: Metrics.gridSpacing) {
+            liveCard(wide: false)
+            quotaCard(wide: false)
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: filteredLiveSessions.isEmpty)
     }
 
     /// 有官方数据的账号；配额不随时间范围和 Agent 筛选变化。同一账号的多把 API Key 合并为一行。
@@ -253,26 +282,36 @@ struct OverviewView: View {
             : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange)
         let singleActive = !isHourly ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
         return VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(scopeLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                Text(UIFormat.compact(total.tokens, yi: yi))
-                    .font(.system(size: 44, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .help(total.tokens.formatted(.number))
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(scopeLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Text(UIFormat.compact(total.tokens, yi: yi))
+                        .font(.system(size: 44, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .help(total.tokens.formatted(.number))
+                }
+                Spacer(minLength: 8)
+                trendLegend
+                    .opacity(showsTodayPulse || singleActive != nil || !hasData ? 0.45 : 1)
+                    .padding(.bottom, 6)
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
-            HStack(alignment: .top, spacing: 26) {
+            HStack(alignment: .top, spacing: 22) {
                 kpi(L10n.text("费用合计"), unpriced ? L10n.text("未计价") : UIFormat.cost(total.cost),
                     help: L10n.text("含估算，非订阅账单"))
                 kpi(L10n.text("用量记录数"), total.events.formatted(.number))
                 kpi(L10n.text("会话"), total.sessions.formatted(.number))
                 kpi(L10n.text("缓存命中率"), UIFormat.percent(total.cacheHitRate))
+                kpi(L10n.text("输出速度"), UIFormat.tokenSpeed(total.outputTokensPerSecond),
+                    dimWhenUnavailable: total.outputTokensPerSecond == nil,
+                    help: UIFormat.speedTooltip(timedEvents: total.timedEvents, totalEvents: total.events))
+                kpi(L10n.text("首帧延迟"), UIFormat.ttft(total.averageTtftMs),
+                    dimWhenUnavailable: total.averageTtftMs == nil,
+                    help: UIFormat.ttftTooltip(ttftEvents: total.ttftEvents, totalEvents: total.events))
                 Spacer(minLength: 0)
-                trendLegend
-                    .opacity(showsTodayPulse || singleActive != nil || !hasData ? 0.45 : 1)
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
             if !hasData {
@@ -327,11 +366,12 @@ struct OverviewView: View {
         }
     }
 
-    private func kpi(_ title: String, _ value: String, help: String? = nil) -> some View {
+    private func kpi(_ title: String, _ value: String, dimWhenUnavailable: Bool = false, help: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Text(value)
                 .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .foregroundStyle(dimWhenUnavailable ? .tertiary : .primary)
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .lineLimit(1)
@@ -463,16 +503,30 @@ struct OverviewView: View {
                              secondary: costText(row)) {
                         Circle().fill(toolColor(row.tool)).frame(width: 8, height: 8)
                         Text(toolDisplayName(row.tool)).font(.callout).lineLimit(1)
+                        if let perf = UIFormat.performanceCompact(speed: row.outputTokensPerSecond,
+                                                                  ttftMs: row.averageTtftMs) {
+                            Text(perf)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { state.agentFilter = state.agentFilter == row.tool ? nil : row.tool }
-                    .help(state.agentFilter == row.tool ? L10n.text("显示全部 Agent")
-                          : L10n.text("只看 \(toolDisplayName(row.tool))"))
+                    .help(agentRowHelp(row))
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+    }
+
+    private func agentRowHelp(_ row: UsageStore.ToolStats) -> String {
+        let action = state.agentFilter == row.tool
+            ? L10n.text("显示全部 Agent")
+            : L10n.text("只看 \(toolDisplayName(row.tool))")
+        let speedLine = L10n.text("输出速度 \(UIFormat.tokenSpeed(row.outputTokensPerSecond)) · 首帧 \(UIFormat.ttft(row.averageTtftMs))")
+        return "\(action)\n\(speedLine)"
     }
 
     private var modelCard: some View {
@@ -498,13 +552,27 @@ struct OverviewView: View {
                             .font(.callout)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .help("\(toolDisplayName(row.tool)) · \(row.model)")
+                        if let speed = row.stats.outputTokensPerSecond {
+                            Text(UIFormat.tokenSpeed(speed))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
+                    .help(modelRowHelp(row))
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+    }
+
+    private func modelRowHelp(_ row: UsageStore.ModelRow) -> String {
+        let header = "\(toolDisplayName(row.tool)) · \(row.model)"
+        let speed = UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events)
+        let ttft = UIFormat.ttftTooltip(ttftEvents: row.stats.ttftEvents, totalEvents: row.stats.events)
+        let summary = L10n.text("输出速度 \(UIFormat.tokenSpeed(row.stats.outputTokensPerSecond)) · 首帧 \(UIFormat.ttft(row.stats.averageTtftMs))")
+        return "\(header)\n\(summary)\n\(speed)\n\(ttft)"
     }
 
     private var emptyRows: some View {

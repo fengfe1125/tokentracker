@@ -45,13 +45,58 @@ public struct UsageTotals: Codable, Sendable, Equatable {
     public var cost: Double = 0
     public var unallocatedTokens: Int64 = 0
     public var unallocatedCost: Double = 0
+    public var timedOutput: Int64 = 0, timedDurationMs: Int64 = 0, timedEvents: Int64 = 0
+    public var ttftSumMs: Int64 = 0, ttftEvents: Int64 = 0
+
     public var tokens: Int64 { input + output + cacheRead + cacheWrite }
     public var costLabel: String { records == 0 ? "—" : unpriced == records ? "未计价" : String(format: "$%.4f", cost) }
+
+    /// 加权平均输出速度（tokens / 秒）；无有效计时样本时返回 nil。
+    public var outputTokensPerSecond: Double? {
+        guard timedDurationMs > 0, timedOutput > 0 else { return nil }
+        return Double(timedOutput) * 1000.0 / Double(timedDurationMs)
+    }
+
+    /// 平均首帧/首字延迟（毫秒）；无有效 TTFT 样本时返回 nil。
+    public var averageTtftMs: Double? {
+        guard ttftEvents > 0, ttftSumMs > 0 else { return nil }
+        return Double(ttftSumMs) / Double(ttftEvents)
+    }
+
     public init() {}
     init(_ row: Row) {
         input = row.int("input"); output = row.int("output"); cacheRead = row.int("cache_read")
         cacheWrite = row.int("cache_write"); records = row.int("records"); sessions = row.int("sessions")
         unpriced = row.int("unpriced"); cost = row.double("cost"); estimatedTokens = row.int("estimated_tokens")
+        timedOutput = row.int("timed_output"); timedDurationMs = row.int("timed_duration_ms")
+        timedEvents = row.int("timed_events"); ttftSumMs = row.int("ttft_sum_ms"); ttftEvents = row.int("ttft_events")
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case input, output, cacheRead, cacheWrite, records, sessions, unpriced, estimatedTokens
+        case cost, unallocatedTokens, unallocatedCost
+        case timedOutput, timedDurationMs, timedEvents, ttftSumMs, ttftEvents
+    }
+
+    /// 兼容历史已存周报 JSON（不含计时字段时默认 0）。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        input = try c.decodeIfPresent(Int64.self, forKey: .input) ?? 0
+        output = try c.decodeIfPresent(Int64.self, forKey: .output) ?? 0
+        cacheRead = try c.decodeIfPresent(Int64.self, forKey: .cacheRead) ?? 0
+        cacheWrite = try c.decodeIfPresent(Int64.self, forKey: .cacheWrite) ?? 0
+        records = try c.decodeIfPresent(Int64.self, forKey: .records) ?? 0
+        sessions = try c.decodeIfPresent(Int64.self, forKey: .sessions) ?? 0
+        unpriced = try c.decodeIfPresent(Int64.self, forKey: .unpriced) ?? 0
+        estimatedTokens = try c.decodeIfPresent(Int64.self, forKey: .estimatedTokens) ?? 0
+        cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
+        unallocatedTokens = try c.decodeIfPresent(Int64.self, forKey: .unallocatedTokens) ?? 0
+        unallocatedCost = try c.decodeIfPresent(Double.self, forKey: .unallocatedCost) ?? 0
+        timedOutput = try c.decodeIfPresent(Int64.self, forKey: .timedOutput) ?? 0
+        timedDurationMs = try c.decodeIfPresent(Int64.self, forKey: .timedDurationMs) ?? 0
+        timedEvents = try c.decodeIfPresent(Int64.self, forKey: .timedEvents) ?? 0
+        ttftSumMs = try c.decodeIfPresent(Int64.self, forKey: .ttftSumMs) ?? 0
+        ttftEvents = try c.decodeIfPresent(Int64.self, forKey: .ttftEvents) ?? 0
     }
 }
 
@@ -126,7 +171,12 @@ extension UsageStore {
     COALESCE(SUM(u.cache_read),0) cache_read,COALESCE(SUM(u.cache_write),0) cache_write,
     COUNT(*) records,COUNT(DISTINCT u.tool || char(0) || u.session_id) sessions,
     SUM(CASE WHEN u.cost IS NULL THEN 1 ELSE 0 END) unpriced,COALESCE(SUM(u.cost),0) cost,
-    COALESCE(SUM(CASE WHEN u.time_quality='observed' THEN u.input+u.output+u.cache_read+u.cache_write ELSE 0 END),0) estimated_tokens
+    COALESCE(SUM(CASE WHEN u.time_quality='observed' THEN u.input+u.output+u.cache_read+u.cache_write ELSE 0 END),0) estimated_tokens,
+    COALESCE(SUM(CASE WHEN u.duration_ms > 0 AND u.output > 0 THEN u.output ELSE 0 END),0) timed_output,
+    COALESCE(SUM(CASE WHEN u.duration_ms > 0 AND u.output > 0 THEN u.duration_ms ELSE 0 END),0) timed_duration_ms,
+    COALESCE(SUM(CASE WHEN u.duration_ms > 0 AND u.output > 0 THEN 1 ELSE 0 END),0) timed_events,
+    COALESCE(SUM(CASE WHEN u.ttft_ms > 0 THEN u.ttft_ms ELSE 0 END),0) ttft_sum_ms,
+    COALESCE(SUM(CASE WHEN u.ttft_ms > 0 THEN 1 ELSE 0 END),0) ttft_events
     """
     func insightFilter(_ query: UsageQuery, excluded: Bool = false) -> (String, [Any?]) {
         var terms: [String] = [], args: [Any?] = []

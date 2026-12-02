@@ -71,6 +71,15 @@ struct ModelsView: View {
         let totalCost = rows.reduce(0.0) { $0 + $1.stats.cost }
         let totalCacheRead = rows.reduce(Int64(0)) { $0 + $1.stats.cacheRead }
         let totalInputSide = rows.reduce(Int64(0)) { $0 + $1.stats.inputSideTokens }
+        let totalTimedOutput = rows.reduce(Int64(0)) { $0 + $1.stats.timedOutput }
+        let totalTimedDur = rows.reduce(Int64(0)) { $0 + $1.stats.timedDurationMs }
+        let totalTimedEvents = rows.reduce(Int64(0)) { $0 + $1.stats.timedEvents }
+        let totalTtftSum = rows.reduce(Int64(0)) { $0 + $1.stats.ttftSumMs }
+        let totalTtftEvents = rows.reduce(Int64(0)) { $0 + $1.stats.ttftEvents }
+        let avgSpeed: Double? = totalTimedDur > 0 && totalTimedOutput > 0
+            ? Double(totalTimedOutput) * 1000.0 / Double(totalTimedDur) : nil
+        let avgTtft: Double? = totalTtftEvents > 0 && totalTtftSum > 0
+            ? Double(totalTtftSum) / Double(totalTtftEvents) : nil
         let hitRate: Double? = totalInputSide > 0
             ? Double(totalCacheRead) / Double(totalInputSide) * 100 : nil
         let agentCount = Set(rows.map(\.tool)).count
@@ -85,6 +94,12 @@ struct ModelsView: View {
         let costCaption = totalUnpriced > 0 && totalUnpriced < totalEvents
             ? L10n.text("含 \(totalUnpriced) 条未计价")
             : L10n.text("含估算，非订阅账单")
+        let speedCaption = totalTimedEvents > 0 && totalEvents > 0
+            ? L10n.text("\(totalTimedEvents)/\(totalEvents) 样本")
+            : L10n.text("无计时样本")
+        let ttftCaption = totalTtftEvents > 0 && totalEvents > 0
+            ? L10n.text("\(totalTtftEvents)/\(totalEvents) 样本")
+            : L10n.text("无首帧样本")
 
         let tiles = Group {
             StatTile(title: L10n.text("活跃模型"),
@@ -100,10 +115,18 @@ struct ModelsView: View {
                      value: UIFormat.percent(hitRate)) {
                 MeterBar(fraction: (hitRate ?? 0) / 100).padding(.top, 5)
             }
+            StatTile(title: L10n.text("输出速度"),
+                     value: UIFormat.tokenSpeed(avgSpeed),
+                     caption: speedCaption)
+                .help(UIFormat.speedTooltip(timedEvents: totalTimedEvents, totalEvents: totalEvents))
+            StatTile(title: L10n.text("首帧延迟"),
+                     value: UIFormat.ttft(avgTtft),
+                     caption: ttftCaption)
+                .help(UIFormat.ttftTooltip(ttftEvents: totalTtftEvents, totalEvents: totalEvents))
         }
         .frame(maxHeight: .infinity, alignment: .topLeading)
 
-        AdaptiveTileGridLayout(maxColumns: 4, fallbackColumns: 2,
+        AdaptiveTileGridLayout(maxColumns: 6, fallbackColumns: 2,
                                minColumnWidth: 118, spacing: Metrics.gridSpacing) {
             tiles
         }
@@ -190,6 +213,16 @@ private struct ModelListRow: View, Equatable {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
+            Text(UIFormat.tokenSpeed(row.stats.outputTokensPerSecond))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(row.stats.outputTokensPerSecond != nil ? .secondary : .tertiary)
+                .lineLimit(1)
+                .help(UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
+            Text(L10n.text("首帧 \(UIFormat.ttft(row.stats.averageTtftMs))"))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(row.stats.averageTtftMs != nil ? .secondary : .tertiary)
+                .lineLimit(1)
+                .help(UIFormat.ttftTooltip(ttftEvents: row.stats.ttftEvents, totalEvents: row.stats.events))
         }
         .padding(.horizontal, Metrics.cardPadding)
         .padding(.vertical, 3)
