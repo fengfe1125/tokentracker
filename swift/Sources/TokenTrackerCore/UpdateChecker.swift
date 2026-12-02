@@ -44,7 +44,7 @@ public struct UpdateChecker: Sendable {
         self.cachePath = cachePath ?? NSHomeDirectory() + "/.tokentracker/update_check.json"
         self.clock = clock ?? { Date().timeIntervalSince1970 }
         self.fetch = fetch ?? { url in
-            var request = URLRequest(url: URL(string: url)!)
+            var request = URLRequest(url: URL(string: url)!, cachePolicy: .reloadIgnoringLocalCacheData)
             request.setValue("TokenTracker-update-check", forHTTPHeaderField: "User-Agent")
             request.timeoutInterval = 5
             final class ResultBox: @unchecked Sendable {
@@ -84,6 +84,13 @@ public struct UpdateChecker: Sendable {
         }
     }
 
+    @discardableResult
+    public func record(_ release: ReleaseInfo, beta: Bool) -> UpdateInfo {
+        let info = UpdateInfo(latest: release.tag, url: release.htmlURL, checkedAt: clock(), beta: beta)
+        writeCache(info)
+        return info
+    }
+
     /// 正式版只看 GitHub 标为 latest 的发布；测试版通道看最近的发布列表（含预发布）。
     public static func releasesURL(beta: Bool) -> String {
         "https://api.github.com/repos/\(repo)/releases" + (beta ? "?per_page=30" : "/latest")
@@ -108,15 +115,8 @@ public struct UpdateChecker: Sendable {
             return cached
         }
         do {
-            let data = try fetch(Self.releasesURL(beta: beta))
-            let obj: [String: Any] = beta
-                ? Self.newestRelease(inList: data) ?? [:]
-                : try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-            let info = UpdateInfo(latest: obj["tag_name"] as? String ?? "",
-                                  url: obj["html_url"] as? String ?? "",
-                                  checkedAt: clock(), beta: beta)
-            writeCache(info)
-            return info
+            let release = try UpdateInstaller(fetch: fetch).latestRelease(beta: beta)
+            return record(release, beta: beta)
         } catch {
             return sameChannel ? cached : nil   // 失败静默：用同通道的过期缓存或 nil
         }

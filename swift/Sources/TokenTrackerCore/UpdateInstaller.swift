@@ -102,6 +102,10 @@ public struct UpdateInstaller: Sendable {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw UpdateInstallError.badJSON
         }
+        return try parseRelease(obj)
+    }
+
+    private static func parseRelease(_ obj: [String: Any]) throws -> ReleaseInfo {
         let tag = obj["tag_name"] as? String ?? ""
         guard !tag.isEmpty else { throw UpdateInstallError.noRelease }
         let assets = obj["assets"] as? [[String: Any]] ?? []
@@ -115,14 +119,43 @@ public struct UpdateInstaller: Sendable {
         return ReleaseInfo(tag: tag, htmlURL: obj["html_url"] as? String ?? "", dmg: dmg)
     }
 
-    /// beta = 测试版通道：从发布列表（含预发布）里取版本号最高的一条。
     public func latestRelease(beta: Bool = false) throws -> ReleaseInfo {
-        let data = try fetch(UpdateChecker.releasesURL(beta: beta))
-        guard beta else { return try Self.parseRelease(data) }
-        guard let newest = UpdateChecker.newestRelease(inList: data) else {
-            throw UpdateInstallError.noRelease
+        let url = UpdateChecker.releasesURL(beta: beta)
+        guard beta else { return try Self.parseRelease(fetch(url)) }
+        let listing = Result { try fetch(url) }
+        let listed = (try? listing.get()).flatMap(UpdateChecker.newestRelease(inList:))
+            .flatMap { try? Self.parseRelease($0) }
+        if let tagged = publishedReleaseFromTags(newerThan: listed?.tag) { return tagged }
+        if let listed { return listed }
+        _ = try listing.get()
+        throw UpdateInstallError.noRelease
+    }
+
+    private struct RepositoryTag: Decodable {
+        let name: String
+    }
+
+    /// GitHub may expose a published release by tag before it appears in the release list.
+    private func publishedReleaseFromTags(newerThan listedTag: String?) -> ReleaseInfo? {
+        let repo = "https://api.github.com/repos/\(UpdateChecker.repo)"
+        guard let data = try? fetch("\(repo)/tags?per_page=30"),
+              let tags = try? JSONDecoder().decode([RepositoryTag].self, from: data) else { return nil }
+        let candidates = tags.map(\.name).filter { tag in
+            tag.range(of: #"^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"#,
+                      options: .regularExpression) != nil
+                && listedTag.map { UpdateChecker.compareVersions(tag, $0) > 0 } != false
+        }.sorted { UpdateChecker.compareVersions($0, $1) > 0 }
+
+        for tag in candidates {
+            if let data = try? fetch("\(repo)/releases/tags/\(tag)"),
+               let release = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               release["draft"] as? Bool == false,
+               release["tag_name"] as? String == tag,
+               let confirmed = try? Self.parseRelease(release) {
+                return confirmed
+            }
         }
-        return try Self.parseRelease(JSONSerialization.data(withJSONObject: newest))
+        return nil
     }
 
     // ------------------------------------------------------------ 校验 ----
@@ -223,7 +256,7 @@ public struct UpdateInstaller: Sendable {
     // ------------------------------------------------------------ 默认实现 ----
 
     private static let defaultFetch: @Sendable (String) throws -> Data = { url in
-        var request = URLRequest(url: URL(string: url)!)
+        var request = URLRequest(url: URL(string: url)!, cachePolicy: .reloadIgnoringLocalCacheData)
         request.setValue("TokenTracker-update-check", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 10
         final class Box: @unchecked Sendable {

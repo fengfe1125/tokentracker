@@ -43,8 +43,10 @@ final class UpdateChannelTests: XCTestCase {
         final class Calls: @unchecked Sendable { var urls: [String] = [] }
         let calls = Calls()
         let latest = json(release("v0.5.9"))
+        struct TagsUnavailable: Error {}
         let checker = UpdateChecker(cachePath: tmp, clock: { 1_000 }, fetch: { url in
             calls.urls.append(url)
+            if url.contains("/tags?") { throw TagsUnavailable() }
             return url.hasSuffix("/latest") ? latest : list
         })
 
@@ -57,11 +59,12 @@ final class UpdateChannelTests: XCTestCase {
         let beta = checker.check(beta: true)
         XCTAssertEqual(beta?.latest, "v0.6.0-beta.2")
         XCTAssertEqual(beta?.beta, true)
-        XCTAssertEqual(calls.urls.last, UpdateChecker.releasesURL(beta: true))
-        XCTAssertEqual(calls.urls.count, 2)
+        XCTAssertEqual(calls.urls[1], UpdateChecker.releasesURL(beta: true))
+        XCTAssertTrue(calls.urls.last?.contains("/tags?") == true)
+        XCTAssertEqual(calls.urls.count, 3)
         // 关回正式版同理
         XCTAssertEqual(checker.check(beta: false)?.latest, "v0.5.9")
-        XCTAssertEqual(calls.urls.count, 3)
+        XCTAssertEqual(calls.urls.count, 4)
     }
 
     func testBetaChannelFallsBackToStableWhenItIsNewerAndOtherChannelCacheIsNotUsedOffline() throws {
@@ -94,6 +97,34 @@ final class UpdateChannelTests: XCTestCase {
         XCTAssertThrowsError(try empty.latestRelease(beta: true)) {
             XCTAssertEqual($0 as? UpdateInstallError, .noRelease)
         }
+    }
+
+    func testBetaFindsPublishedReleaseOmittedFromReleaseList() throws {
+        let current = "v0.6.8"
+        let newBeta = "v0.6.9-beta.1"
+        let unreleased = "v0.7.0"
+        let draft = "v0.6.9-beta.2"
+        let oldList = json([release(current)])
+        let tags = json([["name": newBeta], ["name": current], ["name": draft], ["name": unreleased]])
+        let newRelease = json(release(newBeta, prerelease: true))
+        let draftRelease = json(release(draft, prerelease: true, draft: true))
+        let notFound = json(["message": "Not Found"])
+        let fetch: @Sendable (String) throws -> Data = { url in
+            if url.contains("/releases?") { return oldList }
+            if url.contains("/tags?") { return tags }
+            if url.hasSuffix("/" + newBeta) { return newRelease }
+            if url.hasSuffix("/" + draft) { return draftRelease }
+            return notFound
+        }
+        let cache = NSTemporaryDirectory() + "tt-update-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: cache) }
+        let checker = UpdateChecker(cachePath: cache, clock: { 1 }, fetch: fetch)
+        let found = checker.check(force: true, beta: true)
+        XCTAssertEqual(found?.latest, newBeta)
+        XCTAssertTrue(UpdateChecker.updateAvailable(found, current: current))
+        let resolved = try UpdateInstaller(fetch: fetch).latestRelease(beta: true)
+        XCTAssertEqual(resolved.tag, newBeta)
+        XCTAssertEqual(resolved.dmg?.name, "TokenTracker-\(newBeta).dmg")
     }
 
     func testBetaSettingIsABooleanOffByDefault() {

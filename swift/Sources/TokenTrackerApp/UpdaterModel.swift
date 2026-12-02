@@ -46,11 +46,11 @@ final class UpdaterModel: ObservableObject {
         let installer = self.installer
         let beta = state?.prefs.updateBeta ?? false
         Task {
-            let result: Result<(UpdateInfo?, ReleaseInfo), Error> = await Task.detached {
+            let result: Result<(UpdateInfo, ReleaseInfo), Error> = await Task.detached {
                 do {
-                    // force：手动检查要绕开 24h 缓存；顺带把共享缓存刷新掉
-                    let cached = UpdateChecker().check(force: true, beta: beta)
-                    return .success((cached, try installer.latestRelease(beta: beta)))
+                    // 手动检查直接查远端，并用同一个发布结果刷新共享缓存。
+                    let release = try installer.latestRelease(beta: beta)
+                    return .success((UpdateChecker().record(release, beta: beta), release))
                 } catch {
                     return .failure(error)
                 }
@@ -59,10 +59,8 @@ final class UpdaterModel: ObservableObject {
             case .failure(let error):
                 stage = .failed(Self.describe(error))
             case .success(let (info, release)):
-                if let info { state?.updateInfo = info }
-                let newer = UpdateChecker.updateAvailable(
-                    UpdateInfo(latest: release.tag, url: release.htmlURL, checkedAt: 0),
-                    current: TokenTrackerCore.version)
+                state?.updateInfo = info
+                let newer = UpdateChecker.updateAvailable(info, current: TokenTrackerCore.version)
                 stage = newer ? .available(release) : .upToDate
             }
         }
