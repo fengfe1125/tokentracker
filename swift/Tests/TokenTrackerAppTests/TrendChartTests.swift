@@ -73,7 +73,7 @@ final class TrendChartTests: XCTestCase {
         XCTAssertFalse(past.contains { $0.isCurrent || $0.isFuture })
     }
 
-    func testPulsePanelActivatesOnlyForOneOrTwoActiveHours() {
+    func testPulsePanelStaysActiveForAnyPositiveActiveHoursOnToday() {
         func pt(_ id: String, tokens: Double) -> TrendPoint {
             TrendPoint(id: id, day: id, input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0)
         }
@@ -83,9 +83,11 @@ final class TrendChartTests: XCTestCase {
         XCTAssertTrue(TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: [
             pt("00:00", tokens: 120), pt("09:00", tokens: 80)
         ]))
-        XCTAssertFalse(TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: [
+        XCTAssertTrue(TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: [
             pt("00:00", tokens: 120), pt("09:00", tokens: 80), pt("10:00", tokens: 50)
         ]))
+        XCTAssertEqual(TodayTrendBuilder.hourSpanLabel(firstBucket: "00:00", lastBucket: "17:00"), "00:00–18:00")
+        XCTAssertEqual(TodayTrendBuilder.hourSpanLabel(firstBucket: "08:00", lastBucket: "23:00"), "08:00–00:00")
     }
 
     func testYesterdayDeltaPercentAvoidsFabricatingWhenBaselineMissing() {

@@ -232,7 +232,13 @@ public final class PriceSyncService: @unchecked Sendable {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 20)
         request.httpMethod = "GET"
-        request.setValue("text/markdown,text/plain, text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        // Moonshot's Mintlify Markdown endpoint strips DocTable pricing rows to empty <table> tags;
+        // requesting HTML preserves the embedded DocTable payload.
+        let host = url.host?.lowercased() ?? ""
+        let accept = (host.hasSuffix("moonshot.ai") || host.hasSuffix("kimi.ai"))
+            ? "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+            : "text/markdown,text/plain, text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+        request.setValue(accept, forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -349,22 +355,37 @@ private enum OfficialPriceParser {
         return result
     }
 
-    /// Kimi publishes its price table as an MDX `DocTable` component rather
-    /// than rendered HTML. Read its public columns and rows without evaluating
-    /// any page scripts or JSX.
+    /// Kimi publishes its price table as an MDX `DocTable` component (either raw
+    /// `<DocTable columns={[...]} rows={[...]} />` or Mintlify's compiled JSX
+    /// `DocTable,{...,columns:[...],rows:[...]}`). Read its public columns and rows
+    /// without evaluating any page scripts or JSX.
     private static func parseDocTables(_ source: String) -> [Table] {
-        let regex = try! NSRegularExpression(pattern: "(?is)<DocTable\\b")
+        let regex = try! NSRegularExpression(pattern: #"(?is)<DocTable\b|\bDocTable\s*,\s*\{"#)
         let full = NSRange(source.startIndex..., in: source)
+        let childrenRegex = try! NSRegularExpression(pattern: #"children\s*:\s*["`']([^"`']+)["`']"#)
+        let titleRegex = try! NSRegularExpression(pattern: #"title\s*:\s*["`']([^"`']+)["`']"#)
         return regex.matches(in: source, range: full).compactMap { match in
             guard let range = Range(match.range, in: source) else { return nil }
             let block = String(source[range.lowerBound..<source.endIndex])
-            guard let columns = bracketContents(after: "columns=", in: block),
-                  let rows = bracketContents(after: "rows=", in: block) else { return nil }
-            let titleRegex = try! NSRegularExpression(pattern: #"title\s*:\s*"([^"]+)""#)
-            let titleRange = NSRange(columns.startIndex..., in: columns)
-            let header = titleRegex.matches(in: columns, range: titleRange).compactMap { titleMatch -> String? in
-                guard let title = Range(titleMatch.range(at: 1), in: columns) else { return nil }
-                return String(columns[title])
+            let isCompiled = !block.hasPrefix("<")
+            let columnsMarker = isCompiled ? "columns:" : "columns="
+            let rowsMarker = isCompiled ? "rows:" : "rows="
+            guard let columns = bracketContents(after: columnsMarker, in: block),
+                  let rows = bracketContents(after: rowsMarker, in: block) else { return nil }
+            let header = splitTopLevel(columns, separator: ",").compactMap { rawCol -> String? in
+                let col = rawCol.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !col.isEmpty else { return nil }
+                let colRange = NSRange(col.startIndex..., in: col)
+                // Prefer Tooltip `children` (the visible column header) over tooltip text.
+                if let childMatch = childrenRegex.firstMatch(in: col, range: colRange),
+                   let r = Range(childMatch.range(at: 1), in: col) {
+                    return String(col[r])
+                }
+                if let titleMatch = titleRegex.firstMatch(in: col, range: colRange),
+                   let r = Range(titleMatch.range(at: 1), in: col) {
+                    return String(col[r])
+                }
+                return nil
             }
             guard !header.isEmpty else { return nil }
             let dataRows = splitTopLevel(rows, separator: ",").compactMap { rawRow -> [String]? in
@@ -381,17 +402,17 @@ private enum OfficialPriceParser {
         guard let markerRange = source.range(of: marker),
               let opening = source[markerRange.upperBound...].firstIndex(of: "[") else { return nil }
         var depth = 0
-        var inString = false
+        var quoteChar: Character? = nil
         var escaped = false
         var index = opening
         while index < source.endIndex {
             let character = source[index]
-            if inString {
+            if let activeQuote = quoteChar {
                 if escaped { escaped = false }
                 else if character == "\\" { escaped = true }
-                else if character == "\"" { inString = false }
-            } else if character == "\"" {
-                inString = true
+                else if character == activeQuote { quoteChar = nil }
+            } else if character == "\"" || character == "`" {
+                quoteChar = character
             } else if character == "[" {
                 depth += 1
             } else if character == "]" {
@@ -410,18 +431,18 @@ private enum OfficialPriceParser {
         var pieces: [String] = []
         var start = source.startIndex
         var squareDepth = 0, curlyDepth = 0, parenDepth = 0
-        var inString = false
+        var quoteChar: Character? = nil
         var escaped = false
         var index = source.startIndex
         while index < source.endIndex {
             let character = source[index]
-            if inString {
+            if let activeQuote = quoteChar {
                 if escaped { escaped = false }
                 else if character == "\\" { escaped = true }
-                else if character == "\"" { inString = false }
+                else if character == activeQuote { quoteChar = nil }
             } else {
                 switch character {
-                case "\"": inString = true
+                case "\"", "`": quoteChar = character
                 case "[": squareDepth += 1
                 case "]": squareDepth -= 1
                 case "{": curlyDepth += 1
@@ -444,9 +465,16 @@ private enum OfficialPriceParser {
     private static func cleanDocCell(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\\"", with: "\"")
+        if let child = capture(value, pattern: #"children\s*:\s*["`']([^"`']+)["`']"#), child.count > 1 {
+            value = child[1]
+        }
         value = value.replacingOccurrences(of: #"\{\s*"\$"\s*\}"#,
                                            with: "$", options: .regularExpression)
-        return value
+        if value.count >= 2,
+           (value.first == "\"" && value.last == "\"") || (value.first == "`" && value.last == "`") {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func htmlText(_ source: String) -> String {
@@ -564,7 +592,8 @@ private enum OfficialPriceParser {
         for table in tables {
             let header = table.rows.first?.map { $0.lowercased() } ?? []
             guard header.contains(where: { $0.contains("model") }),
-                  header.contains(where: { $0.contains("output price") }) else { continue }
+                  let outputIndex = header.firstIndex(where: { $0 == "output" || $0.contains("output price") })
+            else { continue }
             for row in table.rows.dropFirst() {
                 guard let rawModel = row.first, let model = model(rawModel, provider: "moonshot") else { continue }
                 func value(_ headerNeedle: String) -> Double? {
@@ -577,19 +606,18 @@ private enum OfficialPriceParser {
                 })
                 let inputMiss = value("cache miss")
                     ?? inputIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
-                let output = value("output price")
+                let output = row.indices.contains(outputIndex) ? money(row[outputIndex]).first : nil
                 guard let inputMiss, let output else { continue }
                 let cacheRead = value("cache hit") ?? value("cached input") ?? 0
                 let cacheWriteIndex = header.indices.first(where: {
-                    header[$0].contains("cache") && header[$0].contains("write")
-                        && isFiveMinuteTier(header[$0])
+                    header[$0].contains("write") && isFiveMinuteTier(header[$0])
                 })
                 let cacheWrite5m = cacheWriteIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
                     ?? 0
                 let conditions = cacheWriteIndex == nil
                     ? ["The published model row has no separate cache-write rate.",
                        "A log without cache TTL or service tier is an estimate."]
-                    : ["K3 cache-write estimate uses the documented default 5 minute TTL.",
+                    : ["Cache-write estimate uses the documented default 5 minute TTL.",
                        "A log without cache TTL or service tier is an estimate."]
                 result.append(PriceCandidate(provider: "moonshot", model: model.0,
                     aliases: model.1, rates: PriceRate(input: inputMiss, output: output,
@@ -604,8 +632,8 @@ private enum OfficialPriceParser {
                 for row in table.rows {
                     guard let rawModel = row.first, let model = model(rawModel, provider: "moonshot") else { continue }
                     let values = money(row.joined(separator: " "))
-                    guard values.count >= (model.0 == "kimi-k3" ? 5 : 3) else { continue }
-                    let k3 = model.0 == "kimi-k3"
+                    let k3 = model.0.hasPrefix("kimi-k3")
+                    guard values.count >= (k3 ? 5 : 3) else { continue }
                     result.append(PriceCandidate(provider: "moonshot", model: model.0,
                         aliases: model.1,
                         rates: k3

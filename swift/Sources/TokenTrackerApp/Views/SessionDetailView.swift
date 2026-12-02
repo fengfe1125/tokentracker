@@ -177,10 +177,11 @@ struct SessionDetailView: View {
                             if i > 0 { Divider() }   // 只加在行间，末行下面不留悬空线
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack {
-                                    Text(model.model.isEmpty ? L10n.text("（未知）") : model.model)
+                                    Text(UIFormat.modelDisplayName(model.model, emptyFallback: L10n.text("（未知）")))
                                         .font(.callout)
                                         .lineLimit(1)
-                                        .truncationMode(.head)
+                                        .truncationMode(.tail)
+                                        .help(model.model)
                                     Spacer()
                                     Text(UIFormat.tokens(model.stats.tokens, yi: yi))
                                         .font(.callout.monospacedDigit())

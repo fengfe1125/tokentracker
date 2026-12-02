@@ -253,10 +253,10 @@ struct ProjectsView: View {
                 }
                 .fixedSize()
             }
-            if model.query.model != nil {
+            if let filteredModel = model.query.model {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
-                    Text(L10n.text("筛选：") + (model.query.model ?? ""))
+                    Text(L10n.text("筛选：") + UIFormat.modelDisplayName(filteredModel))
                     Button(L10n.text("清除筛选")) {
                         model.query.model = nil
                         model.refresh()
@@ -266,6 +266,7 @@ struct ProjectsView: View {
                 .font(.caption)
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(Color.accentColor.opacity(0.1), in: Capsule())
+                .help(filteredModel)
             }
         }
     }
@@ -502,10 +503,11 @@ struct ProjectsView: View {
                                            secondary: UIFormat.costLabel(row.totals)) {
                         if isTool { Circle().fill(tint).frame(width: 8, height: 8) }
                         Text(isTool ? toolDisplayName(row.id)
-                             : row.id.isEmpty ? L10n.text("（未知模型）") : row.id)
+                             : UIFormat.modelDisplayName(row.id))
                             .font(.callout)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
                     }
                     if let onSelect, !row.id.isEmpty {
                         Button { onSelect(row.id) } label: {
@@ -516,9 +518,11 @@ struct ProjectsView: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.horizontal, -6)
-                        .help(L10n.text("查看用到这个模型的项目"))
+                        .help(isTool ? L10n.text("查看用到这个模型的项目")
+                              : "\(row.id)\n" + L10n.text("查看用到这个模型的项目"))
                     } else {
                         rowView
+                            .help(isTool ? toolDisplayName(row.id) : row.id)
                     }
                 }
             }

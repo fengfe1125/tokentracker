@@ -557,29 +557,41 @@ struct MeterBar: View, Equatable {
     }
 }
 
-/// 排行行：名称在左、数值在右，底部一条按占比填充的细条。
+/// 排行行：名称在左、数值在右，可选副行展示速度/延迟等元信息，底部一条按占比填充的细条。
 struct ShareRow<Leading: View>: View {
     let fraction: Double
     let tint: Color
     let primary: String
     var secondary: String?
+    var subtitle: String? = nil
+    var subtitleLeadingInset: CGFloat = 16
     @ViewBuilder let leading: () -> Leading
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 leading()
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
                 Text(primary)
                     .font(.callout.monospacedDigit())
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if let secondary {
                     Text(secondary)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .frame(width: 64, alignment: .trailing)
+                        .frame(minWidth: 54, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+            }
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, subtitleLeadingInset)
             }
             MeterBar(fraction: fraction, tint: tint, height: 3)
         }

@@ -404,12 +404,13 @@ struct SessionRowModel: Identifiable {
         let filteredModels = row.models.filter { !$0.isEmpty }
         let resolvedModels = !filteredModels.isEmpty ? filteredModels : (row.model.isEmpty ? [] : [row.model])
         self.models = resolvedModels
-        if let primary = resolvedModels.first {
-            self.modelShort = resolvedModels.count > 1 ? "\(primary) +\(resolvedModels.count - 1)" : primary
+        let displayModels = resolvedModels.map { UIFormat.modelDisplayName($0) }
+        if let primary = displayModels.first {
+            self.modelShort = displayModels.count > 1 ? "\(primary) +\(displayModels.count - 1)" : primary
         } else {
             self.modelShort = "—"
         }
-        self.modelsText = resolvedModels.isEmpty ? "—" : resolvedModels.joined(separator: " · ")
+        self.modelsText = displayModels.isEmpty ? "—" : displayModels.joined(separator: " · ")
 
         if let s = row.lastSeen {
             let parts = s.split(separator: " ")

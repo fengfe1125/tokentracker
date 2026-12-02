@@ -2,11 +2,10 @@
 //  TodayPulseView.swift
 //  TokenTrackerApp
 //
-//  概览「今天」少小时实时脉冲面板（方案三）：
-//  当今天活跃小时数 ≤ 2 时，替代空旷/过宽的单柱柱图，在原 220pt 槽位内展示：
+//  概览「今天」常驻实时脉冲面板：
+//  在「今天」默认常驻展示（不随活跃小时增加切走），在原 220pt 槽位内展示：
 //  左侧：今日活跃时段 + 较昨日同刻对比 + 24 小时迷你节奏条（悬停看明细）+ 四类 Token 横向构成；
 //  右侧：今日主要会话排行（点击直达会话详情）+ 一键「切到柱图」入口。
-//  达到 3 个活跃小时后自动切回 24 小时柱图。
 //
 
 import SwiftUI
@@ -30,14 +29,21 @@ struct TodayPulseView: View {
     @State private var pulsing = false
 
     private var activeSummaryText: String {
-        let active = activePoints.filter { $0.tokens > 0 }
+        let active = activePoints.filter { $0.tokens > 0 }.sorted { $0.id < $1.id }
         if active.count == 1, let only = active.first {
             let range = TodayTrendBuilder.hourRangeLabel(only.id)
             return L10n.text("\(range) · 活跃 1 小时")
         }
-        let separator = L10n.isEnglish ? ", " : "、"
-        let joined = active.map(\.id).joined(separator: separator)
-        return L10n.text("活跃 \(active.count) 小时（\(joined)）")
+        if active.count == 2 {
+            let separator = L10n.isEnglish ? ", " : "、"
+            let joined = active.map(\.id).joined(separator: separator)
+            return L10n.text("活跃 \(active.count) 小时（\(joined)）")
+        }
+        if let first = active.first, let last = active.last {
+            let span = TodayTrendBuilder.hourSpanLabel(firstBucket: first.id, lastBucket: last.id)
+            return L10n.text("活跃 \(active.count) 小时（\(span)）")
+        }
+        return L10n.text("活跃 \(active.count) 小时")
     }
 
     private var yesterdayBadgeText: String? {
@@ -238,8 +244,13 @@ struct TodayPulseView: View {
 
     // ------------------------------------------------------ 右侧：今日主要会话 ----
 
+    private var activeSessionCount: Int {
+        sessions.filter { $0.tokens > 0 }.count
+    }
+
     private var rightPanel: some View {
         let rows = topSessions
+        let totalActiveSessions = activeSessionCount
         let maxTok = max(rows.map(\.tokens).max() ?? 0, 1)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -269,7 +280,9 @@ struct TodayPulseView: View {
             Divider()
 
             HStack(spacing: 6) {
-                Text(L10n.text("活跃 ≥ 3 小时自动切回小时柱图"))
+                Text(totalActiveSessions > rows.count
+                     ? L10n.text("前 \(rows.count) / 共 \(totalActiveSessions) 个会话")
+                     : L10n.text("悬停左图看单小时明细"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)

@@ -94,7 +94,8 @@ final class UsageChartsTests: XCTestCase {
                                 stats: makeStats(tool: "kimi", input: 0, output: 800, cacheRead: 0, unpriced: 1, cost: 0)),
         ]
         let items = UsageChartBuilder.cacheHitItems(rows: rows)
-        XCTAssertEqual(items.map(\.label), ["claude-sonnet-4-5", "gpt-5.4"])
+        XCTAssertEqual(items.map(\.label), ["Sonnet 4.5", "GPT-5.4"])
+        XCTAssertEqual(items.map(\.targetID), ["claude-sonnet-4-5", "gpt-5.4"])
         XCTAssertEqual(items[0].hitRate, 90.0, accuracy: 0.01)
         XCTAssertEqual(items[1].hitRate, 50.0, accuracy: 0.01)
     }

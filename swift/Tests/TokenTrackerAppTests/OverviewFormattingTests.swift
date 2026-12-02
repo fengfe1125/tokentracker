@@ -42,4 +42,26 @@ final class OverviewFormattingTests: XCTestCase {
         XCTAssertEqual(UIFormat.share(1, of: 100_000), "<0.1%")
         XCTAssertEqual(UIFormat.share(923, of: 1000), "92.3%")
     }
+
+    func testModelDisplayNameFormatsIntuitiveShortNames() {
+        XCTAssertEqual(UIFormat.modelDisplayName("claude-opus-5-5"), "Opus 5.5")
+        XCTAssertEqual(UIFormat.modelDisplayName("claude-opus-5-5-medium"), "Opus 5.5 (Medium)")
+        XCTAssertEqual(UIFormat.modelDisplayName("claude-sonnet-4-5-20250929"), "Sonnet 4.5")
+        XCTAssertEqual(UIFormat.modelDisplayName("claude-fable-5-2"), "Fable 5.2")
+        XCTAssertEqual(UIFormat.modelDisplayName("gemini-4-neon-high"), "Gemini 4 Neon (High)")
+        XCTAssertEqual(UIFormat.modelDisplayName("gemini-4-neon-xhigh"), "Gemini 4 Neon (XHigh)")
+        XCTAssertEqual(UIFormat.modelDisplayName("gemini-4-hydrogen-tiered-high"), "Gemini 4 Hydrogen Tiered (High)")
+        XCTAssertEqual(UIFormat.modelDisplayName("gpt-6.2-sol"), "GPT-6.2 Sol")
+        XCTAssertEqual(UIFormat.modelDisplayName("codex/gpt-6.2-sol"), "GPT-6.2 Sol")
+        XCTAssertEqual(UIFormat.modelDisplayName("gpt-5.4"), "GPT-5.4")
+        XCTAssertEqual(UIFormat.modelDisplayName("gpt-oss-120b-medium"), "GPT-OSS 120B (Medium)")
+        XCTAssertEqual(UIFormat.modelDisplayName("workbuddy/deepseek-v4.1-flash"), "DeepSeek V4.1 Flash")
+        XCTAssertEqual(UIFormat.modelDisplayName("kimi-k3.1-pro"), "Kimi K3.1 Pro")
+        XCTAssertEqual(UIFormat.modelDisplayName("k3"), "Kimi K3")
+        XCTAssertEqual(UIFormat.modelDisplayName("auto/grok-4.7@500k"), "Grok 4.7 (500k)")
+        XCTAssertEqual(UIFormat.modelDisplayName("MiniMax-M3.1-Flash"), "MiniMax M3.1 Flash")
+        XCTAssertEqual(UIFormat.modelDisplayName("codex-auto-review"), "Codex Auto Review")
+        XCTAssertEqual(UIFormat.modelDisplayName("qoder-cn/qmodel_latest"), "qoder-cn/qmodel_latest")
+        XCTAssertEqual(UIFormat.modelDisplayName(""), "（未知模型）")
+    }
 }

@@ -190,7 +190,7 @@ private struct LiveSessionRowView: View {
 
     private var metaLine: String {
         var parts = [toolDisplayName(session.tool)]
-        if !session.model.isEmpty { parts.append(session.model) }
+        if !session.model.isEmpty { parts.append(UIFormat.modelDisplayName(session.model)) }
         if !session.project.isEmpty { parts.append(session.project) }
         return parts.joined(separator: " · ")
     }

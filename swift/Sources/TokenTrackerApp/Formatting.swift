@@ -227,6 +227,241 @@ enum UIFormat {
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
+
+    /// 将原始模型 ID 转为直观短名（如 `claude-opus-5-5` → `Opus 5.5`、`gemini-4-neon-high` → `Gemini 4 Neon (High)`）。
+    /// 原始 ID 仍用于查询、筛选和悬停提示；无法识别的私有模型保持原样。
+    static func modelDisplayName(_ raw: String, emptyFallback: String? = nil) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return emptyFallback ?? L10n.text("（未知模型）") }
+
+        var working = trimmed
+        // 仅当转发前缀后是常见主流模型族时剥离前缀，避免丢失私有模型归属（如 qoder-cn/qmodel_latest）。
+        if let slash = working.lastIndex(of: "/") {
+            let candidate = String(working[working.index(after: slash)...])
+            if isRecognizedModelFamily(candidate) {
+                working = candidate
+            }
+        }
+
+        // 拆分 `@context` 后缀（如 grok-4.7@500k）。
+        var contextTag: String?
+        if let at = working.firstIndex(of: "@") {
+            let suffix = String(working[working.index(after: at)...])
+            let prefix = String(working[..<at])
+            if !prefix.isEmpty, !suffix.isEmpty, isRecognizedModelFamily(prefix) {
+                working = prefix
+                contextTag = suffix
+            }
+        }
+
+        let lower = working.lowercased()
+        if lower == "k3" { return "Kimi K3" }
+
+        // 提取推理强度后缀（如 -high / -xhigh / -medium）。
+        var effortLabel: String?
+        if isRecognizedModelFamily(working) {
+            let efforts: [(suffix: String, label: String)] = [
+                ("-xhigh", "XHigh"),
+                ("-minimal", "Minimal"),
+                ("-medium", "Medium"),
+                ("-high", "High"),
+                ("-low", "Low"),
+            ]
+            for item in efforts where lower.hasSuffix(item.suffix) && working.count > item.suffix.count {
+                working = String(working.dropLast(item.suffix.count))
+                effortLabel = item.label
+                break
+            }
+        }
+
+        // 去掉末尾日期版本号（如 -20250929 或 -2025-04-14），仅限主流模型族。
+        if isRecognizedModelFamily(working) {
+            working = working.replacingOccurrences(
+                of: #"-(?:20\d{2}-\d{2}-\d{2}|20\d{6})$"#,
+                with: "",
+                options: .regularExpression
+            )
+        }
+
+        let formatted: String
+        let baseLower = working.lowercased()
+        if baseLower.hasPrefix("claude-") || baseLower.hasPrefix("claude ") {
+            formatted = formatClaudeModel(working)
+        } else if baseLower.hasPrefix("gemini-") {
+            formatted = formatGeminiModel(working)
+        } else if baseLower.hasPrefix("gpt-") {
+            formatted = formatGPTModel(working)
+        } else if baseLower.hasPrefix("deepseek-") {
+            formatted = formatDeepSeekModel(working)
+        } else if baseLower.hasPrefix("kimi-") {
+            formatted = formatKimiModel(working)
+        } else if baseLower.hasPrefix("grok-") {
+            formatted = formatGrokModel(working)
+        } else if baseLower.hasPrefix("minimax-") {
+            formatted = formatMiniMaxModel(working)
+        } else if baseLower.hasPrefix("codex-") {
+            formatted = formatTitleTokens(working.split(separator: "-").map(String.init))
+        } else {
+            formatted = working
+        }
+
+        var tags: [String] = []
+        if let contextTag { tags.append(contextTag) }
+        if let effortLabel { tags.append(effortLabel) }
+        if tags.isEmpty { return formatted }
+        return "\(formatted) (\(tags.joined(separator: ", ")))"
+    }
+
+    private static func isRecognizedModelFamily(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let prefixes = ["claude-", "claude ", "gemini-", "gpt-", "deepseek-",
+                        "kimi-", "grok-", "minimax-", "codex-", "o1", "o3", "o4"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        return lower == "k3"
+    }
+
+    private static func formatClaudeModel(_ raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: " ", with: "-")
+        var parts = normalized.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "claude" else { return raw }
+        parts.removeFirst()
+        guard !parts.isEmpty else { return "Claude" }
+
+        let knownTiers: Set<String> = ["opus", "sonnet", "haiku", "fable", "mythos"]
+        let dropBrand = knownTiers.contains(parts[0].lowercased())
+        var out: [String] = dropBrand ? [] : ["Claude"]
+        var index = 0
+        while index < parts.count {
+            let token = parts[index]
+            if isDigits(token) {
+                var versionParts = [token]
+                while index + 1 < parts.count && isDigits(parts[index + 1]) {
+                    index += 1
+                    versionParts.append(parts[index])
+                }
+                out.append(versionParts.joined(separator: "."))
+            } else {
+                out.append(formatWord(token))
+            }
+            index += 1
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func formatGeminiModel(_ raw: String) -> String {
+        var parts = raw.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "gemini" else { return raw }
+        parts.removeFirst()
+        var out = ["Gemini"]
+        for token in parts {
+            switch token.lowercased() {
+            case "tts": out.append("TTS")
+            case "er": out.append("ER")
+            default: out.append(formatWord(token))
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func formatGPTModel(_ raw: String) -> String {
+        var parts = raw.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "gpt" else { return raw }
+        parts.removeFirst()
+        guard let first = parts.first else { return "GPT" }
+        parts.removeFirst()
+
+        let head: String
+        if first.lowercased() == "oss" {
+            head = "GPT-OSS"
+        } else {
+            head = "GPT-\(first)"
+        }
+        if parts.isEmpty { return head }
+        let tail = parts.map { token -> String in
+            let lower = token.lowercased()
+            if lower.range(of: #"^\d+b$"#, options: .regularExpression) != nil {
+                return token.uppercased()
+            }
+            if lower == "api" { return "API" }
+            return formatWord(token)
+        }
+        return ([head] + tail).joined(separator: " ")
+    }
+
+    private static func formatDeepSeekModel(_ raw: String) -> String {
+        var parts = raw.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "deepseek" else { return raw }
+        parts.removeFirst()
+        var out = ["DeepSeek"]
+        for token in parts {
+            let lower = token.lowercased()
+            if lower.range(of: #"^[vr]\d+(?:\.\d+)*$"#, options: .regularExpression) != nil {
+                out.append(token.uppercased())
+            } else {
+                out.append(formatWord(token))
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func formatKimiModel(_ raw: String) -> String {
+        var parts = raw.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "kimi" else { return raw }
+        parts.removeFirst()
+        var out = ["Kimi"]
+        for token in parts {
+            let lower = token.lowercased()
+            if lower.range(of: #"^k\d+(?:\.\d+)*$"#, options: .regularExpression) != nil {
+                out.append(token.uppercased())
+            } else {
+                out.append(formatWord(token))
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func formatGrokModel(_ raw: String) -> String {
+        var parts = raw.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "grok" else { return raw }
+        parts.removeFirst()
+        var out = ["Grok"]
+        for token in parts {
+            // 跳过 4 位月日快照编号（如 grok-4.20-0309-reasoning）。
+            if token.count == 4 && isDigits(token) { continue }
+            out.append(formatWord(token))
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func formatMiniMaxModel(_ raw: String) -> String {
+        var parts = raw.split(separator: "-").map(String.init)
+        guard parts.first?.lowercased() == "minimax" else { return raw }
+        parts.removeFirst()
+        var out = ["MiniMax"]
+        for token in parts {
+            let lower = token.lowercased()
+            if lower.range(of: #"^[mh]\d+(?:\.\d+)*$"#, options: .regularExpression) != nil {
+                out.append(token.uppercased())
+            } else {
+                out.append(formatWord(token))
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func formatTitleTokens(_ tokens: [String]) -> String {
+        tokens.map(formatWord).joined(separator: " ")
+    }
+
+    private static func formatWord(_ token: String) -> String {
+        guard !token.isEmpty else { return token }
+        if token.first?.isNumber == true { return token }
+        return token.prefix(1).uppercased() + token.dropFirst().lowercased()
+    }
+
+    private static func isDigits(_ token: String) -> Bool {
+        !token.isEmpty && token.allSatisfy(\.isNumber)
+    }
 }
 
 extension UIFormat {

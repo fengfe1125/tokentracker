@@ -16,7 +16,7 @@ struct OverviewView: View {
     @ObservedObject private var heatmap: UsageHeatmapModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var slowLoading = false
-    /// 今日活跃小时 ≤ 2 时默认展示脉冲面板；用户可临时切到 24 小时柱图查看。
+    /// 「今天」默认常驻展示脉冲面板；用户可临时切到 24 小时柱图查看。
     @State private var forceTodayBarChart = false
 
     init(state: AppState) {
@@ -500,16 +500,14 @@ struct OverviewView: View {
                     ShareRow(fraction: top > 0 ? Double(row.tokens) / Double(top) : 0,
                              tint: toolColor(row.tool),
                              primary: UIFormat.compact(row.tokens, yi: yi),
-                             secondary: costText(row)) {
+                             secondary: costText(row),
+                             subtitle: UIFormat.performanceCompact(speed: row.outputTokensPerSecond,
+                                                                   ttftMs: row.averageTtftMs)) {
                         Circle().fill(toolColor(row.tool)).frame(width: 8, height: 8)
-                        Text(toolDisplayName(row.tool)).font(.callout).lineLimit(1)
-                        if let perf = UIFormat.performanceCompact(speed: row.outputTokensPerSecond,
-                                                                  ttftMs: row.averageTtftMs) {
-                            Text(perf)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
+                        Text(toolDisplayName(row.tool))
+                            .font(.callout)
+                            .lineLimit(1)
+                            .layoutPriority(1)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { state.agentFilter = state.agentFilter == row.tool ? nil : row.tool }
@@ -546,18 +544,15 @@ struct OverviewView: View {
                     ShareRow(fraction: top > 0 ? Double(row.stats.tokens) / Double(top) : 0,
                              tint: toolColor(row.tool),
                              primary: UIFormat.compact(row.stats.tokens, yi: yi),
-                             secondary: costText(row.stats)) {
+                             secondary: costText(row.stats),
+                             subtitle: UIFormat.performanceCompact(speed: row.stats.outputTokensPerSecond,
+                                                                   ttftMs: row.stats.averageTtftMs)) {
                         Circle().fill(toolColor(row.tool)).frame(width: 8, height: 8)
-                        Text(row.model.isEmpty ? L10n.text("（未知模型）") : row.model)
+                        Text(UIFormat.modelDisplayName(row.model))
                             .font(.callout)
                             .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let speed = row.stats.outputTokensPerSecond {
-                            Text(UIFormat.tokenSpeed(speed))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
                     }
                     .help(modelRowHelp(row))
                 }
@@ -568,7 +563,9 @@ struct OverviewView: View {
     }
 
     private func modelRowHelp(_ row: UsageStore.ModelRow) -> String {
-        let header = "\(toolDisplayName(row.tool)) · \(row.model)"
+        let display = UIFormat.modelDisplayName(row.model)
+        let modelDetail = row.model.isEmpty || row.model == display ? display : "\(display) (\(row.model))"
+        let header = "\(toolDisplayName(row.tool)) · \(modelDetail)"
         let speed = UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events)
         let ttft = UIFormat.ttftTooltip(ttftEvents: row.stats.ttftEvents, totalEvents: row.stats.events)
         let summary = L10n.text("输出速度 \(UIFormat.tokenSpeed(row.stats.outputTokensPerSecond)) · 首帧 \(UIFormat.ttft(row.stats.averageTtftMs))")

@@ -164,6 +164,36 @@ final class PriceCatalogTests: XCTestCase {
         XCTAssertTrue(PriceSyncService.isDue(lastSuccessAtMs: 100, nowMs: 100 + PriceSyncService.intervalMs))
     }
 
+    func testMoonshotCompiledJSXDocTableParsesK31ProAndK2Series() async throws {
+        let tmp = try TempDir()
+        let path = tmp.path("prices.json")
+        var pages = samplePages()
+        pages["https://platform.moonshot.ai/docs/pricing/chat"] = #"""
+        _jsx(DocTable,{className:`doc-table-bordered`,columns:[{title:`Model`,width:`25%`},{title:`Input`,width:`15%`},{title:`Output`,width:`15%`},{title:_jsx(Tooltip,{tip:`Cached input (time-to-live).`,children:`Cached Input`}),width:`15%`},{title:_jsx(Tooltip,{tip:`5-minute TTL (time-to-live).`,children:`5m writes`}),width:`15%`},{title:_jsx(Tooltip,{tip:`1-hour TTL.`,children:`1h writes`}),width:`15%`}],rows:[[_jsx(_components.a,{href:`/guide/kimi-k3-1-pro-quickstart`,children:`kimi-k3.1-pro`}),`$2.00 / MTok`,`$10.00 / MTok`,`$0.20 / MTok`,`$2.00 / MTok`,`$4.00 / MTok`],[_jsx(_components.a,{href:`/guide/kimi-k3-1-pro-quickstart`,children:`kimi-k3.1-pro-highspeed`}),`$4.00 / MTok`,`$20.00 / MTok`,`$0.20 / MTok`,`$4.00 / MTok`,`$8.00 / MTok`],[_jsx(_components.a,{href:`/guide/kimi-k3-quickstart`,children:`kimi-k3`}),`$3.00 / MTok`,`$15.00 / MTok`,`$0.30 / MTok`,`$3.00 / MTok`,`$6.00 / MTok`]]})
+        _jsx(DocTable,{className:`doc-table-bordered`,columns:[{title:`Model`,width:`34%`},{title:`Input`,width:`22%`},{title:`Output`,width:`22%`},{title:_jsx(Tooltip,{tip:`Cached input.`,children:`Cached Input`}),width:`22%`}],rows:[[`kimi-k2.7-code`,`$0.95 / MTok`,`$4.00 / MTok`,`$0.19 / MTok`],[`kimi-k2.6`,`$0.95 / MTok`,`$4.00 / MTok`,`$0.16 / MTok`]]})
+        """#
+        let snapshot = pages
+        let service = PriceSyncService(path: path) { url in Data((snapshot[url.absoluteString] ?? "").utf8) }
+        let result = await service.synchronize(nowMs: 2_000)
+        XCTAssertEqual(result.status, "success")
+        let table = PriceTable.load(from: path)
+        XCTAssertEqual(table.quote(provider: "moonshot", model: "kimi-k3.1-pro",
+                                   input: 1_000_000, output: 1_000_000,
+                                   cacheRead: 1_000_000, cacheWrite: 1_000_000,
+                                   eventAtMs: 2_000)?.cost, 14.2)
+        XCTAssertEqual(table.quote(provider: "moonshot", model: "kimi-k3.1-pro-highspeed",
+                                   input: 1_000_000, output: 1_000_000,
+                                   cacheRead: 1_000_000, cacheWrite: 1_000_000,
+                                   eventAtMs: 2_000)?.cost, 28.2)
+        XCTAssertEqual(table.quote(provider: "moonshot", model: "kimi-k3",
+                                   input: 1_000_000, output: 1_000_000,
+                                   cacheRead: 1_000_000, cacheWrite: 1_000_000,
+                                   eventAtMs: 2_000)?.cost, 21.3)
+        XCTAssertEqual(table.quote(provider: "moonshot", model: "kimi-k2.7-code",
+                                   input: 1_000_000, output: 1_000_000,
+                                   cacheRead: 1_000_000, eventAtMs: 2_000)?.cost, 5.14)
+    }
+
     private func samplePages() -> [String: String] {
         [
             "https://docs.anthropic.com/en/docs/about-claude/pricing": """

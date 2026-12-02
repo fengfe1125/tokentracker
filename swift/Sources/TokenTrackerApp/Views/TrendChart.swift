@@ -38,9 +38,6 @@ struct TrendPoint: Identifiable, Equatable {
 
 /// 概览「今天」的纯数据整理与切换规则（无 UI 依赖，便于单元测试）。
 enum TodayTrendBuilder {
-    /// 活跃小时数 ≤ 2 时默认展示今日实时脉冲面板；≥ 3 时自动切回 24 小时柱图。
-    static let sparseHourThreshold = 2
-
     /// 将非空小时桶补齐为固定 24 小时槽，只有今天标记当前与未来时段。
     static func daySlots(from points: [TrendPoint],
                          now: Date = Date(),
@@ -69,10 +66,20 @@ enum TodayTrendBuilder {
         }
     }
 
-    /// 存在已归入小时的今日数据且活跃小时数 ≤ 2 时，满足脉冲面板自动启用条件。
+    /// 只要今天存在已归入小时的用量数据，默认常驻展示脉冲面板（用户仍可手动切到 24 小时柱图）。
     static func shouldUsePulsePanel(activeHourPoints: [TrendPoint]) -> Bool {
-        let activeCount = activeHourPoints.filter { $0.tokens > 0 }.count
-        return activeCount > 0 && activeCount <= sparseHourThreshold
+        activeHourPoints.contains { $0.tokens > 0 }
+    }
+
+    /// 将起止小时桶转为区间标签（如 "00:00" 与 "17:00" → "00:00–18:00"）。
+    static func hourSpanLabel(firstBucket: String, lastBucket: String) -> String {
+        guard firstBucket.count == 5, firstBucket.hasSuffix(":00"),
+              lastBucket.count == 5, lastBucket.hasSuffix(":00"),
+              let firstHour = Int(firstBucket.prefix(2)), (0..<24).contains(firstHour),
+              let lastHour = Int(lastBucket.prefix(2)), (0..<24).contains(lastHour) else {
+            return "\(firstBucket)–\(lastBucket)"
+        }
+        return String(format: "%02d:00–%02d:00", firstHour, (lastHour + 1) % 24)
     }
 
     /// 较昨日同刻的整数百分比变化；昨日同刻无数据则返回 nil（不伪造 0% 或 +∞%）。

@@ -84,7 +84,7 @@ struct ModelsView: View {
             ? Double(totalCacheRead) / Double(totalInputSide) * 100 : nil
         let agentCount = Set(rows.map(\.tool)).count
         let primary = rows.max { $0.stats.tokens < $1.stats.tokens }
-        let primaryName = primary.map { $0.model.isEmpty ? L10n.text("（未知模型）") : $0.model } ?? "—"
+        let primaryName = primary.map { UIFormat.modelDisplayName($0.model) } ?? "—"
         let primaryShare = primary.map { UIFormat.share($0.stats.tokens, of: totalTokens) } ?? "—"
         let costValue: String = {
             if totalEvents == 0 { return "—" }
@@ -145,7 +145,9 @@ struct ModelsView: View {
                         ModelListRow(row: row, top: top, yi: yi)
                     }
                     .buttonStyle(.plain)
-                    .help(L10n.text("查看用到这个模型的项目"))
+                    .help(row.model.isEmpty
+                          ? L10n.text("查看用到这个模型的项目")
+                          : "\(row.model)\n" + L10n.text("查看用到这个模型的项目"))
                 }
                 .padding(.top, isFirst ? 6 : 0)
                 .padding(.bottom, isLast ? 6 : 0)
@@ -198,14 +200,16 @@ private struct ModelListRow: View, Equatable {
                  primary: UIFormat.compact(row.stats.tokens, yi: yi),
                  secondary: UIFormat.sessionCost(row.stats)) {
             Circle().fill(toolColor(row.tool)).frame(width: 8, height: 8)
-            Text(row.model.isEmpty ? L10n.text("（未知模型）") : row.model)
+            Text(UIFormat.modelDisplayName(row.model))
                 .font(.callout)
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(.tail)
+                .layoutPriority(1)
             Text(toolDisplayName(row.tool))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .layoutPriority(0.5)
             if let rate = row.stats.cacheHitRate {
                 let pct = String(format: "%.0f%%", rate)
                 Text(L10n.text("缓存 \(pct)"))

@@ -189,7 +189,7 @@ enum UsageChartBuilder {
                 .sorted { $0.stats.tokens > $1.stats.tokens }
                 .map { row in
                     Entry(id: "\(row.tool)|\(row.model)",
-                          label: row.model.isEmpty ? L10n.text("（未知模型）") : row.model,
+                          label: UIFormat.modelDisplayName(row.model),
                           subtitle: toolDisplayName(row.tool),
                           value: Double(row.stats.tokens),
                           tokens: row.stats.tokens,
@@ -203,7 +203,7 @@ enum UsageChartBuilder {
                 .sorted { $0.stats.cost > $1.stats.cost }
                 .map { row in
                     Entry(id: "\(row.tool)|\(row.model)",
-                          label: row.model.isEmpty ? L10n.text("（未知模型）") : row.model,
+                          label: UIFormat.modelDisplayName(row.model),
                           subtitle: toolDisplayName(row.tool),
                           value: row.stats.cost,
                           tokens: row.stats.tokens,
@@ -316,7 +316,7 @@ enum UsageChartBuilder {
             .map { row in
                 TokenMixItem(
                     id: "\(row.tool)|\(row.model)",
-                    label: row.model.isEmpty ? L10n.text("（未知模型）") : row.model,
+                    label: UIFormat.modelDisplayName(row.model),
                     subtitle: toolDisplayName(row.tool),
                     input: row.stats.input,
                     output: row.stats.output,
@@ -338,7 +338,7 @@ enum UsageChartBuilder {
                 guard let rate = row.stats.cacheHitRate else { return nil }
                 return CacheHitItem(
                     id: "\(row.tool)|\(row.model)",
-                    label: row.model.isEmpty ? L10n.text("（未知模型）") : row.model,
+                    label: UIFormat.modelDisplayName(row.model),
                     subtitle: toolDisplayName(row.tool),
                     tool: row.tool,
                     hitRate: rate,
