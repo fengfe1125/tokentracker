@@ -150,19 +150,262 @@ enum AccountStatus {
     }
 }
 
-/// 账号的方形字母标。
+/// 账号的 Agent / 供应商图标标。
 private struct ProviderMark: View {
     let provider: SubscriptionProvider
     var size: CGFloat = 30
 
     var body: some View {
-        Text(String(provider.displayName.prefix(1)))
-            .font(.system(size: size * 0.45, weight: .bold, design: .rounded))
+        ProviderIcon(provider: provider)
             .foregroundStyle(providerColor(provider))
+            .frame(width: size * 0.56, height: size * 0.56)
             .frame(width: size, height: size)
             .background(providerColor(provider).opacity(0.16),
                         in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
             .accessibilityHidden(true)
+    }
+}
+
+/// 各订阅供应商 / Agent 的矢量图标。
+private struct ProviderIcon: View {
+    let provider: SubscriptionProvider
+
+    var body: some View {
+        switch provider {
+        case .claude:
+            ClaudeGlyph()
+        case .codex:
+            CodexGlyph()
+        case .antigravity:
+            AntigravityGlyph()
+        case .deepseek:
+            DeepSeekGlyph()
+        case .gemini:
+            GeminiGlyph()
+        case .kimi:
+            KimiGlyph()
+        case .grok:
+            GrokGlyph()
+        case .copilot:
+            CopilotGlyph()
+        case .minimax:
+            MiniMaxGlyph()
+        case .go, .zenFree:
+            OpenCodeGlyph()
+        case .workbuddy, .workbuddyAI:
+            WorkBuddyGlyph()
+        case .zcode:
+            ZCodeGlyph()
+        }
+    }
+}
+
+/// Claude：8 向星芒。
+private struct ClaudeGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let c = CGPoint(x: size.width / 2, y: size.height / 2)
+            let r = min(size.width, size.height) * 0.46
+            let stroke = StrokeStyle(lineWidth: max(1.6, size.width * 0.13), lineCap: .round)
+            for i in 0..<4 {
+                let angle = Double(i) * .pi / 4
+                let dx = CGFloat(cos(angle)) * r
+                let dy = CGFloat(sin(angle)) * r
+                var p = Path()
+                p.move(to: CGPoint(x: c.x - dx, y: c.y - dy))
+                p.addLine(to: CGPoint(x: c.x + dx, y: c.y + dy))
+                ctx.stroke(p, with: .foreground, style: stroke)
+            }
+        }
+    }
+}
+
+/// Codex (OpenAI)：六瓣交织花结。
+private struct CodexGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let c = CGPoint(x: size.width / 2, y: size.height / 2)
+            let r = min(size.width, size.height) * 0.25
+            let offset = min(size.width, size.height) * 0.20
+            let stroke = StrokeStyle(lineWidth: max(1.3, size.width * 0.105), lineCap: .round, lineJoin: .round)
+            for i in 0..<6 {
+                let angle = Double(i) * .pi / 3 - .pi / 2
+                let center = CGPoint(
+                    x: c.x + CGFloat(cos(angle)) * offset,
+                    y: c.y + CGFloat(sin(angle)) * offset
+                )
+                let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+                ctx.stroke(Path(ellipseIn: rect), with: .foreground, style: stroke)
+            }
+        }
+    }
+}
+
+/// Antigravity：向上悬浮拱门 / 尖顶 A 轨。
+private struct AntigravityGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: max(1.8, w * 0.145), lineCap: .round, lineJoin: .round)
+            var arch = Path()
+            arch.move(to: CGPoint(x: w * 0.16, y: h * 0.84))
+            arch.addQuadCurve(
+                to: CGPoint(x: w * 0.50, y: h * 0.14),
+                control: CGPoint(x: w * 0.34, y: h * 0.30)
+            )
+            arch.addQuadCurve(
+                to: CGPoint(x: w * 0.84, y: h * 0.84),
+                control: CGPoint(x: w * 0.66, y: h * 0.30)
+            )
+            ctx.stroke(arch, with: .foreground, style: stroke)
+
+            var bar = Path()
+            bar.move(to: CGPoint(x: w * 0.31, y: h * 0.60))
+            bar.addQuadCurve(
+                to: CGPoint(x: w * 0.69, y: h * 0.60),
+                control: CGPoint(x: w * 0.50, y: h * 0.46)
+            )
+            ctx.stroke(bar, with: .foreground, style: stroke)
+        }
+    }
+}
+
+/// DeepSeek：鲸鱼剪影。
+private struct DeepSeekGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            var body = Path()
+            body.move(to: CGPoint(x: w * 0.12, y: h * 0.56))
+            body.addCurve(
+                to: CGPoint(x: w * 0.72, y: h * 0.30),
+                control1: CGPoint(x: w * 0.12, y: h * 0.24),
+                control2: CGPoint(x: w * 0.48, y: h * 0.18)
+            )
+            body.addQuadCurve(
+                to: CGPoint(x: w * 0.90, y: h * 0.24),
+                control: CGPoint(x: w * 0.82, y: h * 0.32)
+            )
+            body.addQuadCurve(
+                to: CGPoint(x: w * 0.80, y: h * 0.52),
+                control: CGPoint(x: w * 0.92, y: h * 0.44)
+            )
+            body.addCurve(
+                to: CGPoint(x: w * 0.12, y: h * 0.56),
+                control1: CGPoint(x: w * 0.70, y: h * 0.82),
+                control2: CGPoint(x: w * 0.14, y: h * 0.84)
+            )
+            body.closeSubpath()
+            ctx.fill(body, with: .foreground)
+
+            let eyeRect = CGRect(x: w * 0.29, y: h * 0.46, width: w * 0.11, height: h * 0.11)
+            ctx.blendMode = .destinationOut
+            ctx.fill(Path(ellipseIn: eyeRect), with: .color(.black))
+        }
+        .compositingGroup()
+    }
+}
+
+/// Gemini：四角内凹星芒。
+private struct GeminiGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let cx = w / 2
+            let cy = h / 2
+            var p = Path()
+            p.move(to: CGPoint(x: cx, y: h * 0.08))
+            p.addQuadCurve(to: CGPoint(x: w * 0.92, y: cy), control: CGPoint(x: cx, y: cy))
+            p.addQuadCurve(to: CGPoint(x: cx, y: h * 0.92), control: CGPoint(x: cx, y: cy))
+            p.addQuadCurve(to: CGPoint(x: w * 0.08, y: cy), control: CGPoint(x: cx, y: cy))
+            p.addQuadCurve(to: CGPoint(x: cx, y: h * 0.08), control: CGPoint(x: cx, y: cy))
+            p.closeSubpath()
+            ctx.fill(p, with: .foreground)
+        }
+    }
+}
+
+/// Kimi：弯月与星点。
+private struct KimiGlyph: View {
+    var body: some View {
+        Image(systemName: "moon.stars.fill")
+            .resizable()
+            .scaledToFit()
+    }
+}
+
+/// Grok：斜穿圆环。
+private struct GrokGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: max(1.6, w * 0.13), lineCap: .round)
+            let inset = w * 0.18
+            ctx.stroke(Path(ellipseIn: CGRect(x: inset, y: inset, width: w - inset * 2, height: h - inset * 2)),
+                       with: .foreground, style: stroke)
+            var slash = Path()
+            slash.move(to: CGPoint(x: w * 0.14, y: h * 0.86))
+            slash.addLine(to: CGPoint(x: w * 0.86, y: h * 0.14))
+            ctx.stroke(slash, with: .foreground, style: stroke)
+        }
+    }
+}
+
+/// GitHub Copilot：护目镜双瞳。
+private struct CopilotGlyph: View {
+    var body: some View {
+        Image(systemName: "eyeglasses")
+            .resizable()
+            .scaledToFit()
+    }
+}
+
+/// MiniMax：声波律动条。
+private struct MiniMaxGlyph: View {
+    var body: some View {
+        Image(systemName: "waveform")
+            .resizable()
+            .scaledToFit()
+    }
+}
+
+/// OpenCode：嵌套终端方框。
+private struct OpenCodeGlyph: View {
+    var body: some View {
+        Image(systemName: "chevron.left.forwardslash.chevron.right")
+            .resizable()
+            .scaledToFit()
+    }
+}
+
+/// WorkBuddy：双峰协作波纹 / 机器人伙伴。
+private struct WorkBuddyGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: max(1.7, w * 0.14), lineCap: .round, lineJoin: .round)
+            var p = Path()
+            p.move(to: CGPoint(x: w * 0.12, y: h * 0.24))
+            p.addLine(to: CGPoint(x: w * 0.30, y: h * 0.78))
+            p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.38))
+            p.addLine(to: CGPoint(x: w * 0.70, y: h * 0.78))
+            p.addLine(to: CGPoint(x: w * 0.88, y: h * 0.24))
+            ctx.stroke(p, with: .foreground, style: stroke)
+        }
+    }
+}
+
+/// ZCode：闪电折线 Z。
+private struct ZCodeGlyph: View {
+    var body: some View {
+        Image(systemName: "bolt.fill")
+            .resizable()
+            .scaledToFit()
     }
 }
 

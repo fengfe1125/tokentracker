@@ -295,7 +295,7 @@ struct OverviewView: View {
                 }
                 Spacer(minLength: 8)
                 trendLegend
-                    .opacity(showsTodayPulse || singleActive != nil || !hasData ? 0.45 : 1)
+                    .opacity(hasData ? 1 : 0.65)
                     .padding(.bottom, 6)
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
