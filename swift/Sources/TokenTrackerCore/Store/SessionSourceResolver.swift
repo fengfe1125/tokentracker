@@ -111,7 +111,7 @@ public enum SessionSourceResolver {
                 }
             }
             if tools.contains("antigravity"), let mapPath = roots?.antigravityWorkspaceMap {
-                index.antigravityWorkspaces = AntigravityWorkspaceMap.load(path: mapPath, roots: roots?.antigravityRoots ?? [])
+                index.antigravityWorkspaces = AntigravityWorkspaceMap.load(path: mapPath, roots: roots?.resolvedAntigravityRoots() ?? [])
             }
             return index
         }
@@ -503,7 +503,7 @@ public enum SessionSourceResolver {
     private static func resolveAntigravityFile(sid: String, cursor: CursorIndex,
                                                roots: ScanRoots?) -> String {
         guard !sid.isEmpty else { return "" }
-        if let agRoots = roots?.antigravityRoots {
+        if let agRoots = roots?.resolvedAntigravityRoots() {
             for root in agRoots {
                 let candidate = ((root as NSString).appendingPathComponent(sid) as NSString)
                     .appendingPathComponent(".system_generated/logs/transcript.jsonl")

@@ -812,6 +812,7 @@ public enum LiveSessionProbe {
             var lastOut: Int64 = 0
             var pendingPlanner: (ts: Int64, out: Int64)?
             var pendingTools: [String] = []
+            var runningTools: [(stepID: String, name: String)] = []
             var lastToolName = ""
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
             var lastSpeed: Double?
@@ -824,6 +825,7 @@ public enum LiveSessionProbe {
                 if kind == "USER_INPUT" {
                     pendingPlanner = nil
                     pendingTools.removeAll()
+                    runningTools.removeAll()
                     phase = .waitingFirstToken
                     stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                     if title.isEmpty {
@@ -833,6 +835,7 @@ public enum LiveSessionProbe {
                 } else if kind == "SYSTEM_MESSAGE" {
                     pendingPlanner = nil
                     pendingTools.removeAll()
+                    runningTools.removeAll()
                     phase = .waitingFirstToken
                     stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                 } else if kind == "CHECKPOINT" {
@@ -850,11 +853,13 @@ public enum LiveSessionProbe {
                 } else if kind == "ERROR_MESSAGE" {
                     pendingPlanner = nil
                     pendingTools.removeAll()
+                    runningTools.removeAll()
                     phase = .recentlyActive
                     stepStartTs = nil
                 } else if kind == "PLANNER_RESPONSE" {
                     pendingPlanner = nil
                     pendingTools.removeAll()
+                    runningTools.removeAll()
                     let m = jsonOrString(obj["model"], obj["model_name"])
                     if !m.isEmpty { model = m }
                     let usage = (obj["usage"] as? [String: Any]) ?? obj
@@ -899,20 +904,43 @@ public enum LiveSessionProbe {
                             }
                         }
                     }
-                    let currentTool = pendingTools.isEmpty ? lastToolName : pendingTools.removeFirst()
-                    if !currentTool.isEmpty { lastToolName = currentTool }
                     let status = (obj["status"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let stepID = jsonIdentifier(obj["step_index"])
                     if status == "RUNNING" {
+                        // 对齐 AntigravityScanner：按 step_index 跟踪正在执行的工具，避免同一步重复 RUNNING 或后续 DONE 双重弹出 pendingTools。
+                        let currentTool: String
+                        if !stepID.isEmpty, let existing = runningTools.first(where: { $0.stepID == stepID }) {
+                            currentTool = existing.name
+                        } else if !pendingTools.isEmpty {
+                            currentTool = pendingTools.removeFirst()
+                            runningTools.append((stepID: stepID, name: currentTool))
+                        } else {
+                            currentTool = lastToolName.isEmpty ? "tool" : lastToolName
+                        }
+                        if !currentTool.isEmpty { lastToolName = currentTool }
                         phase = .runningTool(currentTool.isEmpty ? "tool" : currentTool)
                         stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
-                    } else if let nextTool = pendingTools.first {
-                        // 并行工具调用仍有后续工具未完成：保持 runningTool 并指向下一个待完成工具
-                        phase = .runningTool(nextTool)
-                        if stepStartTs == nil { stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs }
                     } else {
-                        // 所有本轮工具均已结束，等待下一轮模型响应
-                        phase = .waitingFirstToken
-                        stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
+                        let finishedTool: String
+                        if !stepID.isEmpty, let idx = runningTools.firstIndex(where: { $0.stepID == stepID }) {
+                            finishedTool = runningTools.remove(at: idx).name
+                        } else if !pendingTools.isEmpty {
+                            finishedTool = pendingTools.removeFirst()
+                        } else if !runningTools.isEmpty {
+                            finishedTool = runningTools.removeFirst().name
+                        } else {
+                            finishedTool = lastToolName
+                        }
+                        if !finishedTool.isEmpty { lastToolName = finishedTool }
+                        if let nextTool = pendingTools.first ?? runningTools.first?.name {
+                            // 并行工具调用仍有未完成或仍在执行中的工具：保持 runningTool
+                            phase = .runningTool(nextTool)
+                            if stepStartTs == nil { stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs }
+                        } else {
+                            // 所有本轮工具均已结束，等待下一轮模型响应
+                            phase = .waitingFirstToken
+                            stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
+                        }
                     }
                 }
             }

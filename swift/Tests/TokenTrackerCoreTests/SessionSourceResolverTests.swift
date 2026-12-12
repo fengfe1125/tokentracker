@@ -321,4 +321,56 @@ final class SessionSourceResolverTests: XCTestCase {
         XCTAssertTrue(progress.complete)
         XCTAssertEqual(try store.projectSummaries(UsageQuery()).first?.name, "codex-cli-proj")
     }
+
+    func testResolvesLateAppearingAntigravityRootAndBackfillsWorkspace() throws {
+        let tmp = try TempDir()
+        let store = try tmp.store()
+        let home = tmp.path("home")
+        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+
+        // 先构造 ScanRoots，再在磁盘上新增 antigravity-nightly 目录（模拟 App 启动后新出现的实例）
+        var roots = ScanRoots(environment: [:], home: home)
+        roots.claude = tmp.path("missing-claude")
+        roots.codexSessions = tmp.path("missing-codex")
+        roots.codexArchivedSessions = tmp.path("missing-codex-archived")
+        roots.antigravityWorkspaceMap = tmp.path("missing-map.json")
+
+        let workspace = tmp.path("late-ag-repo")
+        try FileManager.default.createDirectory(atPath: workspace, withIntermediateDirectories: true)
+        let nightlyBase = "\(home)/.gemini/antigravity-nightly"
+        let transcript = "\(nightlyBase)/brain/late-ag-1/.system_generated/logs/transcript.jsonl"
+        try FileManager.default.createDirectory(
+            atPath: (transcript as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        try "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n"
+            .write(toFile: transcript, atomically: true, encoding: .utf8)
+
+        let summariesDB = "\(nightlyBase)/conversation_summaries.db"
+        let conn = try SQLiteConnection(path: summariesDB)
+        _ = try conn.execute("""
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT NOT NULL DEFAULT '[]'
+            );
+            """)
+        let uri = URL(fileURLWithPath: workspace).absoluteString
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?)",
+            ["late-ag-1", "[\"\(uri)\"]"]
+        )
+        try conn.commit()
+
+        try store.putEvent(tool: "antigravity", srcKey: "late-ag-1|step_1", sessionID: "late-ag-1",
+                           project: "", ts: 30_000, model: "gemini-4-neon-high", input: 100)
+
+        let row = try XCTUnwrap(store.sessions(rangeKey: "all", tool: "antigravity", roots: roots).first)
+        XCTAssertEqual(realPath(row.filePath), realPath(transcript))
+        XCTAssertTrue(row.fileExists)
+        XCTAssertEqual(realPath(row.workspacePath), realPath(workspace))
+        XCTAssertTrue(row.workspaceExists)
+
+        let progress = try ProjectBackfill.runBatch(store: store, roots: roots)
+        XCTAssertTrue(progress.complete)
+        XCTAssertEqual(try store.projectSummaries(UsageQuery()).first?.name, "late-ag-repo")
+    }
 }

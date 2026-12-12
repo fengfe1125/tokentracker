@@ -376,6 +376,63 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         XCTAssertEqual(longSnap.title, "Deep reasoning task")
     }
 
+    func testAntigravityParallelRunningDoesNotDoublePopPendingTools() throws {
+        let tmp = try TempDir()
+        let agBrain = tmp.path("antigravity/brain")
+        var roots = ScanRoots(environment: [:])
+        roots.claude = tmp.path("empty-claude")
+        roots.codexSessions = tmp.path("empty-codex")
+        roots.piRoots = []
+        roots.antigravityRoots = [agBrain]
+        roots.antigravityWorkspaceMap = tmp.path("missing-map.json")
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let t0 = iso.string(from: now.addingTimeInterval(-10))
+        let t1 = iso.string(from: now.addingTimeInterval(-8))
+        let t2 = iso.string(from: now.addingTimeInterval(-6))
+        let t3 = iso.string(from: now.addingTimeInterval(-4))
+        let t4 = iso.string(from: now.addingTimeInterval(-2))
+
+        // 场景 A: 工具 1 先 RUNNING、重复 RUNNING、再同 step_index DONE，此时工具 2 仍在 pendingTools 中，不能误切到 waitingFirstToken
+        let convA = (agBrain as NSString).appendingPathComponent("conv-running-done/.system_generated/logs")
+        try FileManager.default.createDirectory(atPath: convA, withIntermediateDirectories: true)
+        let linesA = [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"\#(t0)","content":"Parallel running test"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(t1)","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":100,"tool_calls":[{"name":"run_command","args":{}},{"name":"grep_search","args":{}}]}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"\#(t2)","content":"running 1"}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"\#(t3)","content":"running 2"}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(t4)","content":"done"}"#,
+        ]
+        try linesA.joined(separator: "\n").write(
+            toFile: (convA as NSString).appendingPathComponent("transcript.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        // 场景 B: 工具 1 RUNNING（step_index=2）期间，工具 2 直接 DONE（step_index=3），工具 1 仍在 runningTools 中
+        let convB = (agBrain as NSString).appendingPathComponent("conv-sibling-done/.system_generated/logs")
+        try FileManager.default.createDirectory(atPath: convB, withIntermediateDirectories: true)
+        let linesB = [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"\#(t0)","content":"Sibling done test"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(t1)","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":100,"tool_calls":[{"name":"run_command","args":{}},{"name":"read_file","args":{}}]}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"\#(t2)","content":"bg running"}"#,
+            #"{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(t4)","content":"read ok"}"#,
+        ]
+        try linesB.joined(separator: "\n").write(
+            toFile: (convB as NSString).appendingPathComponent("transcript.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        let live = LiveSessionProbe.probe(roots: roots, nowMs: nowMs)
+        let snapA = try XCTUnwrap(live.first { $0.sessionID == "conv-running-done" })
+        XCTAssertEqual(snapA.phase, .runningTool("grep_search"))
+        XCTAssertTrue(snapA.isInProgress)
+
+        let snapB = try XCTUnwrap(live.first { $0.sessionID == "conv-sibling-done" })
+        XCTAssertEqual(snapB.phase, .runningTool("run_command"))
+        XCTAssertTrue(snapB.isInProgress)
+    }
+
     func testLiveDirectoryWatcherDetectsFileChangeAndStopsCleanly() throws {
         let tmp = try TempDir()
         let dir = tmp.path("watch-dir")
