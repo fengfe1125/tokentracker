@@ -31,41 +31,140 @@ public protocol ScannerAdapter {
 public struct ScanRoots: Sendable {
     public var claude: String
     public var codexLogsDB: String
-    public var codexSessions: String
+    public var codexSessions: String {
+        didSet {
+            if !codexArchivedSessionsCustom {
+                let parent = (codexSessions as NSString).deletingLastPathComponent
+                codexArchivedSessionsStorage = (parent as NSString).appendingPathComponent("archived_sessions")
+            }
+        }
+    }
+    private var codexArchivedSessionsStorage: String
+    private var codexArchivedSessionsCustom: Bool
+    public var codexArchivedSessions: String {
+        get { codexArchivedSessionsStorage }
+        set {
+            codexArchivedSessionsCustom = true
+            codexArchivedSessionsStorage = newValue
+        }
+    }
     public var opencodeDB: String
     public var dshSessions: String
     public var hermesHome: String
     public var kimiCodeHome: String
     public var kimiCLI: String
     public var piRoots: [String]
-    public var antigravityRoots: [String]
-    public var antigravityWorkspaceMap: String
-
-    public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
-        let home = NSHomeDirectory()
-        claude = environment["CLAUDE_PROJECTS_DIR"] ?? "\(home)/.claude/projects"
-        codexLogsDB = environment["CODEX_LOGS_DB"] ?? "\(home)/.codex/logs_2.sqlite"
-        codexSessions = environment["CODEX_SESSIONS_DIR"] ?? "\(home)/.codex/sessions"
-        opencodeDB = environment["OPENCODE_DB"] ?? "\(home)/.local/share/opencode/opencode.db"
-        dshSessions = environment["DSH_SESSIONS_DIR"] ?? "\(home)/.dsh/sessions"
-        hermesHome = environment["HERMES_HOME"] ?? "\(home)/.hermes"
-        kimiCodeHome = environment["KIMI_CODE_HOME"] ?? "\(home)/.kimi-code/server/events"
-        kimiCLI = "\(home)/.kimi/sessions"
-        piRoots = [environment["PI_HOME"] ?? "\(home)/.pi/agent/sessions", "\(home)/.omp"]
-        if let custom = environment["ANTIGRAVITY_BRAIN_DIR"], !custom.isEmpty {
-            antigravityRoots = [custom]
-        } else if let customHome = environment["ANTIGRAVITY_HOME"], !customHome.isEmpty {
-            antigravityRoots = ["\(customHome)/brain"]
-        } else {
-            antigravityRoots = [
-                "\(home)/.gemini/antigravity/brain",
-                "\(home)/.gemini/antigravity-cli/brain",
-                "\(home)/.gemini/antigravity-ide/brain",
-            ] + Self.t3CodeAntigravityRoots(
-                userData: environment["T3CODE_USERDATA_DIR"] ?? "\(home)/.t3/userdata")
+    private var antigravityRootsStorage: [String]
+    private var antigravityRootsCustom: Bool
+    public var antigravityRoots: [String] {
+        get { antigravityRootsStorage }
+        set {
+            antigravityRootsCustom = true
+            antigravityRootsStorage = newValue
         }
-        antigravityWorkspaceMap = environment["TOKENTRACKER_ANTIGRAVITY_WORKSPACES"]
+    }
+    public var antigravityWorkspaceMap: String
+    private let homeDir: String
+    private let t3UserDataDir: String
+
+    private static func nonEmptyEnv(_ env: [String: String], _ key: String) -> String? {
+        guard let value = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    private static func normalizedDir(_ path: String) -> String {
+        let expanded = expandPath(path)
+        return expanded.count > 1 && expanded.hasSuffix("/") ? String(expanded.dropLast()) : expanded
+    }
+
+    public init(environment: [String: String] = ProcessInfo.processInfo.environment,
+                home: String = NSHomeDirectory()) {
+        let normalizedHome = Self.normalizedDir(home)
+        homeDir = normalizedHome
+        t3UserDataDir = Self.nonEmptyEnv(environment, "T3CODE_USERDATA_DIR")
+            .map(Self.normalizedDir) ?? "\(normalizedHome)/.t3/userdata"
+
+        claude = Self.nonEmptyEnv(environment, "CLAUDE_PROJECTS_DIR") ?? "\(normalizedHome)/.claude/projects"
+        let codexHome = Self.nonEmptyEnv(environment, "CODEX_HOME")
+            .map(Self.normalizedDir) ?? "\(normalizedHome)/.codex"
+        codexLogsDB = Self.nonEmptyEnv(environment, "CODEX_LOGS_DB") ?? "\(codexHome)/logs_2.sqlite"
+        codexSessions = Self.nonEmptyEnv(environment, "CODEX_SESSIONS_DIR") ?? "\(codexHome)/sessions"
+        if let customArchived = Self.nonEmptyEnv(environment, "CODEX_ARCHIVED_SESSIONS_DIR") {
+            codexArchivedSessionsStorage = customArchived
+            codexArchivedSessionsCustom = true
+        } else {
+            codexArchivedSessionsStorage = "\(codexHome)/archived_sessions"
+            codexArchivedSessionsCustom = false
+        }
+        opencodeDB = Self.nonEmptyEnv(environment, "OPENCODE_DB") ?? "\(normalizedHome)/.local/share/opencode/opencode.db"
+        dshSessions = Self.nonEmptyEnv(environment, "DSH_SESSIONS_DIR") ?? "\(normalizedHome)/.dsh/sessions"
+        hermesHome = Self.nonEmptyEnv(environment, "HERMES_HOME") ?? "\(normalizedHome)/.hermes"
+        kimiCodeHome = Self.nonEmptyEnv(environment, "KIMI_CODE_HOME") ?? "\(normalizedHome)/.kimi-code/server/events"
+        kimiCLI = "\(normalizedHome)/.kimi/sessions"
+        piRoots = [Self.nonEmptyEnv(environment, "PI_HOME") ?? "\(normalizedHome)/.pi/agent/sessions", "\(normalizedHome)/.omp"]
+        if let custom = Self.nonEmptyEnv(environment, "ANTIGRAVITY_BRAIN_DIR") {
+            antigravityRootsStorage = [custom]
+            antigravityRootsCustom = true
+        } else if let customHome = Self.nonEmptyEnv(environment, "ANTIGRAVITY_HOME") {
+            antigravityRootsStorage = ["\(Self.normalizedDir(customHome))/brain"]
+            antigravityRootsCustom = true
+        } else {
+            antigravityRootsStorage = Self.geminiAntigravityRoots(home: normalizedHome)
+                + Self.t3CodeAntigravityRoots(userData: t3UserDataDir)
+            antigravityRootsCustom = false
+        }
+        antigravityWorkspaceMap = Self.nonEmptyEnv(environment, "TOKENTRACKER_ANTIGRAVITY_WORKSPACES")
             ?? AntigravityWorkspaceMap.defaultPath
+    }
+
+    /// 返回当前生效的 Antigravity brain 根目录列表。
+    /// 若调用方显式指定或改写了 `antigravityRoots`，则原样返回以保持隔离；
+    /// 否则动态合并 `~/.gemini/antigravity*/brain` 与 T3 Code ACP 目录。
+    public func resolvedAntigravityRoots() -> [String] {
+        if antigravityRootsCustom {
+            return antigravityRootsStorage
+        }
+        return Self.deduplicatedPaths(
+            antigravityRootsStorage
+                + Self.geminiAntigravityRoots(home: homeDir)
+                + Self.t3CodeAntigravityRoots(userData: t3UserDataDir)
+        )
+    }
+
+    /// 发现 `~/.gemini/antigravity*/brain`，始终保留默认三个标准路径顺序并附加磁盘上存在的其他实例。
+    static func geminiAntigravityRoots(home: String) -> [String] {
+        let normalizedHome = normalizedDir(home)
+        var roots = [
+            "\(normalizedHome)/.gemini/antigravity/brain",
+            "\(normalizedHome)/.gemini/antigravity-cli/brain",
+            "\(normalizedHome)/.gemini/antigravity-ide/brain",
+        ]
+        let geminiDir = "\(normalizedHome)/.gemini"
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: geminiDir) {
+            for entry in entries.sorted() {
+                guard !entry.hasPrefix("."), entry.hasPrefix("antigravity") else { continue }
+                let brain = (geminiDir as NSString).appendingPathComponent("\(entry)/brain")
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: brain, isDirectory: &isDir),
+                   isDir.boolValue, !roots.contains(brain) {
+                    roots.append(brain)
+                }
+            }
+        }
+        return roots
+    }
+
+    private static func deduplicatedPaths(_ paths: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for path in paths {
+            if seen.insert(path).inserted {
+                out.append(path)
+            }
+        }
+        return out
     }
 
     /// T3 Code 以 ACP 模式启动 Antigravity 时为每个安装实例使用独立数据目录：
@@ -99,14 +198,17 @@ public enum ScannerRegistry {
     public static func make(_ name: String, roots: ScanRoots) -> ScannerAdapter? {
         switch name {
         case "claude": return ClaudeScanner(root: roots.claude)
-        case "codex": return CodexScanner(logsDB: roots.codexLogsDB, sessionsDir: roots.codexSessions)
+        case "codex":
+            return CodexScanner(logsDB: roots.codexLogsDB,
+                                sessionsDir: roots.codexSessions,
+                                archivedSessionsDir: roots.codexArchivedSessions)
         case "opencode": return OpencodeScanner(dbPath: roots.opencodeDB)
         case "dsh": return DshScanner(root: roots.dshSessions)
         case "hermes": return HermesScanner(home: roots.hermesHome)
         case "kimi": return KimiScanner(journalDir: roots.kimiCodeHome, cliDir: roots.kimiCLI)
         case "pi": return PiScanner(roots: roots.piRoots)
         case "antigravity":
-            return AntigravityScanner(roots: roots.antigravityRoots,
+            return AntigravityScanner(roots: roots.resolvedAntigravityRoots(),
                                       workspaceMapPath: roots.antigravityWorkspaceMap)
         default: return nil
         }

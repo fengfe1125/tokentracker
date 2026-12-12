@@ -111,7 +111,7 @@ public enum SessionSourceResolver {
                 }
             }
             if tools.contains("antigravity"), let mapPath = roots?.antigravityWorkspaceMap {
-                index.antigravityWorkspaces = AntigravityWorkspaceMap.load(path: mapPath, roots: roots?.antigravityRoots ?? [])
+                index.antigravityWorkspaces = AntigravityWorkspaceMap.load(path: mapPath, roots: roots?.resolvedAntigravityRoots() ?? [])
             }
             return index
         }
@@ -136,35 +136,89 @@ public enum SessionSourceResolver {
         return candidate.hasPrefix("/") ? candidate : nil
     }
 
-    /// 流式读取 JSONL 头部若干行，提取首个绝对路径形式的 cwd（避免整文件读入内存）。
+    /// 流式读取 JSONL（含 `.jsonl.zst` / `.jsonl.zstd`）头部若干行，提取首个绝对路径形式的 cwd（避免整文件读入内存）。
     public static func firstCwdFromJSONL(path: String, maxLines: Int = 64,
                                          maxBytes: Int64 = 256 * 1024) -> String? {
+        if path.hasSuffix(".jsonl.zst") || path.hasSuffix(".jsonl.zstd") {
+            return firstCwdFromZstdJSONL(path: path, maxLines: maxLines, maxBytes: maxBytes)
+        }
         guard let reader = ByteLineReader(path: path, offset: 0) else { return nil }
         var seen = 0
         while seen < maxLines, let (offset, data, _) = reader.readLine() {
             if offset >= maxBytes { break }
             seen += 1
-            let payload = data.last == 0x0A ? Data(data.dropLast()) : data
-            guard !payload.isEmpty,
-                  let obj = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
-            else { continue }
-            if let cwd = obj["cwd"] as? String, cwd.hasPrefix("/") {
+            if let cwd = extractCwdFromJSONLine(data) {
                 return cwd
             }
-            if obj["type"] as? String == "session_meta",
-               let meta = obj["payload"] as? [String: Any],
-               let cwd = meta["cwd"] as? String, cwd.hasPrefix("/") {
+        }
+        return nil
+    }
+
+    private static func firstCwdFromZstdJSONL(path: String, maxLines: Int,
+                                              maxBytes: Int64) -> String? {
+        let zstd = findTool("zstd")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: zstd)
+        process.arguments = ["-d", "-c", path]
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let readHandle = pipe.fileHandleForReading
+        defer {
+            try? readHandle.close()
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+
+        var buffer = Data()
+        var totalBytes: Int64 = 0
+        var seen = 0
+        while seen < maxLines && totalBytes < maxBytes {
+            let remaining = Int(min(Int64(32 * 1024), maxBytes - totalBytes))
+            let chunk = readHandle.readData(ofLength: max(1, remaining))
+            if chunk.isEmpty { break }
+            totalBytes += Int64(chunk.count)
+            buffer.append(chunk)
+            while seen < maxLines, let nl = buffer.firstIndex(of: 0x0A) {
+                let lineData = Data(buffer[buffer.startIndex...nl])
+                buffer.removeSubrange(buffer.startIndex...nl)
+                seen += 1
+                if let cwd = extractCwdFromJSONLine(lineData) {
+                    return cwd
+                }
+            }
+        }
+        if seen < maxLines && !buffer.isEmpty {
+            if let cwd = extractCwdFromJSONLine(buffer) {
                 return cwd
             }
-            if obj["kind"] as? String == "event",
-               let envelope = obj["envelope"] as? [String: Any],
-               envelope["type"] as? String == "event.session.created",
-               let inner = envelope["payload"] as? [String: Any],
-               let session = inner["session"] as? [String: Any],
-               let meta = session["metadata"] as? [String: Any],
-               let cwd = meta["cwd"] as? String, cwd.hasPrefix("/") {
-                return cwd
-            }
+        }
+        return nil
+    }
+
+    private static func extractCwdFromJSONLine(_ data: Data) -> String? {
+        let payload = data.last == 0x0A ? Data(data.dropLast()) : data
+        guard !payload.isEmpty,
+              let obj = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
+        else { return nil }
+        if let cwd = obj["cwd"] as? String, cwd.hasPrefix("/") {
+            return cwd
+        }
+        if obj["type"] as? String == "session_meta",
+           let meta = obj["payload"] as? [String: Any],
+           let cwd = meta["cwd"] as? String, cwd.hasPrefix("/") {
+            return cwd
+        }
+        if obj["kind"] as? String == "event",
+           let envelope = obj["envelope"] as? [String: Any],
+           envelope["type"] as? String == "event.session.created",
+           let inner = envelope["payload"] as? [String: Any],
+           let session = inner["session"] as? [String: Any],
+           let meta = session["metadata"] as? [String: Any],
+           let cwd = meta["cwd"] as? String, cwd.hasPrefix("/") {
+            return cwd
         }
         return nil
     }
@@ -218,7 +272,9 @@ public enum SessionSourceResolver {
            mapped.hasPrefix("/") {
             return mapped
         }
-        if !filePath.isEmpty, filePath.hasSuffix(".jsonl"), fileExists(filePath),
+        if !filePath.isEmpty,
+           (filePath.hasSuffix(".jsonl") || filePath.hasSuffix(".jsonl.zst") || filePath.hasSuffix(".jsonl.zstd")),
+           fileExists(filePath),
            ["claude", "codex", "pi", "kimi"].contains(hints.tool),
            let cwd = firstCwdFromJSONL(path: filePath) {
             return cwd
@@ -265,27 +321,70 @@ public enum SessionSourceResolver {
         return ""
     }
 
+    private static func existingCodexVariant(of path: String, archivedDir: String?) -> String? {
+        if fileExists(path) { return path }
+        let canonical = CodexScanner.canonicalRolloutPath(path)
+        for candidate in [canonical, canonical + ".zst", canonical + ".zstd"] {
+            if fileExists(candidate) { return candidate }
+        }
+        if let archivedDir, !archivedDir.isEmpty {
+            let base = (canonical as NSString).lastPathComponent
+            let archivedBase = (archivedDir as NSString).appendingPathComponent(base)
+            for candidate in [archivedBase, archivedBase + ".zst", archivedBase + ".zstd"] {
+                if fileExists(candidate) { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private static func codexNameMatches(_ name: String, sid: String) -> Bool {
+        name == "\(sid).jsonl" || name == "\(sid).jsonl.zst" || name == "\(sid).jsonl.zstd" || name.contains(sid)
+    }
+
     private static func resolveCodexFile(hints: SessionHints, cursor: CursorIndex,
                                          roots: ScanRoots?, allowDiskWalk: Bool) -> String {
+        let archivedDir = roots?.codexArchivedSessions
+        var deadFallback: String?
         if let fromKey = extractPrefixedSrcKeyPath(hints.pathSrcKey, prefix: "legacy|") {
-            return fromKey
+            if let existing = existingCodexVariant(of: fromKey, archivedDir: archivedDir) {
+                return existing
+            }
+            deadFallback = fromKey
         }
         let sid = hints.sessionID
         if !sid.isEmpty {
             let matches = cursor.codexPaths.filter {
-                let name = ($0 as NSString).lastPathComponent
-                return name == "\(sid).jsonl" || name.contains(sid)
+                codexNameMatches(($0 as NSString).lastPathComponent, sid: sid)
             }
-            if let best = pickBestPath(matches) { return best }
+            if let best = pickBestPath(matches) {
+                if let existing = existingCodexVariant(of: best, archivedDir: archivedDir) {
+                    return existing
+                }
+                if deadFallback == nil { deadFallback = best }
+            }
         }
-        if allowDiskWalk, let dir = roots?.codexSessions, !sid.isEmpty,
-           let enumerator = FileManager.default.enumerator(atPath: dir) {
-            for case let rel as String in enumerator where rel.hasSuffix(".jsonl") {
-                let name = (rel as NSString).lastPathComponent
-                if name == "\(sid).jsonl" || name.contains(sid) {
-                    return (dir as NSString).appendingPathComponent(rel)
+        if allowDiskWalk, !sid.isEmpty {
+            let searchDirs = [roots?.codexSessions, roots?.codexArchivedSessions].compactMap { $0 }.filter { !$0.isEmpty }
+            var found: [String] = []
+            for dir in searchDirs {
+                guard let enumerator = FileManager.default.enumerator(atPath: dir) else { continue }
+                for case let rel as String in enumerator where CodexScanner.isRolloutFile(rel) {
+                    let name = (rel as NSString).lastPathComponent
+                    if codexNameMatches(name, sid: sid) {
+                        found.append((dir as NSString).appendingPathComponent(rel))
+                    }
                 }
             }
+            if let best = found.sorted(by: { a, b in
+                let aPlain = a.hasSuffix(".jsonl"), bPlain = b.hasSuffix(".jsonl")
+                if aPlain != bPlain { return aPlain }
+                return a < b
+            }).first {
+                return best
+            }
+        }
+        if let deadFallback {
+            return deadFallback
         }
         if hints.hasCodexSQLite {
             if let db = roots?.codexLogsDB, fileExists(db) { return db }
@@ -404,7 +503,7 @@ public enum SessionSourceResolver {
     private static func resolveAntigravityFile(sid: String, cursor: CursorIndex,
                                                roots: ScanRoots?) -> String {
         guard !sid.isEmpty else { return "" }
-        if let agRoots = roots?.antigravityRoots {
+        if let agRoots = roots?.resolvedAntigravityRoots() {
             for root in agRoots {
                 let candidate = ((root as NSString).appendingPathComponent(sid) as NSString)
                     .appendingPathComponent(".system_generated/logs/transcript.jsonl")

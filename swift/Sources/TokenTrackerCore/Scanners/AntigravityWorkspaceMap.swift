@@ -13,6 +13,28 @@ import CryptoKit
 import Darwin
 #endif
 
+public struct AntigravityLiveStatus: Equatable, Sendable {
+    public var conversationID: String
+    public var status: String
+    public var notFullyIdle: Bool
+    public var lastModifiedMs: Int64
+    public var appDataDir: String
+
+    public var isRunning: Bool {
+        status.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "CASCADE_RUN_STATUS_RUNNING"
+            || notFullyIdle
+    }
+
+    public init(conversationID: String, status: String = "", notFullyIdle: Bool = false,
+                lastModifiedMs: Int64 = 0, appDataDir: String = "") {
+        self.conversationID = conversationID
+        self.status = status
+        self.notFullyIdle = notFullyIdle
+        self.lastModifiedMs = lastModifiedMs
+        self.appDataDir = appDataDir
+    }
+}
+
 public enum AntigravityWorkspaceMap {
     public static let defaultPath = NSHomeDirectory() + "/.tokentracker/antigravity_workspaces.json"
     private static let maxEntries = 5_000
@@ -74,6 +96,109 @@ public enum AntigravityWorkspaceMap {
             }
         }
         return out
+    }
+
+    /// 只读 Antigravity 的 `conversation_summaries.db` 实时运行状态；
+    /// 严格只读 `conversation_id`、`status`、`not_fully_idle`、`last_modified_time`、`app_data_dir`，
+    /// 绝不读取标题、预览或对话正文。库缺失、被锁或旧版表结构缺列时安全降级。
+    public static func loadLiveStatuses(brainRoots: [String]) -> [String: AntigravityLiveStatus] {
+        var out: [String: AntigravityLiveStatus] = [:]
+        var seen: Set<String> = []
+        for root in brainRoots {
+            let dbPath = ((expandPath(root) as NSString).deletingLastPathComponent as NSString)
+                .appendingPathComponent("conversation_summaries.db")
+            guard seen.insert(dbPath).inserted, FileManager.default.fileExists(atPath: dbPath),
+                  let conn = try? sqliteRO(dbPath),
+                  let colRows = try? conn.query("PRAGMA table_info(conversation_summaries)")
+            else { continue }
+
+            let available = Set(colRows.map { $0.string("name") })
+            guard available.contains("conversation_id") else { continue }
+
+            let statusExpr = available.contains("status") ? "status" : "'' AS status"
+            let idleExpr = available.contains("not_fully_idle") ? "not_fully_idle" : "0 AS not_fully_idle"
+            let modExpr = available.contains("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time"
+            let dirExpr = available.contains("app_data_dir") ? "app_data_dir" : "'' AS app_data_dir"
+
+            let sql = "SELECT conversation_id, \(statusExpr), \(idleExpr), \(modExpr), \(dirExpr) FROM conversation_summaries"
+            guard let rows = try? conn.query(sql) else { continue }
+
+            for row in rows {
+                let conversationID = row.string("conversation_id")
+                guard isValidConversationID(conversationID) else { continue }
+                let status = row.string("status")
+                let notFullyIdle = parseSQLiteBool(row["not_fully_idle"])
+                let lastModifiedMs = parseSummaryTimestampMs(row["last_modified_time"])
+                let appDataDir = row.string("app_data_dir")
+                let entry = AntigravityLiveStatus(
+                    conversationID: conversationID,
+                    status: status,
+                    notFullyIdle: notFullyIdle,
+                    lastModifiedMs: lastModifiedMs,
+                    appDataDir: appDataDir
+                )
+                if let existing = out[conversationID] {
+                    if entry.lastModifiedMs > existing.lastModifiedMs
+                        || (entry.lastModifiedMs == existing.lastModifiedMs && entry.isRunning && !existing.isRunning) {
+                        out[conversationID] = entry
+                    }
+                } else {
+                    out[conversationID] = entry
+                }
+            }
+        }
+        return out
+    }
+
+    private static func parseSQLiteBool(_ raw: Any?) -> Bool {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? Int64 { return n != 0 }
+        if let n = raw as? Int { return n != 0 }
+        if let n = raw as? Double { return n != 0 }
+        if let s = raw as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "1" || low == "true"
+        }
+        return false
+    }
+
+    /// 解析 `conversation_summaries.last_modified_time`：兼容 ISO-8601、SQLite 空格分隔微秒时间戳及 Unix 秒/毫秒。
+    static func parseSummaryTimestampMs(_ raw: Any?) -> Int64 {
+        if let n = raw as? Int64, n > 0 { return n < 1_000_000_000_000 ? n * 1000 : n }
+        if let n = raw as? Int, n > 0 { let v = Int64(n); return v < 1_000_000_000_000 ? v * 1000 : v }
+        if let d = raw as? Double, d > 0 { return Int64(d < 1e12 ? d * 1000 : d) }
+        guard let rawStr = raw as? String else { return 0 }
+        let trimmed = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        if let num = Double(trimmed), num > 0 {
+            return Int64(num < 1e12 ? num * 1000 : num)
+        }
+        // SQLite datetime 格式如 "2026-12-12 12:05:28.908574+00:00"
+        var iso = trimmed
+        if iso.count >= 19, iso[iso.index(iso.startIndex, offsetBy: 10)] == " " {
+            let idx = iso.index(iso.startIndex, offsetBy: 10)
+            iso.replaceSubrange(idx...idx, with: "T")
+        }
+        if let parsed = parseISODateMs(iso) { return parsed }
+        // 若缺少时区后缀，按 UTC 补齐
+        if !iso.hasSuffix("Z"), !iso.contains("+"), iso.lastIndex(of: "-").map({ $0 > iso.index(iso.startIndex, offsetBy: 10) }) != true {
+            if let parsed = parseISODateMs(iso + "Z") { return parsed }
+        }
+        // 截断超过 3 位的小数秒后重试
+        if let dot = iso.firstIndex(of: ".") {
+            let afterDot = iso.index(after: dot)
+            var endFrac = afterDot
+            while endFrac < iso.endIndex && iso[endFrac].isNumber {
+                endFrac = iso.index(after: endFrac)
+            }
+            let frac = iso[afterDot..<endFrac]
+            if frac.count > 3 {
+                let shortFrac = frac.prefix(3)
+                let shortened = String(iso[..<afterDot]) + shortFrac + String(iso[endFrac...])
+                if let parsed = parseISODateMs(shortened) { return parsed }
+            }
+        }
+        return 0
     }
 
     /// `workspace_uris` 是 JSON 字符串数组（`file:///…`，百分号编码）；取第一个可用的本机绝对路径。

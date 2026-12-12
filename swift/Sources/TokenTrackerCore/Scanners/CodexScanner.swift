@@ -12,7 +12,7 @@ import Foundation
 public struct CodexScanner: ScannerAdapter {
     public let name = "codex"
     public let detail = "~/.codex/logs_2.sqlite 或 ~/.codex/sessions/"
-    static let parserVersion = 5
+    static let parserVersion = 6
     static let kindJSONL = "codex_jsonl"
     static let kindSQLite = "codex_sqlite"
     static let toolCallTypes: Set<String> = [
@@ -24,17 +24,68 @@ public struct CodexScanner: ScannerAdapter {
         "local_shell_call_output", "shell_call_output", "computer_call_output",
         "apply_patch_call_output",
     ]
+    private static let ignoredCompletedItemTypes: Set<String> = [
+        "usermessage", "reasoning", "agentmessage", "assistantmessage",
+        "message", "functioncalloutput", "contextcompaction", "compaction", "sleep",
+    ]
 
     public let logsDB: String
     public let sessionsDir: String
+    public let archivedSessionsDir: String?
+    /// 测试可注入 zstd 解压器（默认调用系统 zstd）。
+    public var zstdReader: (String) -> [(Int, [String: Any])] = iterZstdJSONL
 
-    public init(logsDB: String, sessionsDir: String) {
+    public init(logsDB: String, sessionsDir: String, archivedSessionsDir: String? = nil) {
         self.logsDB = expandPath(logsDB)
         self.sessionsDir = expandPath(sessionsDir)
+        self.archivedSessionsDir = archivedSessionsDir.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : expandPath(trimmed)
+        }
     }
 
     public func detect() -> Bool {
-        FileManager.default.fileExists(atPath: logsDB) || isDirectory(sessionsDir)
+        FileManager.default.fileExists(atPath: logsDB)
+            || isDirectory(sessionsDir)
+            || (archivedSessionsDir.map(isDirectory) ?? false)
+    }
+
+    static func isRolloutFile(_ name: String) -> Bool {
+        name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst") || name.hasSuffix(".jsonl.zstd")
+    }
+
+    static func isCompressedRollout(_ path: String) -> Bool {
+        path.hasSuffix(".jsonl.zst") || path.hasSuffix(".jsonl.zstd")
+    }
+
+    /// 剥离 `.zst` / `.zstd` 后缀，使压缩前后的 rollout 共享相同的规范 `.jsonl` 身份。
+    static func canonicalRolloutPath(_ path: String) -> String {
+        if path.hasSuffix(".jsonl.zst") {
+            return String(path.dropLast(".zst".count))
+        }
+        if path.hasSuffix(".jsonl.zstd") {
+            return String(path.dropLast(".zstd".count))
+        }
+        return path
+    }
+
+    /// 即使 `.jsonl` 已被压缩替换，仍通过父目录 `realPath` 还原与未压缩时一致的物理路径。
+    static func canonicalRealPath(_ path: String) -> String {
+        let canonical = canonicalRolloutPath(path)
+        if FileManager.default.fileExists(atPath: canonical) {
+            return realPath(canonical)
+        }
+        let ns = canonical as NSString
+        let parent = realPath(ns.deletingLastPathComponent)
+        return (parent as NSString).appendingPathComponent(ns.lastPathComponent)
+    }
+
+    static func fallbackSessionID(for path: String) -> String {
+        let name = (canonicalRolloutPath(path) as NSString).lastPathComponent
+        if name.hasSuffix(".jsonl") {
+            return String(name.dropLast(".jsonl".count))
+        }
+        return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
     }
 
     private func isDirectory(_ path: String) -> Bool {
@@ -134,6 +185,11 @@ public struct CodexScanner: ScannerAdapter {
     private func completedItem(_ item: [String: Any]) ->
         (rawName: String, kind: ActivityKind, parentCallID: String) {
         let itemType = item["type"] as? String ?? ""
+        let normalizedType = itemType.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased().replacingOccurrences(of: "_", with: "")
+        if CodexScanner.ignoredCompletedItemTypes.contains(normalizedType) {
+            return ("", .tool, "")
+        }
         switch itemType {
         case "CommandExecution": return (commandName(item), .tool, "")
         case "FileChange": return ("apply_patch", .tool, "")
@@ -149,6 +205,12 @@ public struct CodexScanner: ScannerAdapter {
         case "ImageView": return ("image_view", .tool, "")
         case "WebSearch": return ("web_search", .tool, "")
         case "Plan": return ("plan", .tool, "")
+        case "Extension":
+            let extKind = (item["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if extKind == "web.search" || extKind == "web_search" {
+                return ("web_search", .tool, "")
+            }
+            return (extKind.isEmpty ? "codex.extension" : extKind, .tool, "")
         case "CollabAgentToolCall":
             return ((item["tool"] as? String) ?? (item["name"] as? String) ?? "agent", .agent,
                     (item["sender_thread_id"] as? String)
@@ -180,7 +242,7 @@ public struct CodexScanner: ScannerAdapter {
         return names
     }
 
-    private func recordDerivedSkill(_ store: UsageStore, path: String, sid: String,
+    private func recordDerivedSkill(_ store: UsageStore, activityPath: String, sid: String,
                                     turn: String, parentID: String, started: Int64?,
                                     name: String, index: Int) throws -> (Int, Int) {
         try store.putActivityEvent(ActivityEvent(
@@ -189,7 +251,7 @@ public struct CodexScanner: ScannerAdapter {
             parentCallID: parentID, startedAt: started, endedAt: started, durationMs: 0,
             status: "success", sourceKind: "codex_skill_file", confidence: "derived",
             skillName: name, skillConfidence: "derived",
-            srcKey: "\(realPath(path))|skill|\(parentID)|\(index)",
+            srcKey: "\(activityPath)|skill|\(parentID)|\(index)",
             eventKind: .skill, eventLayer: .execution))
     }
 
@@ -367,6 +429,8 @@ public struct CodexScanner: ScannerAdapter {
             added += a
             updated += u
         }
+        // 即使没有命中 token_usage 行，也推进游标至当前 MAX(id)，避免每次扫描重复扫全表增量。
+        last = max(last, maximum)
         cursor["logs2_last_id"] = last
         cursor["logs2_identity"] = identity
         return (added, updated, 1)
@@ -432,10 +496,16 @@ public struct CodexScanner: ScannerAdapter {
         var title: String?
     }
 
-    private func rolloutEvents(_ path: String, streamStartsByThread: [String: [Int64]] = [:]) -> [RolloutEvent] {
+    private func readRolloutEntries(_ path: String) -> [(Int, [String: Any])] {
+        CodexScanner.isCompressedRollout(path) ? zstdReader(path) : iterJSONL(path)
+    }
+
+    private func rolloutEvents(canonicalPath: String,
+                               entries: [(Int, [String: Any])],
+                               streamStartsByThread: [String: [Int64]] = [:]) -> [RolloutEvent] {
         var events: [RolloutEvent] = []
-        var sid = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-        var project = (path as NSString).deletingLastPathComponent
+        var sid = CodexScanner.fallbackSessionID(for: canonicalPath)
+        var project = (canonicalPath as NSString).deletingLastPathComponent
         var model = "", turn = ""
         var sidFromMeta = false
         var previous: (Int64, Int64, Int64, Int64)?
@@ -456,9 +526,21 @@ public struct CodexScanner: ScannerAdapter {
             }
         }
         var fallbackSeen = Set<FallbackKey>()
+        var seenResponseIDs = Set<String>()
         var title: String?
 
-        for (lineno, obj) in iterJSONL(path) {
+        // 新版 Codex 同时输出 token_usage_record 与 event_msg/token_count；
+        // 只要 rollout 中存在有效的 token_count，就沿用它以免重复计数，仅在缺失时回退 token_usage_record。
+        let hasTokenCount = entries.contains { _, obj in
+            guard obj["type"] as? String == "event_msg",
+                  let payload = obj["payload"] as? [String: Any],
+                  payload["type"] as? String == "token_count",
+                  let info = payload["info"] as? [String: Any] else { return false }
+            return self.counts(info["total_token_usage"] as? [String: Any]) != nil
+                || self.counts(info["last_token_usage"] as? [String: Any]) != nil
+        }
+
+        for (lineno, obj) in entries {
             if title == nil {
                 let text = userText(obj)
                 if !text.isEmpty { title = text }
@@ -544,6 +626,42 @@ public struct CodexScanner: ScannerAdapter {
                 } else {
                     continue
                 }
+            } else if kind == "token_usage_record" {
+                guard !hasTokenCount else { continue }
+                if !sidFromMeta {
+                    if let s = payload["thread_id"] as? String, !s.isEmpty { sid = s }
+                    else if let s = payload["session_id"] as? String, !s.isEmpty { sid = s }
+                }
+                if let m = payload["model"] as? String, !m.isEmpty { model = m }
+                if let responseID = payload["response_id"] as? String, !responseID.isEmpty,
+                   !seenResponseIDs.insert(responseID).inserted {
+                    continue
+                }
+                let step = self.counts(payload["usage"] as? [String: Any])
+                let total = self.counts(payload["thread_token_usage"] as? [String: Any])
+                if let step {
+                    counts = step
+                    if let total {
+                        previous = total
+                    } else {
+                        let p = previous ?? (0, 0, 0, 0)
+                        previous = (p.0 + step.0, p.1 + step.1, p.2 + step.2, p.3 + step.3)
+                    }
+                } else if let total {
+                    if previous == nil {
+                        counts = total
+                    } else if let prev = previous,
+                              zip([total.0, total.1, total.2, total.3],
+                                  [prev.0, prev.1, prev.2, prev.3]).contains(where: { $0 < $1 }) {
+                        previous = total
+                        continue
+                    } else if let prev = previous {
+                        counts = (total.0 - prev.0, total.1 - prev.1, total.2 - prev.2, total.3 - prev.3)
+                    }
+                    previous = total
+                } else {
+                    continue
+                }
             } else {
                 let raw = (obj["tokens"] as? [String: Any]) ?? (obj["usage"] as? [String: Any])
                 guard let c = self.counts(raw) else { continue }
@@ -575,7 +693,7 @@ public struct CodexScanner: ScannerAdapter {
             }
             pendingNextStartTs = nil
             lastAssistantEndTs = nil
-            events.append(RolloutEvent(key: "legacy|\(path)|\(lineno)", sid: sid,
+            events.append(RolloutEvent(key: "legacy|\(canonicalPath)|\(lineno)", sid: sid,
                                        turn: eventTurn, model: model, ts: ts,
                                        counts: finalCounts, project: project, quality: quality,
                                        durationMs: durationMs, ttftMs: ttftMs, timingQuality: timingQuality))
@@ -618,9 +736,10 @@ public struct CodexScanner: ScannerAdapter {
         }
     }
 
-    private func scanRolloutActivity(_ store: UsageStore, path: String) throws -> (Int, Int) {
-        let entries = iterJSONL(path)
-        var sid = String((path as NSString).lastPathComponent.dropLast(".jsonl".count))
+    private func scanRolloutActivity(_ store: UsageStore, canonicalPath: String,
+                                     entries: [(Int, [String: Any])]) throws -> (Int, Int) {
+        let activityPath = CodexScanner.canonicalRealPath(canonicalPath)
+        var sid = CodexScanner.fallbackSessionID(for: canonicalPath)
         for (_, obj) in entries {
             let payload = obj["payload"] as? [String: Any] ?? [:]
             if obj["type"] as? String == "session_meta",
@@ -678,7 +797,7 @@ public struct CodexScanner: ScannerAdapter {
             var parent = descriptor.parentCallID
             if parent.isEmpty { parent = jsonOrString(payload["parent_call_id"], descriptor.kind == .agent ? payload["thread_id"] : nil) }
             let change = try store.recordActivity(
-                agent: name, srcKey: "\(realPath(path))|execution|\(itemID)",
+                agent: name, srcKey: "\(activityPath)|execution|\(itemID)",
                 rawName: descriptor.rawName, sessionID: sid, turnID: turns[lineno] ?? "",
                 callID: callID, parentCallID: parent, startedAt: started, endedAt: ended,
                 durationMs: itemDuration(item, started: started, ended: ended),
@@ -686,7 +805,7 @@ public struct CodexScanner: ScannerAdapter {
                 confidence: "exact", eventKind: descriptor.kind, eventLayer: .execution)
             added += change.added; updated += change.updated
             for (index, skillName) in skillNames(item).enumerated() {
-                let skill = try recordDerivedSkill(store, path: path, sid: sid,
+                let skill = try recordDerivedSkill(store, activityPath: activityPath, sid: sid,
                     turn: turns[lineno] ?? "", parentID: itemID, started: started,
                     name: skillName, index: index)
                 added += skill.0; updated += skill.1
@@ -720,7 +839,7 @@ public struct CodexScanner: ScannerAdapter {
                     return max(0, ended - started)
                 }()
                 let change = try store.recordActivity(
-                    agent: name, srcKey: "\(realPath(path))|request|\(responseID)",
+                    agent: name, srcKey: "\(activityPath)|request|\(responseID)",
                     rawName: rawName, sessionID: sid, turnID: turns[lineno] ?? "",
                     callID: callID, startedAt: ts, endedAt: matchedOutput?.endedAt,
                     durationMs: duration,
@@ -767,23 +886,104 @@ public struct CodexScanner: ScannerAdapter {
         return status == "unknown" ? "success" : status
     }
 
-    private func scanLegacy(_ store: UsageStore, _ prices: PriceTable,
-                            cursor: inout [String: Any], full: Bool) throws -> (Int, Int, Int, Int, Int) {
-        guard isDirectory(sessionsDir) else { return (0, 0, 0, 0, 0) }
-        var added = 0, updated = 0, files = 0, activityAdded = 0, activityUpdated = 0
-        var allFiles: [String] = []
-        if let enumerator = FileManager.default.enumerator(atPath: sessionsDir) {
-            for case let entry as String in enumerator where entry.hasSuffix(".jsonl") {
-                allFiles.append((sessionsDir as NSString).appendingPathComponent(entry))
+    private struct RolloutCandidate {
+        let path: String
+        let canonicalPath: String
+        let isArchived: Bool
+    }
+
+    private func discoverRollouts() -> [RolloutCandidate] {
+        var byCanonical: [String: RolloutCandidate] = [:]
+        var activeBasenames = Set<String>()
+
+        func collect(dir: String, isArchived: Bool) {
+            guard isDirectory(dir),
+                  let enumerator = FileManager.default.enumerator(atPath: dir) else { return }
+            var paths: [String] = []
+            for case let entry as String in enumerator where CodexScanner.isRolloutFile(entry) {
+                paths.append((dir as NSString).appendingPathComponent(entry))
+            }
+            paths.sort()
+            for path in paths {
+                let canonical = CodexScanner.canonicalRolloutPath(path)
+                let base = (canonical as NSString).lastPathComponent
+                if isArchived && activeBasenames.contains(base) {
+                    continue
+                }
+                if let existing = byCanonical[canonical] {
+                    // 同一规范路径同时存在未压缩与压缩副本时，优先未压缩 `.jsonl`。
+                    if CodexScanner.isCompressedRollout(existing.path) && !CodexScanner.isCompressedRollout(path) {
+                        byCanonical[canonical] = RolloutCandidate(path: path, canonicalPath: canonical, isArchived: isArchived)
+                    }
+                } else {
+                    byCanonical[canonical] = RolloutCandidate(path: path, canonicalPath: canonical, isArchived: isArchived)
+                }
+                if !isArchived {
+                    activeBasenames.insert(base)
+                }
             }
         }
-        allFiles.sort()
-        let changedFiles = allFiles.filter { full || fingerprintChanged(cursor: cursor, path: $0) }
-        let streamStartsByThread = changedFiles.isEmpty ? [:] : loadSQLiteStreamStarts()
-        for path in changedFiles {
+
+        collect(dir: sessionsDir, isArchived: false)
+        if let archived = archivedSessionsDir,
+           archived != sessionsDir,
+           realPath(archived) != realPath(sessionsDir) {
+            collect(dir: archived, isArchived: true)
+        }
+        return byCanonical.values.sorted { $0.canonicalPath < $1.canonicalPath }
+    }
+
+    /// 归档文件若早先已在 `sessions/` 中扫描过，且原路径（含 `.zst`/`.zstd`）已消失，
+    /// 复用原规范路径作为 `src_key` 前缀以原地覆盖更新，防止归档移动造成重复计数。
+    private func resolvedArchivedCanonicalPath(_ store: UsageStore, candidate: RolloutCandidate,
+                                               sid: String) throws -> String {
+        guard candidate.isArchived else { return candidate.canonicalPath }
+        let base = (candidate.canonicalPath as NSString).lastPathComponent
+        let rows = try store.conn.query(
+            "SELECT DISTINCT src_key FROM usage_events WHERE tool=? AND session_id=? AND source_kind=? "
+                + "AND src_key LIKE ?",
+            [name, sid, CodexScanner.kindJSONL, "legacy|%/\(base)|%"])
+        for row in rows {
+            let key = row.string("src_key")
+            guard let oldPath = SessionSourceResolver.extractPrefixedSrcKeyPath(key, prefix: "legacy|"),
+                  oldPath != candidate.canonicalPath else { continue }
+            let oldExists = FileManager.default.fileExists(atPath: oldPath)
+                || FileManager.default.fileExists(atPath: oldPath + ".zst")
+                || FileManager.default.fileExists(atPath: oldPath + ".zstd")
+            if !oldExists {
+                return oldPath
+            }
+        }
+        return candidate.canonicalPath
+    }
+
+    private func scanLegacy(_ store: UsageStore, _ prices: PriceTable,
+                            cursor: inout [String: Any], full: Bool) throws -> (Int, Int, Int, Int, Int) {
+        let allCandidates = discoverRollouts()
+        guard !allCandidates.isEmpty else { return (0, 0, 0, 0, 0) }
+        var added = 0, updated = 0, files = 0, activityAdded = 0, activityUpdated = 0
+        let changedCandidates = allCandidates.filter { full || fingerprintChanged(cursor: cursor, path: $0.path) }
+        let streamStartsByThread = changedCandidates.isEmpty ? [:] : loadSQLiteStreamStarts()
+        for candidate in changedCandidates {
+            let path = candidate.path
             guard let statKey = StatKey(path: path) else { continue }
             files += 1
-            for event in rolloutEvents(path, streamStartsByThread: streamStartsByThread) {
+            let entries = readRolloutEntries(path)
+            var effectiveCanonical = candidate.canonicalPath
+            if candidate.isArchived {
+                var sid = CodexScanner.fallbackSessionID(for: candidate.canonicalPath)
+                for (_, obj) in entries {
+                    if obj["type"] as? String == "session_meta",
+                       let payload = obj["payload"] as? [String: Any],
+                       let id = payload["id"] as? String, !id.isEmpty {
+                        sid = id
+                        break
+                    }
+                }
+                effectiveCanonical = try resolvedArchivedCanonicalPath(store, candidate: candidate, sid: sid)
+            }
+            for event in rolloutEvents(canonicalPath: effectiveCanonical, entries: entries,
+                                       streamStartsByThread: streamStartsByThread) {
                 guard let key = event.key else {   // 会话标题事件：首个真实用户消息
                     if let title = event.title {
                         try store.setSessionTitle(tool: name, sessionID: event.sid, title: title)
@@ -802,10 +1002,15 @@ public struct CodexScanner: ScannerAdapter {
                 added += a
                 updated += u
             }
-            let activity = try scanRolloutActivity(store, path: path)
+            let activity = try scanRolloutActivity(store, canonicalPath: effectiveCanonical, entries: entries)
             activityAdded += activity.0
             activityUpdated += activity.1
             cursor[path] = statKey.asDict
+            // 压缩替换后清理失效的 `.jsonl` 游标键，避免游标持续膨胀。
+            if path != candidate.canonicalPath,
+               !FileManager.default.fileExists(atPath: candidate.canonicalPath) {
+                cursor.removeValue(forKey: candidate.canonicalPath)
+            }
         }
         return (added, updated, files, activityAdded, activityUpdated)
     }

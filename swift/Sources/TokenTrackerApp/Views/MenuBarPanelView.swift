@@ -14,6 +14,7 @@ import TokenTrackerCore
 struct MenuBarPanelActions {
     var openMain: () -> Void = {}
     var openSession: (_ tool: String, _ sessionID: String) -> Void = { _, _ in }
+    var openLiveSession: (_ live: LiveSessionSnapshot) -> Void = { _ in }
     var openAccounts: () -> Void = {}
     var openAccount: (_ groupID: String) -> Void = { _ in }
     var openSettings: () -> Void = {}
@@ -59,6 +60,9 @@ struct MenuBarPanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             today
+            if !state.liveSessions.isEmpty {
+                section(L10n.text("实时读取")) { liveList }
+            }
             if !risks.isEmpty {
                 section { riskList }
             }
@@ -204,6 +208,114 @@ struct MenuBarPanelView: View {
         guard let today = state.today else { return L10n.text("今日暂无数据") }
         if today.unpriced { return L10n.text("未计价") }
         return UIFormat.cost(today.cost) + " · " + L10n.text("含估算，非订阅账单")
+    }
+
+    // ------------------------------------------------------------ 实时 ----
+
+    private var liveList: some View {
+        let shown = Array(state.liveSessions.prefix(2))
+        let hasRunning = shown.contains(where: \.isInProgress)
+        return VStack(alignment: .leading, spacing: 4) {
+            if hasRunning {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    liveRows(shown, now: context.date)
+                }
+            } else {
+                liveRows(shown, now: Date())
+            }
+            if state.liveSessions.count > shown.count {
+                Text(L10n.text("另有 \(state.liveSessions.count - shown.count) 个活跃会话"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 1)
+            }
+        }
+    }
+
+    private func liveRows(_ shown: [LiveSessionSnapshot], now: Date) -> some View {
+        VStack(spacing: 4) {
+            ForEach(shown) { session in
+                Button { actions.openLiveSession(session) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(session.isInProgress ? Color.green : toolColor(session.tool))
+                                .frame(width: 6.5, height: 6.5)
+                            Text(session.title)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            if session.isInProgress, let startMs = session.stepStartedAtMs {
+                                let sec = max(0, now.timeIntervalSince1970 - Double(startMs) / 1000.0)
+                                Text(UIFormat.elapsedSeconds(sec))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            Text(livePhaseLabel(session.phase))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(livePhaseTint(session.phase))
+                                .lineLimit(1)
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Text(toolDisplayName(session.tool))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            if session.recentTokens > 0 {
+                                Text(UIFormat.compact(session.recentTokens, yi: yi))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(session.isInProgress ? 0.05 : 0.03))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                session.isInProgress
+                                    ? toolColor(session.tool).opacity(0.24)
+                                    : Color.primary.opacity(0.06),
+                                lineWidth: 0.5)
+                    )
+                    .hoverHighlight()
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func livePhaseLabel(_ phase: LiveSessionPhase) -> String {
+        switch phase {
+        case .waitingFirstToken: return L10n.text("等待首帧")
+        case .generating: return L10n.text("生成中")
+        case .runningTool(let name): return L10n.text("执行 \(name)")
+        case .recentlyActive: return L10n.text("刚完成")
+        }
+    }
+
+    private func livePhaseTint(_ phase: LiveSessionPhase) -> Color {
+        switch phase {
+        case .waitingFirstToken: return .orange
+        case .generating: return .green
+        case .runningTool: return .accentColor
+        case .recentlyActive: return .secondary
+        }
     }
 
     // ------------------------------------------------------------ 风险 ----

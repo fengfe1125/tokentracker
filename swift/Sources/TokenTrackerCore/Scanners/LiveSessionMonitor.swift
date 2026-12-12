@@ -71,8 +71,28 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
 public enum LiveSessionProbe {
     /// 读取文件尾部的最大字节数（256 KB 足以覆盖最近若干轮请求与流式分块）。
     private static let tailMaxBytes: Int64 = 256 * 1024
-    /// 读取文件头部以获取标题/会话元数据的最大字节数。
-    private static let headMaxBytes: Int = 16 * 1024
+    /// 按行流式读取文件头部以获取元数据（Codex CLI session_meta ~29 KB、turn_context ~190 KB）。
+    private static let headMaxLines: Int = 32
+    private static let headMaxBytes: Int64 = 512 * 1024
+
+    /// 返回适合交由 FSEvents 监听的实时日志目录列表（复用 ScanRoots 的 CODEX_HOME 与 antigravity* 动态目录解析）。
+    public static func watchedDirectories(roots: ScanRoots) -> [String] {
+        var dirs: [String] = [
+            roots.claude,
+            roots.codexSessions,
+            roots.codexArchivedSessions,
+        ]
+        let agRoots = effectiveAntigravityRoots(roots)
+        dirs.append(contentsOf: agRoots)
+        // 同时监听 Antigravity 同级 conversations 目录（含 .db-wal 实时写入）
+        for root in agRoots {
+            let parent = (expandPath(root) as NSString).deletingLastPathComponent
+            let convs = (parent as NSString).appendingPathComponent("conversations")
+            dirs.append(convs)
+        }
+        dirs.append(contentsOf: roots.piRoots)
+        return LiveDirectoryWatcher.existingDirectories(from: dirs)
+    }
 
     /// 扫描所有支持工具中最近活跃的会话（默认只看最近 90 秒内有写入的日志，正在运行态最多容忍 120 秒无新落盘）。
     public static func probe(roots: ScanRoots,
@@ -87,7 +107,7 @@ public enum LiveSessionProbe {
                                            maxAgeMs: maxAgeMs, recentAgeMs: recentAgeMs))
         out.append(contentsOf: probeCodex(sessionsDir: roots.codexSessions, nowMs: nowMs,
                                           maxAgeMs: maxAgeMs, recentAgeMs: recentAgeMs))
-        out.append(contentsOf: probeAntigravity(roots: roots.antigravityRoots,
+        out.append(contentsOf: probeAntigravity(roots: effectiveAntigravityRoots(roots),
                                                 workspaceMapPath: roots.antigravityWorkspaceMap,
                                                 nowMs: nowMs,
                                                 maxAgeMs: maxAgeMs, recentAgeMs: recentAgeMs))
@@ -99,6 +119,16 @@ public enum LiveSessionProbe {
             return lhs.lastActivityAtMs > rhs.lastActivityAtMs
         }
         return out
+    }
+
+    // -------------------------------------------------------- 路径解析 ----
+
+    /// 委托给 `ScanRoots.resolvedAntigravityRoots()` 动态解析 `~/.gemini/antigravity*/brain` 与 T3 Code 目录，并按真实路径去重。
+    static func effectiveAntigravityRoots(_ roots: ScanRoots) -> [String] {
+        var seen = Set<String>()
+        return roots.resolvedAntigravityRoots().map(expandPath).filter { path in
+            seen.insert(realPath(path)).inserted
+        }
     }
 
     // -------------------------------------------------------- 文件读取工具 ----
@@ -124,11 +154,26 @@ public enum LiveSessionProbe {
         return Array(found.prefix(8))
     }
 
+    /// 按行流式读取文件头部（最多 `headMaxLines` 行或 `headMaxBytes` 字节），
+    /// 避免 16 KB 固定截断破坏 Codex CLI 28+ KB 的首行 `session_meta` 与后移的 `turn_context`。
     private static func readHeadObjects(_ path: String) -> [[String: Any]] {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return [] }
-        defer { try? handle.close() }
-        let data = handle.readData(ofLength: headMaxBytes)
-        return parseJSONLines(data, dropFirstPartial: false)
+        guard let reader = ByteLineReader(path: path, offset: 0) else { return [] }
+        var out: [[String: Any]] = []
+        out.reserveCapacity(16)
+        var linesRead = 0
+        while linesRead < headMaxLines, let (offset, rawLine, _) = reader.readLine() {
+            if linesRead > 0 && offset >= headMaxBytes { break }
+            linesRead += 1
+            if rawLine.count > Int(headMaxBytes) { continue }
+            let payload = rawLine.last == 0x0A ? Data(rawLine.dropLast()) : rawLine
+            let trimmed = String(decoding: payload, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"),
+                  let obj = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any]
+            else { continue }
+            out.append(obj)
+        }
+        return out
     }
 
     private static func readTailObjects(_ path: String) -> [[String: Any]] {
@@ -371,9 +416,26 @@ public enum LiveSessionProbe {
 
     // -------------------------------------------------------- Codex ----
 
+    private static let codexCompletedToolItemTypes: Set<String> = [
+        "CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall",
+        "ImageView", "WebSearch", "Plan", "CollabAgentToolCall", "SubAgentActivity",
+    ]
+    private static let codexCompletedActiveNonToolTypes: Set<String> = [
+        "Reasoning", "AgentMessage",
+    ]
+
+    private static func codexToolCallDisplayName(itemType: String, payload: [String: Any]) -> String {
+        if let name = payload["name"] as? String, !name.isEmpty { return name }
+        if itemType == "local_shell_call" || itemType == "shell_call" { return "shell" }
+        if itemType == "apply_patch_call" { return "apply_patch" }
+        if itemType == "computer_call" { return "computer" }
+        return itemType
+    }
+
     private static func probeCodex(sessionsDir: String, nowMs: Int64,
                                    maxAgeMs: Int64, recentAgeMs: Int64) -> [LiveSessionSnapshot] {
         let files = recentFiles(under: sessionsDir, suffix: ".jsonl", nowMs: nowMs, maxAgeMs: maxAgeMs)
+
         var out: [LiveSessionSnapshot] = []
         for (path, mtimeMs) in files {
             let head = readHeadObjects(path)
@@ -381,6 +443,7 @@ public enum LiveSessionProbe {
             guard !tail.isEmpty else { continue }
 
             var sid = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            var sidFromMeta = false
             var project = ""
             var title = ""
             var model = ""
@@ -388,11 +451,18 @@ public enum LiveSessionProbe {
                 let kind = obj["type"] as? String ?? ""
                 let payload = obj["payload"] as? [String: Any] ?? [:]
                 if kind == "session_meta" {
-                    if let id = payload["id"] as? String, !id.isEmpty { sid = id }
-                    if let cwd = payload["cwd"] as? String, !cwd.isEmpty { project = shortProjectName(cwd) }
-                } else if kind == "turn_context", model.isEmpty,
-                          let m = payload["model"] as? String, !m.isEmpty {
-                    model = m
+                    if !sidFromMeta, let id = jsonOrString(payload["id"], payload["session_id"]) as String?, !id.isEmpty {
+                        sid = id
+                        sidFromMeta = true
+                    }
+                    if project.isEmpty, let cwd = payload["cwd"] as? String, !cwd.isEmpty {
+                        project = shortProjectName(cwd)
+                    }
+                } else if kind == "turn_context" {
+                    if model.isEmpty, let m = payload["model"] as? String, !m.isEmpty { model = m }
+                    if project.isEmpty, let cwd = payload["cwd"] as? String, !cwd.isEmpty {
+                        project = shortProjectName(cwd)
+                    }
                 }
                 if title.isEmpty {
                     let t = userText(obj)
@@ -401,16 +471,29 @@ public enum LiveSessionProbe {
             }
 
             var turnOpen = false
+            var sawTurnBoundary = false
             var phase: LiveSessionPhase = .recentlyActive
             var stepStartTs: Int64?
             var pendingNextStartTs: Int64?
             var lastAssistantEndTs: Int64?
             var lastEventTs = mtimeMs
-            var prevOutTotal: Int64?
+
             var totalSessionTokens: Int64 = 0
-            var lastOut: Int64 = 0
-            var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
-            var lastSpeed: Double?
+            // 分别累计 token_count 与 token_usage_record 样本，避免双写时重复计速
+            var sawTokenCount = false
+            var prevOutTotal: Int64?
+            var tcLastOut: Int64 = 0
+            var tcTimedOut: Int64 = 0, tcTimedDur: Int64 = 0, tcTimedCount = 0
+            var tcLastSpeed: Double?
+
+            var prevUrOutTotal: Int64?
+            var urLastOut: Int64 = 0
+            var urTimedOut: Int64 = 0, urTimedDur: Int64 = 0, urTimedCount = 0
+            var urLastSpeed: Double?
+
+            var ttftSum: Int64 = 0, ttftCount = 0
+            var lastTtft: Double?
+            var taskCompleteFallbackSpeed: (out: Int64, dur: Int64, speed: Double)?
 
             for obj in tail {
                 let kind = obj["type"] as? String ?? ""
@@ -418,23 +501,131 @@ public enum LiveSessionProbe {
                 let ts = parseAnyTS(obj["timestamp"])
                 if ts > 0 { lastEventTs = max(lastEventTs, ts) }
 
+                if kind == "session_meta" {
+                    if !sidFromMeta, let id = jsonOrString(payload["id"], payload["session_id"]) as String?, !id.isEmpty {
+                        sid = id
+                        sidFromMeta = true
+                    }
+                    if project.isEmpty, let cwd = payload["cwd"] as? String, !cwd.isEmpty {
+                        project = shortProjectName(cwd)
+                    }
+                    continue
+                }
+                if title.isEmpty {
+                    let t = userText(obj)
+                    if !t.isEmpty { title = t }
+                }
+
                 if kind == "turn_context" {
                     if let m = payload["model"] as? String, !m.isEmpty { model = m }
                     if let cwd = payload["cwd"] as? String, !cwd.isEmpty { project = shortProjectName(cwd) }
+                    sawTurnBoundary = true
                     turnOpen = true
                     phase = .waitingFirstToken
                     if ts > 0 { stepStartTs = ts; pendingNextStartTs = nil; lastAssistantEndTs = nil }
+                } else if kind == "token_usage_record" {
+                    if !sawTurnBoundary { turnOpen = true }
+                    if !sidFromMeta, let id = jsonOrString(payload["thread_id"], payload["session_id"]) as String?, !id.isEmpty {
+                        sid = id
+                    }
+                    let threadUsage = payload["thread_token_usage"] as? [String: Any]
+                    let turnUsage = payload["turn_token_usage"] as? [String: Any]
+                    let stepUsage = payload["usage"] as? [String: Any]
+                    if let tot = threadUsage ?? turnUsage {
+                        let inp = jsonInt(tot["input_tokens"])
+                        let outp = jsonInt(tot["output_tokens"])
+                        totalSessionTokens = max(totalSessionTokens, inp + outp)
+                        if let step = stepUsage {
+                            urLastOut = jsonInt(step["output_tokens"])
+                        } else if let prev = prevUrOutTotal, outp >= prev {
+                            urLastOut = outp - prev
+                        } else {
+                            urLastOut = outp
+                        }
+                        prevUrOutTotal = outp
+                    } else if let step = stepUsage {
+                        let inp = jsonInt(step["input_tokens"])
+                        let outp = jsonInt(step["output_tokens"])
+                        totalSessionTokens = max(totalSessionTokens, inp + outp)
+                        urLastOut = outp
+                    }
+                    let endTs = lastAssistantEndTs ?? ts
+                    if let start = stepStartTs, endTs > start, urLastOut > 0 {
+                        let sanitized = UsageTiming.sanitize(durationMs: endTs - start, ttftMs: nil,
+                                                             outputTokens: urLastOut, quality: "derived")
+                        if let d = sanitized.durationMs {
+                            urTimedOut += urLastOut
+                            urTimedDur += d
+                            urTimedCount += 1
+                            urLastSpeed = Double(urLastOut) * 1000.0 / Double(d)
+                        }
+                    }
                 } else if kind == "event_msg" {
                     let evType = payload["type"] as? String ?? ""
                     if evType == "task_started" {
+                        sawTurnBoundary = true
                         turnOpen = true
                         phase = .waitingFirstToken
                         if ts > 0 && stepStartTs == nil { stepStartTs = ts }
                     } else if evType == "task_complete" || evType == "turn_aborted" {
+                        sawTurnBoundary = true
                         turnOpen = false
                         phase = .recentlyActive
                         stepStartTs = nil
+                        if evType == "task_complete" {
+                            let rawTtft = (payload["time_to_first_token_ms"] as? NSNumber).flatMap {
+                                CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.int64Value
+                            }
+                            let rawDur = (payload["duration_ms"] as? NSNumber).flatMap {
+                                CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.int64Value
+                            }
+                            let sanitizedTtft = UsageTiming.sanitize(durationMs: nil, ttftMs: rawTtft,
+                                                                     outputTokens: 0, quality: "exact")
+                            if let t = sanitizedTtft.ttftMs {
+                                ttftSum += t
+                                ttftCount += 1
+                                lastTtft = Double(t)
+                            }
+                            let effectiveOut = sawTokenCount ? tcLastOut : urLastOut
+                            if let d = rawDur, effectiveOut > 0 {
+                                let decodeDur: Int64 = {
+                                    if let t = sanitizedTtft.ttftMs, d - t >= UsageTiming.minDurationMs {
+                                        return d - t
+                                    }
+                                    return d
+                                }()
+                                let sanitizedDur = UsageTiming.sanitize(durationMs: decodeDur, ttftMs: nil,
+                                                                        outputTokens: effectiveOut, quality: "exact")
+                                if let validDur = sanitizedDur.durationMs {
+                                    taskCompleteFallbackSpeed = (
+                                        out: effectiveOut,
+                                        dur: validDur,
+                                        speed: Double(effectiveOut) * 1000.0 / Double(validDur)
+                                    )
+                                }
+                            }
+                        }
+                    } else if evType == "item_completed", let item = payload["item"] as? [String: Any] {
+                        let itemType = item["type"] as? String ?? ""
+                        if codexCompletedToolItemTypes.contains(itemType) {
+                            if !sawTurnBoundary { turnOpen = true }
+                            if turnOpen {
+                                phase = .waitingFirstToken
+                                let completedMs = parseAnyTS(payload["completed_at_ms"] ?? item["completed_at_ms"])
+                                let doneTs = completedMs > 0 ? completedMs : ts
+                                if doneTs > 0 {
+                                    pendingNextStartTs = doneTs
+                                    stepStartTs = doneTs
+                                }
+                            }
+                        } else if codexCompletedActiveNonToolTypes.contains(itemType) {
+                            if !sawTurnBoundary { turnOpen = true }
+                            if turnOpen { phase = .generating }
+                            if ts > 0 { lastAssistantEndTs = ts }
+                        }
                     } else if evType == "token_count", let info = payload["info"] as? [String: Any] {
+                        if !sawTurnBoundary { turnOpen = true }
+                        sawTokenCount = true
                         let totalUsage = info["total_token_usage"] as? [String: Any]
                         let lastUsage = info["last_token_usage"] as? [String: Any]
                         if let tot = totalUsage {
@@ -442,23 +633,23 @@ public enum LiveSessionProbe {
                             let outp = jsonInt(tot["output_tokens"])
                             totalSessionTokens = max(totalSessionTokens, inp + outp)
                             if let prev = prevOutTotal, outp >= prev {
-                                lastOut = outp - prev
+                                tcLastOut = outp - prev
                             } else if let l = lastUsage {
-                                lastOut = jsonInt(l["output_tokens"])
+                                tcLastOut = jsonInt(l["output_tokens"])
                             }
                             prevOutTotal = outp
                         } else if let l = lastUsage {
-                            lastOut = jsonInt(l["output_tokens"])
+                            tcLastOut = jsonInt(l["output_tokens"])
                         }
                         let endTs = lastAssistantEndTs ?? ts
-                        if let start = stepStartTs, endTs > start, lastOut > 0 {
+                        if let start = stepStartTs, endTs > start, tcLastOut > 0 {
                             let sanitized = UsageTiming.sanitize(durationMs: endTs - start, ttftMs: nil,
-                                                                 outputTokens: lastOut, quality: "derived")
+                                                                 outputTokens: tcLastOut, quality: "derived")
                             if let d = sanitized.durationMs {
-                                timedOut += lastOut
-                                timedDur += d
-                                timedCount += 1
-                                lastSpeed = Double(lastOut) * 1000.0 / Double(d)
+                                tcTimedOut += tcLastOut
+                                tcTimedDur += d
+                                tcTimedCount += 1
+                                tcLastSpeed = Double(tcLastOut) * 1000.0 / Double(d)
                             }
                         }
                         if ts > 0 { stepStartTs = pendingNextStartTs ?? ts }
@@ -469,17 +660,24 @@ public enum LiveSessionProbe {
                     let itemType = payload["type"] as? String ?? ""
                     let role = payload["role"] as? String ?? ""
                     if CodexScanner.toolCallTypes.contains(itemType) {
-                        let toolName = (payload["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? itemType
+                        if !sawTurnBoundary { turnOpen = true }
+                        let toolName = codexToolCallDisplayName(itemType: itemType, payload: payload)
                         phase = .runningTool(toolName)
                         if ts > 0 { lastAssistantEndTs = ts }
                     } else if CodexScanner.toolOutputTypes.contains(itemType) {
+                        if !sawTurnBoundary { turnOpen = true }
                         phase = turnOpen ? .waitingFirstToken : .recentlyActive
-                        if ts > 0 { pendingNextStartTs = ts }
+                        if ts > 0 {
+                            pendingNextStartTs = ts
+                            if stepStartTs == nil { stepStartTs = ts }
+                        }
                     } else if role == "user" {
+                        sawTurnBoundary = true
                         turnOpen = true
                         phase = .waitingFirstToken
                         if ts > 0 { stepStartTs = ts; pendingNextStartTs = nil; lastAssistantEndTs = nil }
                     } else if itemType == "reasoning" || (itemType == "message" && role == "assistant") {
+                        if !sawTurnBoundary { turnOpen = true }
                         if turnOpen { phase = .generating }
                         if ts > 0 { lastAssistantEndTs = ts }
                     }
@@ -490,7 +688,21 @@ public enum LiveSessionProbe {
             if !phase.isInProgress && ageMs > recentAgeMs { continue }
             if phase.isInProgress && ageMs > maxAgeMs { continue }
 
+            var timedOut = sawTokenCount ? tcTimedOut : urTimedOut
+            var timedDur = sawTokenCount ? tcTimedDur : urTimedDur
+            var timedCount = sawTokenCount ? tcTimedCount : urTimedCount
+            var lastSpeed = sawTokenCount ? tcLastSpeed : urLastSpeed
+            let lastOut = sawTokenCount ? tcLastOut : urLastOut
+
+            if timedCount == 0, let fallback = taskCompleteFallbackSpeed {
+                timedOut = fallback.out
+                timedDur = fallback.dur
+                timedCount = 1
+                lastSpeed = fallback.speed
+            }
+
             let avgSpeed: Double? = timedDur > 0 ? Double(timedOut) * 1000.0 / Double(timedDur) : nil
+            let avgTtft: Double? = ttftCount > 0 ? Double(ttftSum) / Double(ttftCount) : nil
             let effectiveTitle = title.isEmpty ? (project.isEmpty ? sid : project) : title
 
             out.append(LiveSessionSnapshot(
@@ -499,41 +711,85 @@ public enum LiveSessionProbe {
                 stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalSessionTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: lastSpeed, lastTtftMs: nil,
-                avgSpeedTokPerSec: avgSpeed, avgTtftMs: nil,
-                timedSamples: timedCount, ttftSamples: 0))
+                lastSpeedTokPerSec: lastSpeed, lastTtftMs: lastTtft,
+                avgSpeedTokPerSec: avgSpeed, avgTtftMs: avgTtft,
+                timedSamples: timedCount, ttftSamples: ttftCount))
         }
         return out
     }
 
     // -------------------------------------------------------- Antigravity ----
 
+    private static func antigravityConversationMtimeMs(brainRoot: String, sessionID: String) -> Int64 {
+        let parent = (brainRoot as NSString).deletingLastPathComponent
+        let convs = (parent as NSString).appendingPathComponent("conversations")
+        let wal = (convs as NSString).appendingPathComponent("\(sessionID).db-wal")
+        let db = (convs as NSString).appendingPathComponent("\(sessionID).db")
+        var best: Int64 = 0
+        if let sk = StatKey(path: wal) { best = max(best, sk.m / 1_000_000) }
+        if let sk = StatKey(path: db) { best = max(best, sk.m / 1_000_000) }
+        return best
+    }
+
     private static func probeAntigravity(roots: [String], workspaceMapPath: String,
                                          nowMs: Int64, maxAgeMs: Int64,
                                          recentAgeMs: Int64) -> [LiveSessionSnapshot] {
         let fm = FileManager.default
+        let effectiveRoots = roots
         let cutoffMs = nowMs - maxAgeMs
-        var candidates: [(sessionID: String, path: String, mtimeMs: Int64)] = []
+        let runningMaxAgeMs = max(maxAgeMs, UsageTiming.maxDurationMs)
+        let runningCutoffMs = nowMs - runningMaxAgeMs
+        let liveStatuses = AntigravityWorkspaceMap.loadLiveStatuses(brainRoots: effectiveRoots)
+
+        struct Candidate {
+            let sessionID: String
+            let path: String
+            let transcriptMtimeMs: Int64
+            let walMtimeMs: Int64
+            let effectiveMtimeMs: Int64
+            let liveStatus: AntigravityLiveStatus?
+        }
+
+        var candidates: [Candidate] = []
         var seen: Set<String> = []
-        for root in roots {
-            let expanded = expandPath(root)
+        for expanded in effectiveRoots {
             guard let entries = try? fm.contentsOfDirectory(atPath: expanded) else { continue }
             for entry in entries where !entry.hasPrefix(".") {
                 let transcript = (((expanded as NSString)
                     .appendingPathComponent(entry) as NSString)
                     .appendingPathComponent(".system_generated/logs/transcript.jsonl"))
                 guard let sk = StatKey(path: transcript) else { continue }
-                let mtimeMs = sk.m / 1_000_000
-                guard mtimeMs >= cutoffMs else { continue }
+                let transcriptMtimeMs = sk.m / 1_000_000
+                let walMtimeMs = antigravityConversationMtimeMs(brainRoot: expanded, sessionID: entry)
+                let liveStatus = liveStatuses[entry]
+                let effectiveMtimeMs = max(transcriptMtimeMs, walMtimeMs, liveStatus?.lastModifiedMs ?? 0)
+                let dbRunning = liveStatus?.isRunning == true
+                if dbRunning {
+                    guard effectiveMtimeMs >= runningCutoffMs else { continue }
+                } else {
+                    guard effectiveMtimeMs >= cutoffMs else { continue }
+                }
                 let resolved = realPath(transcript)
                 guard seen.insert(resolved).inserted else { continue }
-                candidates.append((sessionID: entry, path: transcript, mtimeMs: mtimeMs))
+                candidates.append(Candidate(
+                    sessionID: entry,
+                    path: transcript,
+                    transcriptMtimeMs: transcriptMtimeMs,
+                    walMtimeMs: walMtimeMs,
+                    effectiveMtimeMs: effectiveMtimeMs,
+                    liveStatus: liveStatus
+                ))
             }
         }
         guard !candidates.isEmpty else { return [] }
-        candidates.sort { $0.mtimeMs > $1.mtimeMs }
+        candidates.sort { lhs, rhs in
+            let lRun = lhs.liveStatus?.isRunning == true
+            let rRun = rhs.liveStatus?.isRunning == true
+            if lRun != rRun { return lRun }
+            return lhs.effectiveMtimeMs > rhs.effectiveMtimeMs
+        }
         let workspaceMap = AntigravityWorkspaceMap.load(path: expandPath(workspaceMapPath),
-                                                        roots: roots.map(expandPath))
+                                                        roots: effectiveRoots)
 
         var out: [LiveSessionSnapshot] = []
         for item in candidates.prefix(8) {
@@ -551,10 +807,12 @@ public enum LiveSessionProbe {
             var model = ""
             var phase: LiveSessionPhase = .recentlyActive
             var stepStartTs: Int64?
-            var lastEventTs = item.mtimeMs
+            var lastEventTs = item.effectiveMtimeMs
             var totalTokens: Int64 = 0
             var lastOut: Int64 = 0
             var pendingPlanner: (ts: Int64, out: Int64)?
+            var pendingTools: [String] = []
+            var runningTools: [(stepID: String, name: String)] = []
             var lastToolName = ""
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
             var lastSpeed: Double?
@@ -566,14 +824,42 @@ public enum LiveSessionProbe {
 
                 if kind == "USER_INPUT" {
                     pendingPlanner = nil
+                    pendingTools.removeAll()
+                    runningTools.removeAll()
                     phase = .waitingFirstToken
-                    stepStartTs = ts > 0 ? ts : item.mtimeMs
+                    stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                     if title.isEmpty {
                         let t = userText(obj)
                         if !t.isEmpty { title = t }
                     }
+                } else if kind == "SYSTEM_MESSAGE" {
+                    pendingPlanner = nil
+                    pendingTools.removeAll()
+                    runningTools.removeAll()
+                    phase = .waitingFirstToken
+                    stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
+                } else if kind == "CHECKPOINT" {
+                    let usage = (obj["usage"] as? [String: Any]) ?? obj
+                    let inp = jsonInt(usage["input_tokens"])
+                    let outp = jsonInt(usage["output_tokens"])
+                    let cr = jsonOrInt(usage["cache_read_tokens"], usage["cache_read_input_tokens"])
+                    let cw = jsonOrInt(usage["cache_write_tokens"], usage["cache_creation_tokens"])
+                    totalTokens += inp + outp + cr + cw
+                    if outp > 0 { lastOut = outp }
+                    if !phase.isInProgress {
+                        phase = .waitingFirstToken
+                        stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
+                    }
+                } else if kind == "ERROR_MESSAGE" {
+                    pendingPlanner = nil
+                    pendingTools.removeAll()
+                    runningTools.removeAll()
+                    phase = .recentlyActive
+                    stepStartTs = nil
                 } else if kind == "PLANNER_RESPONSE" {
                     pendingPlanner = nil
+                    pendingTools.removeAll()
+                    runningTools.removeAll()
                     let m = jsonOrString(obj["model"], obj["model_name"])
                     if !m.isEmpty { model = m }
                     let usage = (obj["usage"] as? [String: Any]) ?? obj
@@ -583,15 +869,26 @@ public enum LiveSessionProbe {
                     let cw = jsonOrInt(usage["cache_write_tokens"], usage["cache_creation_tokens"])
                     totalTokens += inp + outp + cr + cw
                     lastOut = outp
-                    let calls = obj["tool_calls"] as? [[String: Any]] ?? []
-                    if !calls.isEmpty {
-                        lastToolName = (calls.last?["name"] as? String) ?? ""
-                        if ts > 0 && outp > 0 { pendingPlanner = (ts: ts, out: outp) }
-                        phase = .runningTool(lastToolName.isEmpty ? "tool" : lastToolName)
-                        stepStartTs = ts > 0 ? ts : item.mtimeMs
-                    } else {
+
+                    let status = (obj["status"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    if status == "CANCELED" || status == "CANCELLED" || status == "ERROR" {
                         phase = .recentlyActive
                         stepStartTs = nil
+                    } else {
+                        let calls = obj["tool_calls"] as? [[String: Any]] ?? []
+                        if !calls.isEmpty {
+                            pendingTools = calls.map { call in
+                                let name = (call["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                return name.isEmpty ? "tool" : name
+                            }
+                            lastToolName = pendingTools.first ?? "tool"
+                            if ts > 0 && outp > 0 { pendingPlanner = (ts: ts, out: outp) }
+                            phase = .runningTool(lastToolName)
+                            stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
+                        } else {
+                            phase = .recentlyActive
+                            stepStartTs = nil
+                        }
                     }
                 } else if kind == "GENERIC", (obj["source"] as? String) != "USER_EXPLICIT" {
                     if let planner = pendingPlanner {
@@ -607,21 +904,63 @@ public enum LiveSessionProbe {
                             }
                         }
                     }
-                    let status = (obj["status"] as? String ?? "").uppercased()
+                    let status = (obj["status"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let stepID = jsonIdentifier(obj["step_index"])
                     if status == "RUNNING" {
-                        phase = .runningTool(lastToolName.isEmpty ? "tool" : lastToolName)
-                        stepStartTs = ts > 0 ? ts : item.mtimeMs
+                        // 对齐 AntigravityScanner：按 step_index 跟踪正在执行的工具，避免同一步重复 RUNNING 或后续 DONE 双重弹出 pendingTools。
+                        let currentTool: String
+                        if !stepID.isEmpty, let existing = runningTools.first(where: { $0.stepID == stepID }) {
+                            currentTool = existing.name
+                        } else if !pendingTools.isEmpty {
+                            currentTool = pendingTools.removeFirst()
+                            runningTools.append((stepID: stepID, name: currentTool))
+                        } else {
+                            currentTool = lastToolName.isEmpty ? "tool" : lastToolName
+                        }
+                        if !currentTool.isEmpty { lastToolName = currentTool }
+                        phase = .runningTool(currentTool.isEmpty ? "tool" : currentTool)
+                        stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                     } else {
-                        // 工具刚完成，等待下一轮模型响应
-                        phase = .waitingFirstToken
-                        stepStartTs = ts > 0 ? ts : item.mtimeMs
+                        let finishedTool: String
+                        if !stepID.isEmpty, let idx = runningTools.firstIndex(where: { $0.stepID == stepID }) {
+                            finishedTool = runningTools.remove(at: idx).name
+                        } else if !pendingTools.isEmpty {
+                            finishedTool = pendingTools.removeFirst()
+                        } else if !runningTools.isEmpty {
+                            finishedTool = runningTools.removeFirst().name
+                        } else {
+                            finishedTool = lastToolName
+                        }
+                        if !finishedTool.isEmpty { lastToolName = finishedTool }
+                        if let nextTool = pendingTools.first ?? runningTools.first?.name {
+                            // 并行工具调用仍有未完成或仍在执行中的工具：保持 runningTool
+                            phase = .runningTool(nextTool)
+                            if stepStartTs == nil { stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs }
+                        } else {
+                            // 所有本轮工具均已结束，等待下一轮模型响应
+                            phase = .waitingFirstToken
+                            stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
+                        }
                     }
                 }
             }
 
+            let dbRunning = item.liveStatus?.isRunning == true
+            if dbRunning {
+                lastEventTs = max(lastEventTs, item.effectiveMtimeMs)
+                if !phase.isInProgress {
+                    phase = .waitingFirstToken
+                    stepStartTs = stepStartTs ?? lastEventTs
+                }
+            }
+
             let ageMs = nowMs - lastEventTs
-            if !phase.isInProgress && ageMs > recentAgeMs { continue }
-            if phase.isInProgress && ageMs > maxAgeMs { continue }
+            if dbRunning {
+                if ageMs > runningMaxAgeMs { continue }
+            } else {
+                if !phase.isInProgress && ageMs > recentAgeMs { continue }
+                if phase.isInProgress && ageMs > maxAgeMs { continue }
+            }
 
             let avgSpeed: Double? = timedDur > 0 ? Double(timedOut) * 1000.0 / Double(timedDur) : nil
             let effectiveTitle = title.isEmpty ? (project.isEmpty ? item.sessionID : project) : title

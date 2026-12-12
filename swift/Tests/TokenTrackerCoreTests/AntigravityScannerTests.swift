@@ -424,4 +424,121 @@ final class AntigravityScannerTests: XCTestCase {
         let outcome = try scanner.scan(store, .default, full: false)
         XCTAssertEqual(outcome.added, 1)
     }
+
+    func testParallelRunningGenericDoesNotMisalignSubsequentToolResults() throws {
+        let tmp = try TempDir()
+        let path = transcriptPath(tmp, "brain", "conv-parallel")
+        writeJSONL(path, [
+            ["step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-08-25T01:00:00Z", "model": "gemini-4-neon-high",
+             "input_tokens": 100, "output_tokens": 20,
+             "tool_calls": [
+                ["name": "run_command", "args": ["CommandLine": "sleep 60"]],
+                ["name": "read_file", "args": ["Path": "/tmp/a.swift"]],
+                ["name": "grep_search", "args": ["Query": "missing"]],
+             ]],
+            // 第一个工具后台运行，永久为 RUNNING
+            ["step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+             "created_at": "2026-08-25T01:00:01Z"],
+            // 后续两个并行工具正常结束：必须配对到 read_file 和 grep_search，而非错配给 run_command
+            ["step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "created_at": "2026-08-25T01:00:02Z"],
+            ["step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+             "created_at": "2026-08-25T01:00:04Z"],
+        ])
+
+        let store = try tmp.store()
+        let scanner = AntigravityScanner(roots: [tmp.path("brain")],
+                                         workspaceMapPath: tmp.path("workspaces.json"))
+        _ = try scanner.scan(store, .default, full: false)
+
+        var rows = try store.activityTimeline(agent: "antigravity", confidence: "exact", limit: 10)
+        XCTAssertEqual(rows.first { $0.rawName == "run_command" }?.status, "unknown")
+        XCTAssertEqual(rows.first { $0.rawName == "read_file" }?.status, "success")
+        XCTAssertEqual(rows.first { $0.rawName == "read_file" }?.durationMs, 2000)
+        XCTAssertEqual(rows.first { $0.rawName == "grep_search" }?.status, "error")
+        XCTAssertEqual(rows.first { $0.rawName == "grep_search" }?.durationMs, 4000)
+
+        // 若增量扫描收到重复 step_index=2 的 RUNNING 再收到 DONE，按 step_index 精确补齐 run_command
+        let extra: [[String: Any]] = [
+            ["step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+             "created_at": "2026-08-25T01:00:05Z"],
+            ["step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "created_at": "2026-08-25T01:00:09Z"],
+        ]
+        let handle = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+        defer { try? handle.close() }
+        handle.seekToEndOfFile()
+        for obj in extra {
+            handle.write(try JSONSerialization.data(withJSONObject: obj) + Data("\n".utf8))
+        }
+
+        _ = try scanner.scan(store, .default, full: false)
+        rows = try store.activityTimeline(agent: "antigravity", confidence: "exact", limit: 10)
+        XCTAssertEqual(rows.first { $0.rawName == "run_command" }?.status, "success")
+        XCTAssertEqual(rows.first { $0.rawName == "run_command" }?.durationMs, 9000)
+        XCTAssertEqual(rows.first { $0.rawName == "read_file" }?.status, "success")
+        XCTAssertEqual(rows.first { $0.rawName == "grep_search" }?.status, "error")
+    }
+
+    func testCheckpointStepsCountTokensAndInheritLastModelAcrossDelta() throws {
+        let tmp = try TempDir()
+        let path = transcriptPath(tmp, "brain", "conv-ckpt")
+        writeJSONL(path, [
+            ["step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "created_at": "2026-08-25T01:00:00Z", "content": "压缩测试"],
+            ["step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": "2026-08-25T01:00:05Z", "model": "gemini-4-neon-high",
+             "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100],
+            ["step_index": 2, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+             "created_at": "2026-08-25T01:01:00Z",
+             "input_tokens": 4000, "cache_read_tokens": 500_000, "output_tokens": 4500],
+        ])
+
+        let prices = PriceTable(versions: [
+            PriceVersion(id: "test:google:gemini-4-neon", provider: "google",
+                         model: "gemini-4-neon", effectiveAtMs: 0, fetchedAtMs: 0,
+                         sourceURL: "fixture://prices",
+                         rates: PriceRate(input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0)),
+        ])
+        let store = try tmp.store()
+        let scanner = AntigravityScanner(roots: [tmp.path("brain")],
+                                         workspaceMapPath: tmp.path("workspaces.json"))
+        let first = try scanner.scan(store, prices, full: false)
+        XCTAssertEqual(first.added, 2)
+
+        // 增量追加第二条无 model 的 CHECKPOINT，应继承持久化在游标里的 last_model
+        let deltaLine: [String: Any] = [
+            "step_index": 3, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+            "created_at": "2026-08-25T01:02:00Z",
+            "input_tokens": 1000, "cache_read_tokens": 200_000, "output_tokens": 500,
+        ]
+        let handle = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+        defer { try? handle.close() }
+        handle.seekToEndOfFile()
+        handle.write(try JSONSerialization.data(withJSONObject: deltaLine) + Data("\n".utf8))
+
+        let second = try scanner.scan(store, prices, full: false)
+        XCTAssertEqual(second.added, 1)
+        XCTAssertEqual(second.updated, 0)
+
+        let (_, total, _) = try store.stats(rangeKey: "all")
+        XCTAssertEqual(total.input, 6000)
+        XCTAssertEqual(total.cacheRead, 700_000)
+        XCTAssertEqual(total.output, 5100)
+        XCTAssertEqual(total.unpriced, 0)
+
+        let ckptRows = try store.conn.query(
+            "SELECT src_key, model, provider, cost FROM usage_events WHERE tool='antigravity' AND src_key IN ('conv-ckpt|step_2','conv-ckpt|step_3') ORDER BY src_key")
+        XCTAssertEqual(ckptRows.count, 2)
+        XCTAssertEqual(ckptRows.map { $0.string("model") }, ["gemini-4-neon-high", "gemini-4-neon-high"])
+        XCTAssertEqual(ckptRows.map { $0.string("provider") }, ["google", "google"])
+        XCTAssertNotNil(ckptRows[0].doubleOrNil("cost"))
+        XCTAssertNotNil(ckptRows[1].doubleOrNil("cost"))
+
+        // 幂等重扫不重复计数
+        let third = try scanner.scan(store, prices, full: true)
+        XCTAssertEqual(third.added, 0)
+        XCTAssertEqual(third.updated, 0)
+    }
 }

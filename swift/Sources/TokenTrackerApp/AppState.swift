@@ -88,8 +88,16 @@ final class AppState: ObservableObject {
     var dataError: String? { dataErrorTemplate.map(L10n.text) }
     @Published var modelRows: [UsageStore.ModelRow] = []
     @Published var sessionRows: [UsageStore.SessionRow] = []
-    /// 实时探测到的正在进行或刚刚活跃的会话（每 2s 轻量尾部读取，不写库）
+    /// 实时探测到的正在进行或刚刚活跃的会话（轻量尾部读取 + FSEvents/Hook 唤醒，不写库）
     @Published var liveSessions: [LiveSessionSnapshot] = []
+    /// 菜单栏速览面板当前是否展开；打开时同样允许实时会话探测并立即刷新一次。
+    @Published var isMenuBarPanelOpen = false {
+        didSet {
+            if isMenuBarPanelOpen && !oldValue {
+                pollLiveSessions(force: true)
+            }
+        }
+    }
     @Published var sessionSearch = ""
     /// 表格选中行；详情面板跟着它走，所以放在 AppState 而不是视图 @State
     @Published var selectedSessionID: String?
@@ -171,6 +179,10 @@ final class AppState: ObservableObject {
     private var refreshTimer: Timer?
     private var priceSyncTimer: Timer?
     private var priceSyncTask: Task<Void, Never>?
+    private var liveWatcher: LiveDirectoryWatcher?
+    private var hookScanWorkItem: DispatchWorkItem?
+    private var pendingHookScanTools: Set<String> = []
+    private var terminateObserver: NSObjectProtocol?
     private var settingsFingerprint: String = ""
     private var pollInFlight = false
     private var liveInFlight = false
@@ -381,13 +393,16 @@ final class AppState: ObservableObject {
                 self?.pollTick()
             }
         }
-        // 2s 轻量实时会话探测（仅窗口可见或已有进行中任务时读磁盘）
+        // 2s 轻量实时会话探测（主窗口可见、菜单栏面板展开或已有进行中任务时读磁盘）
         liveTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollLiveSessions()
             }
         }
         pollLiveSessions()
+        if !isPreview {
+            startLiveWatchers(roots: roots)
+        }
         // 60s 数据刷新
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshVisibleData(); self?.refreshQuotas() }
@@ -440,11 +455,11 @@ final class AppState: ObservableObject {
         showSessionDetail()
     }
 
-    /// 每 2s 探测正在进行或刚结束的会话；空闲且主窗口不可见时直接跳过，避免后台耗电。
-    func pollLiveSessions() {
+    /// 每 2s 或经 FSEvents / Hook 唤醒探测正在进行或刚结束的会话；完全空闲且界面不可见时跳过以省电。
+    func pollLiveSessions(force: Bool = false) {
         guard !isPreview, !liveInFlight else { return }
         let mainVisible = NSApp?.windows.contains { $0.isVisible && !$0.isMiniaturized && $0.level == .normal } ?? true
-        guard mainVisible || !previousLiveInProgressIDs.isEmpty else { return }
+        guard force || mainVisible || isMenuBarPanelOpen || !previousLiveInProgressIDs.isEmpty else { return }
         liveInFlight = true
         let roots = scanRoots
         liveQueue.async { [weak self] in
@@ -464,6 +479,61 @@ final class AppState: ObservableObject {
                                                 full: false, source: "live_finish")
                 }
             }
+        }
+    }
+
+    private func startLiveWatchers(roots: ScanRoots) {
+        stopLiveWatchers()
+        let dirs = LiveSessionProbe.watchedDirectories(roots: roots)
+        if !dirs.isEmpty {
+            let watcher = LiveDirectoryWatcher(directories: dirs, latency: 0.5, debounceInterval: 0.5) { [weak self] _ in
+                Task { @MainActor in
+                    self?.pollLiveSessions(force: true)
+                }
+            }
+            watcher.start()
+            liveWatcher = watcher
+        }
+        TaskReminderModel.shared.server.onObserveEvent = { [weak self] event in
+            Task { @MainActor in
+                self?.handleObservedHookEvent(event)
+            }
+        }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopLiveWatchers() }
+        }
+    }
+
+    func stopLiveWatchers() {
+        liveWatcher?.stop()
+        liveWatcher = nil
+        hookScanWorkItem?.cancel()
+        hookScanWorkItem = nil
+        pendingHookScanTools.removeAll()
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+            self.terminateObserver = nil
+        }
+    }
+
+    /// 收到任意 Hook 事件（即使任务提醒弹窗关闭）时立即刷新实时会话；结束类事件防抖触发增量扫描。
+    func handleObservedHookEvent(_ event: TaskHookEvent) {
+        pollLiveSessions(force: true)
+        if ["Stop", "SessionEnd", "Interrupt"].contains(event.event) {
+            pendingHookScanTools.insert(event.provider.rawValue)
+            hookScanWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let tools = Array(self.pendingHookScanTools).sorted()
+                self.pendingHookScanTools.removeAll()
+                self.hookScanWorkItem = nil
+                guard !tools.isEmpty else { return }
+                _ = self.scheduler?.request(tools: tools, full: false, source: "hook_stop")
+            }
+            hookScanWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
         }
     }
 

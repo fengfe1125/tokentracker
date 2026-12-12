@@ -22,7 +22,7 @@ public struct AntigravityScanner: ScannerAdapter {
     public let detail = "~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl, ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain"
     public let roots: [String]
     public let workspaceMapPath: String
-    static let parserVersion = 1
+    static let parserVersion = 2
 
     public init(roots: [String], workspaceMapPath: String = AntigravityWorkspaceMap.defaultPath) {
         self.roots = roots.map(expandPath)
@@ -154,14 +154,88 @@ public struct AntigravityScanner: ScannerAdapter {
         var outputTokens: Int64
     }
 
+    private struct RunningCall {
+        var stepID: String
+        var srcKey: String
+        var startedAt: Int64
+    }
+
+    private func recordUsageEvent(_ obj: [String: Any], stepTag: String, sessionID: String,
+                                  workspace: String, ts: Int64, model: String,
+                                  prices: PriceTable, store: UsageStore) throws -> (added: Int, updated: Int, output: Int64) {
+        let usage = (obj["usage"] as? [String: Any]) ?? obj
+        var inp = jsonInt(usage["input_tokens"])
+        var outp = jsonInt(usage["output_tokens"])
+        var cr = jsonOrInt(usage["cache_read_tokens"], usage["cache_read_input_tokens"])
+        var cw = jsonOrInt(usage["cache_write_tokens"],
+                           jsonOrAny(usage["cache_creation_tokens"], usage["cache_creation_input_tokens"]))
+        if inp + outp + cr + cw == 0 {
+            return (0, 0, 0)
+        }
+
+        let sourceKey = "\(sessionID)|\(stepTag)"
+        let old = try store.conn.queryOne(
+            "SELECT input,output,cache_read,cache_write,project,model FROM usage_events WHERE tool=? AND src_key=?",
+            [name, sourceKey])
+        let effectiveProject: String
+        let effectiveModel: String
+        if let old {
+            inp = max(inp, old.int("input"))
+            outp = max(outp, old.int("output"))
+            cr = max(cr, old.int("cache_read"))
+            cw = max(cw, old.int("cache_write"))
+            let existingProject = old.string("project")
+            let existingModel = old.string("model")
+            effectiveProject = !workspace.isEmpty ? workspace : existingProject
+            effectiveModel = !model.isEmpty ? model : existingModel
+            if (inp, outp, cr, cw) == (old.int("input"), old.int("output"),
+                                       old.int("cache_read"), old.int("cache_write"))
+                && effectiveProject == existingProject
+                && effectiveModel == existingModel {
+                if effectiveProject.hasPrefix("/") {
+                    try store.recordProjectPath(tool: name, srcKey: sourceKey, path: effectiveProject)
+                }
+                return (0, 0, outp)
+            }
+        } else {
+            effectiveProject = workspace
+            effectiveModel = model
+        }
+
+        let inferred = Self.inferredProvider(for: effectiveModel)
+        let quote = prices.quote(provider: inferred.isEmpty ? nil : inferred,
+                                 model: effectiveModel, input: inp, output: outp,
+                                 cacheRead: cr, cacheWrite: cw, eventAtMs: ts)
+        let added = try store.putEvent(
+            tool: name,
+            srcKey: sourceKey,
+            sessionID: sessionID,
+            project: effectiveProject,
+            ts: ts,
+            model: effectiveModel,
+            input: inp,
+            output: outp,
+            cacheRead: cr,
+            cacheWrite: cw,
+            cost: quote?.cost,
+            replace: old != nil,
+            sourceKind: "antigravity_jsonl",
+            provider: quote?.provider ?? inferred,
+            priceVersionID: quote?.priceVersionID)
+        return old == nil ? (added, 0, outp) : (0, 1, outp)
+    }
+
     private func scanLine(_ obj: [String: Any], fallbackKey: String, sessionID: String,
                           workspace: String, mtimeMs: Int64, prices: PriceTable,
                           store: UsageStore,
                           pendingCalls: inout [(srcKey: String, startedAt: Int64)],
-                          pendingPlanner: inout PendingPlanner?) throws -> (Int, Int, Int, Int, String?) {
+                          runningCalls: inout [RunningCall],
+                          pendingPlanner: inout PendingPlanner?,
+                          lastModel: inout String) throws -> (Int, Int, Int, Int, String?) {
         let kind = obj["type"] as? String ?? ""
         if kind == "USER_INPUT" {
             pendingCalls.removeAll()
+            runningCalls.removeAll()
             pendingPlanner = nil
             let title = userText(obj)
             return (0, 0, 0, 0, title.isEmpty ? nil : title)
@@ -178,14 +252,42 @@ public struct AntigravityScanner: ScannerAdapter {
                         ttftMs: nil, timingQuality: "derived")
                 }
             }
-            if !pendingCalls.isEmpty {
-                let current = pendingCalls.removeFirst()
-                let status = resultStatus(obj)
-                guard status != "unknown" else {
-                    // 仍在 RUNNING：放回队首等待后续增量扫描拿到终态
-                    pendingCalls.insert(current, at: 0)
+            let rawStatus = (obj["status"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let status = resultStatus(obj)
+            let stepID = jsonIdentifier(obj["step_index"])
+            if status == "unknown" {
+                if rawStatus == "CANCELED" || rawStatus == "CANCELLED" {
+                    if !stepID.isEmpty, let idx = runningCalls.firstIndex(where: { $0.stepID == stepID }) {
+                        runningCalls.remove(at: idx)
+                    } else if !pendingCalls.isEmpty {
+                        _ = pendingCalls.removeFirst()
+                    }
                     return (0, 0, 0, 0, nil)
                 }
+                // 异步/后台工具常以 RUNNING 落盘且后续不再追加同 step_index 的 DONE 行；
+                // 消耗队首并移入 runningCalls，避免把后续并行工具的 DONE 错配到当前工具。
+                if !stepID.isEmpty && runningCalls.contains(where: { $0.stepID == stepID }) {
+                    return (0, 0, 0, 0, nil)
+                }
+                if !pendingCalls.isEmpty {
+                    let current = pendingCalls.removeFirst()
+                    runningCalls.append(RunningCall(stepID: stepID, srcKey: current.srcKey, startedAt: current.startedAt))
+                }
+                return (0, 0, 0, 0, nil)
+            }
+            let target: (srcKey: String, startedAt: Int64)?
+            if !stepID.isEmpty, let idx = runningCalls.firstIndex(where: { $0.stepID == stepID }) {
+                let matched = runningCalls.remove(at: idx)
+                target = (srcKey: matched.srcKey, startedAt: matched.startedAt)
+            } else if !pendingCalls.isEmpty {
+                target = pendingCalls.removeFirst()
+            } else if !runningCalls.isEmpty {
+                let fallback = runningCalls.removeFirst()
+                target = (srcKey: fallback.srcKey, startedAt: fallback.startedAt)
+            } else {
+                target = nil
+            }
+            if let current = target {
                 let duration: Int64? = stepTs >= current.startedAt ? stepTs - current.startedAt : nil
                 let updated = try store.completeActivityBySrcKey(
                     agent: name, srcKey: current.srcKey, status: status,
@@ -194,11 +296,25 @@ public struct AntigravityScanner: ScannerAdapter {
             }
             return (0, 0, 0, 0, nil)
         }
+        if kind == "CHECKPOINT" {
+            pendingPlanner = nil
+            let ts = ms(from: obj, fallback: mtimeMs)
+            let stepID = jsonIdentifier(obj["step_index"])
+            let stepTag = stepID.isEmpty ? fallbackKey : "step_\(stepID)"
+            let rawModel = jsonOrString(obj["model"], obj["model_name"])
+            if !rawModel.isEmpty { lastModel = rawModel }
+            let model = rawModel.isEmpty ? lastModel : rawModel
+            let res = try recordUsageEvent(obj, stepTag: stepTag, sessionID: sessionID,
+                                           workspace: workspace, ts: ts, model: model,
+                                           prices: prices, store: store)
+            return (res.added, res.updated, 0, 0, nil)
+        }
         guard kind == "PLANNER_RESPONSE" else {
             return (0, 0, 0, 0, nil)
         }
 
         pendingCalls.removeAll()
+        runningCalls.removeAll()
         pendingPlanner = nil
         let ts = ms(from: obj, fallback: mtimeMs)
         let stepID = jsonIdentifier(obj["step_index"])
@@ -238,68 +354,16 @@ public struct AntigravityScanner: ScannerAdapter {
             activityUpdated += derived.updated
         }
 
-        let usage = (obj["usage"] as? [String: Any]) ?? obj
-        var inp = jsonInt(usage["input_tokens"])
-        var outp = jsonInt(usage["output_tokens"])
-        var cr = jsonOrInt(usage["cache_read_tokens"], usage["cache_read_input_tokens"])
-        var cw = jsonOrInt(usage["cache_write_tokens"],
-                           jsonOrAny(usage["cache_creation_tokens"], usage["cache_creation_input_tokens"]))
-        if inp + outp + cr + cw == 0 {
-            return (0, 0, activityAdded, activityUpdated, nil)
-        }
-
         let model = jsonOrString(obj["model"], obj["model_name"])
-        let sourceKey = "\(sessionID)|\(stepTag)"
+        if !model.isEmpty { lastModel = model }
+        let res = try recordUsageEvent(obj, stepTag: stepTag, sessionID: sessionID,
+                                       workspace: workspace, ts: ts, model: model,
+                                       prices: prices, store: store)
         let hasToolCalls = !((obj["tool_calls"] as? [Any])?.isEmpty ?? true)
-        if hasToolCalls && outp > 0 {
-            pendingPlanner = PendingPlanner(sourceKey: sourceKey, startedAt: ts, outputTokens: outp)
+        if hasToolCalls && res.output > 0 {
+            pendingPlanner = PendingPlanner(sourceKey: "\(sessionID)|\(stepTag)", startedAt: ts, outputTokens: res.output)
         }
-        let old = try store.conn.queryOne(
-            "SELECT input,output,cache_read,cache_write,project FROM usage_events WHERE tool=? AND src_key=?",
-            [name, sourceKey])
-        let effectiveProject: String
-        if let old {
-            inp = max(inp, old.int("input"))
-            outp = max(outp, old.int("output"))
-            cr = max(cr, old.int("cache_read"))
-            cw = max(cw, old.int("cache_write"))
-            let existingProject = old.string("project")
-            effectiveProject = !workspace.isEmpty ? workspace : existingProject
-            if (inp, outp, cr, cw) == (old.int("input"), old.int("output"),
-                                       old.int("cache_read"), old.int("cache_write"))
-                && effectiveProject == existingProject {
-                if effectiveProject.hasPrefix("/") {
-                    try store.recordProjectPath(tool: name, srcKey: sourceKey, path: effectiveProject)
-                }
-                return (0, 0, activityAdded, activityUpdated, nil)
-            }
-        } else {
-            effectiveProject = workspace
-        }
-
-        let inferred = Self.inferredProvider(for: model)
-        let quote = prices.quote(provider: inferred.isEmpty ? nil : inferred,
-                                 model: model, input: inp, output: outp,
-                                 cacheRead: cr, cacheWrite: cw, eventAtMs: ts)
-        let added = try store.putEvent(
-            tool: name,
-            srcKey: sourceKey,
-            sessionID: sessionID,
-            project: effectiveProject,
-            ts: ts,
-            model: model,
-            input: inp,
-            output: outp,
-            cacheRead: cr,
-            cacheWrite: cw,
-            cost: quote?.cost,
-            replace: old != nil,
-            sourceKind: "antigravity_jsonl",
-            provider: quote?.provider ?? inferred,
-            priceVersionID: quote?.priceVersionID)
-        return old == nil
-            ? (added, 0, activityAdded, activityUpdated, nil)
-            : (0, 1, activityAdded, activityUpdated, nil)
+        return (res.added, res.updated, activityAdded, activityUpdated, nil)
     }
 
     private func backfillWorkspace(_ workspace: String, sessionID: String, store: UsageStore) throws {
@@ -360,36 +424,52 @@ public struct AntigravityScanner: ScannerAdapter {
             }
 
             var pendingCalls: [(srcKey: String, startedAt: Int64)] = []
+            var runningCalls: [RunningCall] = []
             var pendingPlanner: PendingPlanner?
+            var lastModel = ""
             if delta == nil {
                 for (lineno, obj) in iterJSONL(path) {
                     let (a, u, aa, au, t) = try scanLine(
                         obj, fallbackKey: String(lineno), sessionID: sessionID,
                         workspace: workspace, mtimeMs: mtimeMs, prices: prices, store: store,
-                        pendingCalls: &pendingCalls, pendingPlanner: &pendingPlanner)
+                        pendingCalls: &pendingCalls, runningCalls: &runningCalls,
+                        pendingPlanner: &pendingPlanner, lastModel: &lastModel)
                     outcome.added += a; outcome.updated += u
                     outcome.activityAdded += aa; outcome.activityUpdated += au
                     if let t, title == nil { title = t }
                 }
                 newOffset = statKey.s
             } else if let delta {
-                if let saved = (cursor[path] as? [String: Any])?["pending"] as? [[String: Any]] {
+                let prevCursor = cursor[path] as? [String: Any]
+                if let saved = prevCursor?["pending"] as? [[String: Any]] {
                     pendingCalls = saved.compactMap { item in
                         guard let key = item["k"] as? String, !key.isEmpty else { return nil }
                         return (srcKey: key, startedAt: jsonInt(item["t"]))
                     }
                 }
-                if let savedPlanner = (cursor[path] as? [String: Any])?["pending_planner"] as? [String: Any],
+                if let savedRunning = prevCursor?["running"] as? [[String: Any]] {
+                    runningCalls = savedRunning.compactMap { item in
+                        guard let key = item["k"] as? String, !key.isEmpty else { return nil }
+                        return RunningCall(stepID: item["s"] as? String ?? "",
+                                           srcKey: key,
+                                           startedAt: jsonInt(item["t"]))
+                    }
+                }
+                if let savedPlanner = prevCursor?["pending_planner"] as? [String: Any],
                    let key = savedPlanner["k"] as? String, !key.isEmpty {
                     pendingPlanner = PendingPlanner(sourceKey: key,
                                                     startedAt: jsonInt(savedPlanner["t"]),
                                                     outputTokens: jsonInt(savedPlanner["o"]))
                 }
+                if let savedModel = prevCursor?["last_model"] as? String {
+                    lastModel = savedModel
+                }
                 for (lineOffset, obj) in delta {
                     let (a, u, aa, au, t) = try scanLine(
                         obj, fallbackKey: "b\(lineOffset)", sessionID: sessionID,
                         workspace: workspace, mtimeMs: mtimeMs, prices: prices, store: store,
-                        pendingCalls: &pendingCalls, pendingPlanner: &pendingPlanner)
+                        pendingCalls: &pendingCalls, runningCalls: &runningCalls,
+                        pendingPlanner: &pendingPlanner, lastModel: &lastModel)
                     outcome.added += a; outcome.updated += u
                     outcome.activityAdded += aa; outcome.activityUpdated += au
                     if let t, title == nil { title = t }
@@ -401,12 +481,18 @@ public struct AntigravityScanner: ScannerAdapter {
             if !pendingCalls.isEmpty {
                 snapshot["pending"] = pendingCalls.map { ["k": $0.srcKey, "t": $0.startedAt] }
             }
+            if !runningCalls.isEmpty {
+                snapshot["running"] = runningCalls.map { ["s": $0.stepID, "k": $0.srcKey, "t": $0.startedAt] }
+            }
             if let pendingPlanner {
                 snapshot["pending_planner"] = [
                     "k": pendingPlanner.sourceKey,
                     "t": pendingPlanner.startedAt,
                     "o": pendingPlanner.outputTokens,
                 ]
+            }
+            if !lastModel.isEmpty {
+                snapshot["last_model"] = lastModel
             }
             cursor[path] = snapshot
             if let title {

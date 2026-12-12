@@ -23,6 +23,7 @@ final class ResumeArgvPortTests: XCTestCase {
         XCTAssertEqual(resume.resumeArgv("opencode", "s1"), ["opencode", "--session", "s1"])
         XCTAssertEqual(resume.resumeArgv("pi", "abc"), ["pi", "--session", "abc"])
         XCTAssertEqual(resume.resumeArgv("hermes", "s1"), ["hermes", "--resume", "s1"])
+        XCTAssertEqual(resume.resumeArgv("antigravity", "conv-1"), ["agy", "--resume", "conv-1"])
     }
 
     /// test_unsupported_tool_and_missing_id
@@ -125,6 +126,25 @@ final class ResumeInfoPortTests: XCTestCase {
         payload = resume.info("codex", "abc", "/nonexistent-xyz")
         XCTAssertTrue(payload.ok)
         XCTAssertTrue(payload.cwdMissing)
+    }
+
+    func testAntigravityResumeUsesAgyCLIAndQuotesHostileID() throws {
+        let tmp = try TempDir()
+        let found = Resume(cliResolver: { $0 == "agy" ? "/Users/fixture/.local/bin/agy" : nil })
+        let ok = found.info("antigravity", "conv-123", tmp.url.path)
+        XCTAssertTrue(ok.ok)
+        XCTAssertFalse(ok.cwdMissing)
+        XCTAssertEqual(ok.command, "cd \(Resume.shlexQuote(tmp.url.path)) && /Users/fixture/.local/bin/agy --resume conv-123")
+
+        let evil = #"conv';rm -rf /"#
+        let (quoted, err) = found.shellLine("antigravity", evil, "/nonexistent-xyz")
+        XCTAssertNil(err)
+        XCTAssertEqual(quoted, "/Users/fixture/.local/bin/agy --resume \(Resume.shlexQuote(evil))")
+
+        let missing = Resume(cliResolver: { _ in nil })
+        let fail = missing.info("antigravity", "conv-123", tmp.url.path)
+        XCTAssertFalse(fail.ok)
+        XCTAssertTrue(fail.reason.contains("agy"))
     }
 
     /// test_claude_without_jsonl_is_not_resumable

@@ -53,7 +53,7 @@ public struct TaskClientSource: Codable, Sendable, Equatable {
             let isAGEngine = enginePath.map { path in
                 let low = path.lowercased()
                 let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
-                return low.contains("antigravity") || name == "agy" || name.contains("language_server")
+                return low.contains("antigravity") || name == "agy" || name.hasPrefix("agy-") || name.contains("language_server")
             } ?? false
             guard isAGHost || isAGEngine || configurationRoot != nil else { return Self() }
             return Self(client: .antigravity, location: .local, confidence: .launchContext,
@@ -78,9 +78,10 @@ public struct TaskClientSource: Codable, Sendable, Equatable {
         } else if provider == .codex, binary == "codex" {
             let servers: Set = ["app-server", "app-server-daemon", "exec-server", "mcp-server"]
             let subcommands = servers.union(["exec", "e", "resume", "fork", "review", "login", "logout", "mcp",
-                                             "debug", "sandbox", "apply", "cloud", "completion"])
+                                             "debug", "sandbox", "apply", "cloud", "completion",
+                                             "agents", "queue", "features", "doctor", "models", "sessions", "status", "config"])
             let command = arguments.dropFirst().first(where: subcommands.contains)
-            if command == "app-server" {
+            if command == "app-server" || command == "app-server-daemon" {
                 // A daemon without the desktop host and bundled engine stays unknown.
                 if host == "com.openai.codex", enginePath.contains("/Contents/Resources/codex-cli/") {
                     client = .codexDesktop

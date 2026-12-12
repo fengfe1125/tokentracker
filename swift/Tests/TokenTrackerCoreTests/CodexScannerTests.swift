@@ -445,4 +445,224 @@ final class CodexScannerPortTests: XCTestCase {
             }
         }
     }
+
+    private func compressZstd(from srcPath: String, to dstPath: String, removeSource: Bool = true) throws {
+        let dir = (dstPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: findTool("zstd"))
+        proc.arguments = ["-q", "-f", srcPath, "-o", dstPath]
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0, "zstd 压缩失败")
+        if removeSource {
+            try FileManager.default.removeItem(atPath: srcPath)
+        }
+    }
+
+    func testCompressedJsonlZstTransitionHasZeroDuplicationAndMigratesCursor() throws {
+        let path = rollout([
+            tokenEvent(fixtureUsage(100, 10, 20), turn: "turn-a"),
+            tokenEvent(fixtureUsage(160, 18, 30), turn: "turn-b", last: fixtureUsage(60, 8, 10)),
+            ["type": "event_msg", "timestamp": fixtureTS,
+             "payload": ["type": "item_completed", "turn_id": "turn-a",
+                          "item": ["type": "CommandExecution", "id": "cmd-z1", "status": "completed", "exit_code": 0]]],
+        ], sid: "sess-zst")
+
+        let first = try scan()
+        XCTAssertEqual(first.added, 2)
+        let beforeRows = try rows()
+        let beforeActivities = try store.activityTimeline(agent: "codex", confidence: "all", limit: 50)
+        XCTAssertEqual(beforeRows.count, 2)
+        XCTAssertEqual(beforeActivities.count, 1)
+
+        // 模拟 Codex 将已扫描的 .jsonl 压缩为 .jsonl.zst 并删除原 .jsonl
+        let zstPath = path + ".zst"
+        try compressZstd(from: path, to: zstPath, removeSource: true)
+
+        let second = try scan()
+        XCTAssertEqual(second.added, 0, "压缩后不得产生重复事件")
+        XCTAssertEqual(second.updated, 2)
+        let afterRows = try rows()
+        let afterActivities = try store.activityTimeline(agent: "codex", confidence: "all", limit: 50)
+        XCTAssertEqual(afterRows.count, beforeRows.count)
+        XCTAssertEqual(afterRows.map { $0.string("src_key") }, beforeRows.map { $0.string("src_key") })
+        XCTAssertEqual(afterRows.reduce(0) { $0 + $1.int("input") }, beforeRows.reduce(0) { $0 + $1.int("input") })
+        XCTAssertEqual(afterRows.reduce(0) { $0 + $1.int("output") }, beforeRows.reduce(0) { $0 + $1.int("output") })
+        XCTAssertEqual(afterActivities.count, beforeActivities.count)
+        XCTAssertEqual(afterActivities.map(\.srcKey), beforeActivities.map(\.srcKey))
+
+        // 游标应迁移到 .jsonl.zst 并移除失效的 .jsonl 键，且下一次增量扫描不再重复解压
+        let cursor = try store.getScanCursor(tool: "codex")
+        XCTAssertNotNil(cursor[zstPath])
+        XCTAssertNil(cursor[path])
+
+        let third = try scan()
+        XCTAssertEqual(third.files, 0)
+        XCTAssertEqual(third.added, 0)
+        XCTAssertEqual(third.updated, 0)
+
+        // 全量重扫同样零重复
+        let fourth = try scan(full: true)
+        XCTAssertEqual(fourth.added, 0)
+        XCTAssertEqual(try rows().count, 2)
+    }
+
+    func testSinglePassZstdDecompressionPerChangedFile() throws {
+        let plainPath = rollout([tokenEvent(fixtureUsage())], sid: "sess-single-pass")
+        let zstPath = plainPath + ".zst"
+        try compressZstd(from: plainPath, to: zstPath, removeSource: true)
+
+        var readCount = 0
+        var scanner = CodexScanner(logsDB: logsPath, sessionsDir: sessionsDir)
+        scanner.zstdReader = { path in
+            readCount += 1
+            return iterZstdJSONL(path)
+        }
+        let outcome = try scanner.scan(store, testPrices, full: false)
+        XCTAssertEqual(outcome.added, 1)
+        XCTAssertEqual(readCount, 1, "每个变更的压缩 rollout 在单次扫描中只能解压一次")
+    }
+
+    func testArchivedSessionsScannedAndMovedRolloutDoesNotDuplicate() throws {
+        let archivedDir = tmp.path("archived_sessions")
+        try FileManager.default.createDirectory(atPath: archivedDir, withIntermediateDirectories: true)
+
+        // 1. 先在 sessionsDir 扫描，再模拟 `codex archive` 移动到 archived_sessions 并压缩
+        let activePath = rollout([tokenEvent(fixtureUsage(100, 10, 20))], sid: "sess-move")
+        let scanner = CodexScanner(logsDB: logsPath, sessionsDir: sessionsDir, archivedSessionsDir: archivedDir)
+        XCTAssertEqual(try scanner.scan(store, testPrices, full: false).added, 1)
+
+        let movedZst = (archivedDir as NSString).appendingPathComponent("sess-move.jsonl.zst")
+        try compressZstd(from: activePath, to: movedZst, removeSource: true)
+
+        let afterMove = try scanner.scan(store, testPrices, full: false)
+        XCTAssertEqual(afterMove.added, 0, "归档移动后不得重复计入")
+        XCTAssertEqual(try rows().count, 1)
+
+        // 2. 直接出现在 archived_sessions 的历史会话应被扫入
+        let freshArchived = (archivedDir as NSString).appendingPathComponent("sess-archived-only.jsonl")
+        writeJSONL(freshArchived, [
+            ["type": "session_meta", "timestamp": fixtureTS, "payload": ["id": "sess-archived-only", "cwd": "/archived"]],
+            ["type": "turn_context", "timestamp": fixtureTS, "payload": ["model": "test-model", "turn_id": "t-arch"]],
+            tokenEvent(fixtureUsage(200, 20, 40), turn: "t-arch"),
+        ])
+        let afterFresh = try scanner.scan(store, testPrices, full: false)
+        XCTAssertEqual(afterFresh.added, 1)
+        XCTAssertEqual(try rows().count, 2)
+
+        // 3. 仅有 archivedSessionsDir 时 detect() 亦应为 true
+        let archivedOnlyScanner = CodexScanner(logsDB: tmp.path("missing.sqlite"),
+                                               sessionsDir: tmp.path("missing-sessions"),
+                                               archivedSessionsDir: archivedDir)
+        XCTAssertTrue(archivedOnlyScanner.detect())
+    }
+
+    func testTokenUsageRecordFallbackAndDualEmitNoDoubleCount() throws {
+        func tur(_ usage: [String: Any], threadTotal: [String: Any],
+                 turn: String = "turn-a", responseID: String) -> [String: Any] {
+            [
+                "type": "token_usage_record",
+                "timestamp": fixtureTS,
+                "payload": [
+                    "thread_id": "sess-tur",
+                    "turn_id": turn,
+                    "response_id": responseID,
+                    "usage": usage,
+                    "thread_token_usage": threadTotal,
+                ],
+            ]
+        }
+
+        // 文件 1：仅 token_usage_record（含一条重复 response_id）
+        rollout([
+            tur(fixtureUsage(100, 10, 20), threadTotal: fixtureUsage(100, 10, 20), responseID: "resp-1"),
+            tur(fixtureUsage(100, 10, 20), threadTotal: fixtureUsage(100, 10, 20), responseID: "resp-1"),
+            tur(fixtureUsage(50, 5, 10), threadTotal: fixtureUsage(150, 15, 30), responseID: "resp-2"),
+        ], sid: "sess-tur-only")
+
+        // 文件 2：同时含 token_usage_record 与 event_msg/token_count（现代 Codex 双发模式）
+        rollout([
+            tur(fixtureUsage(100, 10, 20), threadTotal: fixtureUsage(100, 10, 20), responseID: "resp-dual-1"),
+            tokenEvent(fixtureUsage(100, 10, 20), turn: "turn-a"),
+            tur(fixtureUsage(50, 5, 10), threadTotal: fixtureUsage(150, 15, 30), responseID: "resp-dual-2"),
+            tokenEvent(fixtureUsage(150, 15, 30), turn: "turn-a", last: fixtureUsage(50, 5, 10)),
+        ], sid: "sess-dual")
+
+        let outcome = try scan()
+        XCTAssertEqual(outcome.added, 4)
+        let bySid = Dictionary(grouping: try rows(), by: { $0.string("session_id") })
+        XCTAssertEqual(bySid["sess-tur-only"]?.count, 2)
+        XCTAssertEqual(bySid["sess-tur-only"]?.reduce(0) { $0 + $1.int("input") }, 120)
+        XCTAssertEqual(bySid["sess-dual"]?.count, 2)
+        XCTAssertEqual(bySid["sess-dual"]?.reduce(0) { $0 + $1.int("input") }, 120)
+    }
+
+    func testItemCompletedFiltersNonToolItemsAndMapsExtensionWebSearch() throws {
+        func completed(_ item: [String: Any]) -> [String: Any] {
+            ["type": "event_msg", "timestamp": fixtureTS,
+             "payload": ["type": "item_completed", "turn_id": "turn-a", "item": item]]
+        }
+
+        rollout([
+            completed(["type": "UserMessage", "id": "u-1"]),
+            completed(["type": "Reasoning", "id": "r-1"]),
+            completed(["type": "AgentMessage", "id": "a-1"]),
+            completed(["type": "FunctionCallOutput", "id": "f-1"]),
+            completed(["type": "CommandExecution", "id": "cmd-1", "status": "completed", "exit_code": 0]),
+            completed(["type": "Extension", "kind": "web.search", "id": "ext-1"]),
+        ], sid: "sess-filter")
+
+        _ = try scan()
+        let events = try store.activityTimeline(agent: "codex", confidence: "all", limit: 50)
+        XCTAssertEqual(events.count, 2)
+        let rawNames = Set(events.map(\.rawName))
+        XCTAssertEqual(rawNames, ["shell", "web_search"])
+        XCTAssertEqual(events.first { $0.rawName == "web_search" }?.canonicalName, "web.search")
+    }
+
+    func testSQLiteCursorAdvancesToMaxIDWhenNoTokenUsageRowsMatch() throws {
+        let conn = try SQLiteConnection(path: logsPath)
+        _ = try conn.execute(
+            "CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, feedback_log_body TEXT)")
+        for id in 1...25 {
+            _ = try conn.execute("INSERT INTO logs VALUES (?, ?, 0, ?)",
+                                 [id, fixtureTSMs / 1000, "post sampling token usage total_usage_tokens=100"])
+        }
+        try conn.commit()
+
+        let outcome = try scan()
+        XCTAssertEqual(outcome.added, 0)
+        let cursor = try store.getScanCursor(tool: "codex")
+        XCTAssertEqual((cursor["logs2_last_id"] as? NSNumber)?.int64Value, 25)
+    }
+
+    func testScanRootsHonorsCodexHomeAndDynamicallyDiscoversAntigravityRoots() throws {
+        let fakeHome = tmp.path("home")
+        let customCodexHome = tmp.path("custom-codex/")
+        let roots = ScanRoots(environment: ["CODEX_HOME": customCodexHome], home: fakeHome)
+        XCTAssertEqual(roots.codexLogsDB, tmp.path("custom-codex/logs_2.sqlite"))
+        XCTAssertEqual(roots.codexSessions, tmp.path("custom-codex/sessions"))
+        XCTAssertEqual(roots.codexArchivedSessions, tmp.path("custom-codex/archived_sessions"))
+
+        // 改写 codexSessions 时自动隔离默认的 codexArchivedSessions；显式赋值后保持独立
+        var testRoots = ScanRoots(environment: [:], home: fakeHome)
+        testRoots.codexSessions = tmp.path("isolated/sessions")
+        XCTAssertEqual(testRoots.codexArchivedSessions, tmp.path("isolated/archived_sessions"))
+        testRoots.codexArchivedSessions = tmp.path("explicit-archived")
+        testRoots.codexSessions = tmp.path("other/sessions")
+        XCTAssertEqual(testRoots.codexArchivedSessions, tmp.path("explicit-archived"))
+
+        // 动态发现初始化后才新建的 ~/.gemini/antigravity-custom/brain
+        let dynamicRoots = ScanRoots(environment: [:], home: fakeHome)
+        let customBrain = tmp.path("home/.gemini/antigravity-custom/brain")
+        XCTAssertFalse(dynamicRoots.resolvedAntigravityRoots().contains(customBrain))
+        try FileManager.default.createDirectory(atPath: customBrain, withIntermediateDirectories: true)
+        XCTAssertTrue(dynamicRoots.resolvedAntigravityRoots().contains(customBrain))
+
+        // 显式指定 antigravityRoots 时不混入动态目录
+        var pinned = ScanRoots(environment: [:], home: fakeHome)
+        pinned.antigravityRoots = [tmp.path("only-this")]
+        XCTAssertEqual(pinned.resolvedAntigravityRoots(), [tmp.path("only-this")])
+    }
 }

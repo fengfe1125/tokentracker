@@ -58,8 +58,37 @@ final class TaskReminderTests: XCTestCase {
 
         // 用户主动取消：映射为 Interrupt，不产生本轮结束提醒。
         model.receive(try agEvent(["hookEventName": "PreInvocation", "conversationId": "c1", "invocationNum": 1, "cwd": "/tmp/MyApp"]))
+        model.receive(try agEvent(["hookEventName": "PreInvocation", "conversationId": "c1", "invocationNum": 2, "cwd": "/tmp/MyApp"]))
+        model.receive(try agEvent(["hookEventName": "PreToolUse", "conversationId": "c1", "toolCall": ["id": "t1", "name": "run_command"], "cwd": "/tmp/MyApp"]))
         model.receive(try agEvent(["hookEventName": "Stop", "conversationId": "c1", "executionNum": 1, "terminationReason": "USER_CANCELED", "cwd": "/tmp/MyApp"]))
         XCTAssertEqual(model.reminders.count, 2)
+    }
+
+    func testObserveEventFiresEvenWhenRemindersDisabled() async throws {
+        let root = URL(fileURLWithPath: "/tmp/tt-observe-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("events.sock").path
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let prefs = TaskReminderPreferences(defaults: defaults)
+        XCTAssertFalse(prefs.enabled)
+        let server = TaskHookServer(channel: "test", path: path)
+        let observed = expectation(description: "Observer receives hook event even when reminders are off")
+        server.onObserveEvent = { ev in
+            if ev.provider == .antigravity && ev.event == "PreInvocation" {
+                observed.fulfill()
+            }
+        }
+        let model = TaskReminderModel(preferences: prefs, history: root.appendingPathComponent("history.json"), server: server)
+        model.start(); defer { model.stop() }
+
+        let ev = try TaskHookEvent.parse(
+            Data(#"{"hookEventName":"PreInvocation","conversationId":"c-live","invocationNum":2}"#.utf8),
+            provider: .antigravity)
+        let fd = try TaskSocket.connect(path: path); defer { Darwin.close(fd) }
+        try TaskSocket.send(JSONEncoder().encode(ev), fd: fd, deadline: Date().addingTimeInterval(1))
+        _ = try TaskSocket.receive(fd, deadline: Date().addingTimeInterval(1))
+        await fulfillment(of: [observed], timeout: 2)
+        XCTAssertTrue(model.reminders.isEmpty, "关闭任务提醒时不得生成提醒卡片")
     }
     func testClientObservationsAreIndependentAndHistoryRetainsOnlySafeSourceMetadata() throws {
         let root = URL(fileURLWithPath: "/tmp/tt-tasks-test-" + UUID().uuidString)

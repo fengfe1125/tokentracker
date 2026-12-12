@@ -41,7 +41,7 @@ public struct TaskHookEvent: Codable, Sendable {
             return try parseAntigravity(raw, now: now, sourceApp: sourceApp)
         }
         guard let event = raw["hook_event_name"] as? String,
-              ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "PostToolUseFailure",
+              ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PreToolUse", "PostToolUse", "PostToolUseFailure",
                "PermissionDenied", "Stop", "SessionEnd", "Interrupt", "Notification"].contains(event),
               let session = raw["session_id"] as? String, !session.isEmpty, session.utf8.count <= 512
         else { throw TaskBridgeError.invalidMessage }
@@ -65,7 +65,8 @@ public struct TaskHookEvent: Codable, Sendable {
     /// Antigravity camelCase protojson hooks（见 hooks.md）。只取会话与生命周期元数据，丢弃提示词与正文。
     private static func parseAntigravity(_ raw: [String: Any], now: Date, sourceApp: String?) throws -> Self {
         guard let rawEvent = (raw["hookEventName"] ?? raw["hook_event_name"]) as? String,
-              ["SessionStart", "PreInvocation", "Stop", "SessionEnd", "Interrupt"].contains(rawEvent),
+              ["SessionStart", "UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse",
+               "PermissionRequest", "Stop", "SessionEnd", "Interrupt"].contains(rawEvent),
               let session = (raw["conversationId"] ?? raw["session_id"]) as? String,
               !session.isEmpty, session.utf8.count <= 512
         else { throw TaskBridgeError.invalidMessage }
@@ -74,9 +75,11 @@ public struct TaskHookEvent: Codable, Sendable {
         switch rawEvent {
         case "PreInvocation":
             if let num = raw["invocationNum"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), num.intValue > 1 {
-                throw TaskBridgeError.invalidMessage
+                // 保留为实时活跃信号，不映射为 UserPromptSubmit，避免重复推进轮次代数或发提醒
+                normalizedEvent = "PreInvocation"
+            } else {
+                normalizedEvent = "UserPromptSubmit"
             }
-            normalizedEvent = "UserPromptSubmit"
         case "Stop":
             let reason = (raw["terminationReason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             normalizedEvent = reason == "USER_CANCELED" ? "Interrupt" : "Stop"
@@ -100,14 +103,39 @@ public struct TaskHookEvent: Codable, Sendable {
         } else if let execStr = raw["executionNum"] as? String, !execStr.isEmpty {
             turn = "exec_\(execStr)"
         } else {
-            turn = raw["turn_id"] as? String ?? ""
+            turn = raw["turn_id"] as? String ?? raw["turnId"] as? String ?? ""
+        }
+
+        let toolCall = raw["toolCall"] as? [String: Any]
+        let tool = (toolCall?["name"] as? String)
+            ?? (raw["toolName"] as? String)
+            ?? (raw["tool_name"] as? String)
+            ?? ""
+        let call = (toolCall?["id"] as? String)
+            ?? (raw["toolUseId"] as? String)
+            ?? (raw["tool_use_id"] as? String)
+            ?? (raw["callId"] as? String)
+            ?? ""
+        var arguments: String?
+        if normalizedEvent == "PermissionRequest" {
+            let candidate = toolCall?["args"] ?? toolCall?["arguments"] ?? toolCall?["input"]
+                ?? raw["toolInput"] ?? raw["tool_input"]
+            if let input = candidate, JSONSerialization.isValidJSONObject(input),
+               let encoded = try? JSONSerialization.data(withJSONObject: input, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
+                arguments = String(data: encoded, encoding: .utf8)
+            } else if let text = candidate as? String, !text.isEmpty {
+                arguments = text
+            }
         }
 
         let agent = (raw["agentId"] ?? raw["agent_id"] ?? raw["parentConversationId"]) as? String ?? ""
         let failed = (raw["terminationReason"] as? String)?.uppercased() == "ERROR"
+            || (raw["isError"] as? Bool) == true
+            || (raw["failed"] as? Bool) == true
+            || ((raw["error"] as? String)?.isEmpty == false)
         return Self(id: UUID().uuidString, provider: .antigravity, event: normalizedEvent, session: session,
-                    turn: turn, agent: agent, at: now, cwd: cwd, tool: "", arguments: nil,
-                    sourceApp: sourceApp, call: "", failed: failed)
+                    turn: turn, agent: agent, at: now, cwd: cwd, tool: tool, arguments: arguments,
+                    sourceApp: sourceApp, call: call, failed: failed)
     }
 }
 
