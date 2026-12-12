@@ -19,19 +19,47 @@ public struct AntigravityLiveStatus: Equatable, Sendable {
     public var notFullyIdle: Bool
     public var lastModifiedMs: Int64
     public var appDataDir: String
+    /// 仅驻留内存供「实时读取」界面展示原始对话标题，不写入 `usage.db`、缓存或日志。
+    public var title: String
+    public var agentName: String
+    public var parentConversationID: String
+    public var killed: Bool
 
+    private var normalizedStatus: String {
+        status.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    public var isExplicitlyRunning: Bool {
+        !killed && normalizedStatus == "CASCADE_RUN_STATUS_RUNNING"
+    }
+
+    public var isExplicitlyIdle: Bool {
+        killed || normalizedStatus == "CASCADE_RUN_STATUS_IDLE"
+    }
+
+    public var isFullyIdle: Bool {
+        killed || (normalizedStatus == "CASCADE_RUN_STATUS_IDLE" && !notFullyIdle)
+    }
+
+    /// 仅当会话自身处于 `CASCADE_RUN_STATUS_RUNNING` 且未被 kill 时视为运行中；
+    /// 父会话在 `CASCADE_RUN_STATUS_IDLE + not_fully_idle=1`（仅等待子代理）时不视为自身仍在生成。
     public var isRunning: Bool {
-        status.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "CASCADE_RUN_STATUS_RUNNING"
-            || notFullyIdle
+        isExplicitlyRunning
     }
 
     public init(conversationID: String, status: String = "", notFullyIdle: Bool = false,
-                lastModifiedMs: Int64 = 0, appDataDir: String = "") {
+                lastModifiedMs: Int64 = 0, appDataDir: String = "",
+                title: String = "", agentName: String = "",
+                parentConversationID: String = "", killed: Bool = false) {
         self.conversationID = conversationID
         self.status = status
         self.notFullyIdle = notFullyIdle
         self.lastModifiedMs = lastModifiedMs
         self.appDataDir = appDataDir
+        self.title = title
+        self.agentName = agentName
+        self.parentConversationID = parentConversationID
+        self.killed = killed
     }
 }
 
@@ -98,9 +126,9 @@ public enum AntigravityWorkspaceMap {
         return out
     }
 
-    /// 只读 Antigravity 的 `conversation_summaries.db` 实时运行状态；
-    /// 严格只读 `conversation_id`、`status`、`not_fully_idle`、`last_modified_time`、`app_data_dir`，
-    /// 绝不读取标题、预览或对话正文。库缺失、被锁或旧版表结构缺列时安全降级。
+    /// 只读 Antigravity 的 `conversation_summaries.db` 实时运行状态与展示标题；
+    /// 标题字段仅驻留内存供「实时读取」UI 展示，绝不持久化到 `usage.db`、缓存或日志。
+    /// 库缺失、被锁或旧版表结构缺列时经 `PRAGMA table_info` 安全降级。
     public static func loadLiveStatuses(brainRoots: [String]) -> [String: AntigravityLiveStatus] {
         var out: [String: AntigravityLiveStatus] = [:]
         var seen: Set<String> = []
@@ -119,8 +147,12 @@ public enum AntigravityWorkspaceMap {
             let idleExpr = available.contains("not_fully_idle") ? "not_fully_idle" : "0 AS not_fully_idle"
             let modExpr = available.contains("last_modified_time") ? "last_modified_time" : "'' AS last_modified_time"
             let dirExpr = available.contains("app_data_dir") ? "app_data_dir" : "'' AS app_data_dir"
+            let titleExpr = available.contains("title") ? "title" : "'' AS title"
+            let agentExpr = available.contains("agent_name") ? "agent_name" : "'' AS agent_name"
+            let parentExpr = available.contains("parent_conversation_id") ? "parent_conversation_id" : "'' AS parent_conversation_id"
+            let killedExpr = available.contains("killed") ? "killed" : "0 AS killed"
 
-            let sql = "SELECT conversation_id, \(statusExpr), \(idleExpr), \(modExpr), \(dirExpr) FROM conversation_summaries"
+            let sql = "SELECT conversation_id, \(statusExpr), \(idleExpr), \(modExpr), \(dirExpr), \(titleExpr), \(agentExpr), \(parentExpr), \(killedExpr) FROM conversation_summaries"
             guard let rows = try? conn.query(sql) else { continue }
 
             for row in rows {
@@ -130,16 +162,25 @@ public enum AntigravityWorkspaceMap {
                 let notFullyIdle = parseSQLiteBool(row["not_fully_idle"])
                 let lastModifiedMs = parseSummaryTimestampMs(row["last_modified_time"])
                 let appDataDir = row.string("app_data_dir")
+                let title = row.string("title")
+                let agentName = row.string("agent_name")
+                let parentConversationID = row.string("parent_conversation_id")
+                let killed = parseSQLiteBool(row["killed"])
                 let entry = AntigravityLiveStatus(
                     conversationID: conversationID,
                     status: status,
                     notFullyIdle: notFullyIdle,
                     lastModifiedMs: lastModifiedMs,
-                    appDataDir: appDataDir
+                    appDataDir: appDataDir,
+                    title: title,
+                    agentName: agentName,
+                    parentConversationID: parentConversationID,
+                    killed: killed
                 )
                 if let existing = out[conversationID] {
                     if entry.lastModifiedMs > existing.lastModifiedMs
-                        || (entry.lastModifiedMs == existing.lastModifiedMs && entry.isRunning && !existing.isRunning) {
+                        || (entry.lastModifiedMs == existing.lastModifiedMs && entry.isRunning && !existing.isRunning)
+                        || (entry.lastModifiedMs == existing.lastModifiedMs && existing.title.isEmpty && !entry.title.isEmpty) {
                         out[conversationID] = entry
                     }
                 } else {
@@ -148,6 +189,43 @@ public enum AntigravityWorkspaceMap {
             }
         }
         return out
+    }
+
+    /// 为实时展示解析原始对话标题：
+    /// 根会话直接返回清洗后的 `title`；子代理/Swarm worker 向上追溯 `parent_conversation_id`（最多 6 层且防环），
+    /// 组合为 `"\(rootTitle) · \(agentName)"`（若根会话无标题则回退为 `agentName`）。仅用于内存 UI 展示。
+    public static func resolveDisplayTitle(for id: String,
+                                           in statuses: [String: AntigravityLiveStatus]) -> String {
+        guard let entry = statuses[id] else { return "" }
+        let ownTitle = cleanSessionTitle(entry.title)
+        let ownAgent = cleanSessionTitle(entry.agentName)
+        if !ownTitle.isEmpty {
+            if !ownAgent.isEmpty && ownTitle != ownAgent {
+                return cleanSessionTitle("\(ownTitle) · \(ownAgent)")
+            }
+            return ownTitle
+        }
+
+        var rootTitle = ""
+        var visited: Set<String> = [id]
+        var currentParent = entry.parentConversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var depth = 0
+        while !currentParent.isEmpty && depth < 6 && visited.insert(currentParent).inserted {
+            guard let parent = statuses[currentParent] else { break }
+            let candidate = cleanSessionTitle(parent.title)
+            if !candidate.isEmpty {
+                rootTitle = candidate
+                break
+            }
+            currentParent = parent.parentConversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+            depth += 1
+        }
+
+        if !rootTitle.isEmpty && !ownAgent.isEmpty {
+            return cleanSessionTitle("\(rootTitle) · \(ownAgent)")
+        }
+        if !rootTitle.isEmpty { return rootTitle }
+        return ownAgent
     }
 
     private static func parseSQLiteBool(_ raw: Any?) -> Bool {
@@ -179,10 +257,10 @@ public enum AntigravityWorkspaceMap {
             let idx = iso.index(iso.startIndex, offsetBy: 10)
             iso.replaceSubrange(idx...idx, with: "T")
         }
-        if let parsed = parseISODateMs(iso) { return parsed }
+        if let parsed = parseISODateMs(iso) { return parsed > 0 ? parsed : 0 }
         // 若缺少时区后缀，按 UTC 补齐
         if !iso.hasSuffix("Z"), !iso.contains("+"), iso.lastIndex(of: "-").map({ $0 > iso.index(iso.startIndex, offsetBy: 10) }) != true {
-            if let parsed = parseISODateMs(iso + "Z") { return parsed }
+            if let parsed = parseISODateMs(iso + "Z") { return parsed > 0 ? parsed : 0 }
         }
         // 截断超过 3 位的小数秒后重试
         if let dot = iso.firstIndex(of: ".") {
@@ -195,7 +273,7 @@ public enum AntigravityWorkspaceMap {
             if frac.count > 3 {
                 let shortFrac = frac.prefix(3)
                 let shortened = String(iso[..<afterDot]) + shortFrac + String(iso[endFrac...])
-                if let parsed = parseISODateMs(shortened) { return parsed }
+                if let parsed = parseISODateMs(shortened) { return parsed > 0 ? parsed : 0 }
             }
         }
         return 0
