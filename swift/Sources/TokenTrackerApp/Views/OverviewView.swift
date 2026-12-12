@@ -33,27 +33,39 @@ struct OverviewView: View {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                if !filteredLiveSessions.isEmpty {
+                    LiveActivityCard(
+                        sessions: filteredLiveSessions,
+                        yi: yi,
+                        onSelect: { state.openLiveSession($0) }
+                    )
+                    .transition(.opacity)
+                }
                 switch quotaPosition {
                 case .left:
-                    AdaptiveLeadingFixedLayout(leadingWidth: 300, minTrailingWidth: 480, spacing: Metrics.gridSpacing) {
-                        sideColumn
+                    AdaptiveLeadingFixedLayout(
+                        leadingWidth: 300,
+                        minTrailingWidth: 480,
+                        spacing: Metrics.gridSpacing,
+                        equalHeight: true
+                    ) {
+                        quotaCard(wide: false)
                         heroCard
                     }
                 case .top:
-                    if !filteredLiveSessions.isEmpty {
-                        liveCard(wide: true)
-                    }
                     quotaCard(wide: true)
                     heroCard
                 case .right:
-                    AdaptiveSplitLayout(minLeadingWidth: 480, trailingWidth: 300, spacing: Metrics.gridSpacing) {
+                    AdaptiveSplitLayout(
+                        minLeadingWidth: 480,
+                        trailingWidth: 300,
+                        spacing: Metrics.gridSpacing,
+                        equalHeight: true
+                    ) {
                         heroCard
-                        sideColumn
+                        quotaCard(wide: false)
                     }
                 case .bottom, .hidden:
-                    if !filteredLiveSessions.isEmpty {
-                        liveCard(wide: true)
-                    }
                     heroCard
                 }
                 UsageHeatmapView(model: heatmap, yi: yi)
@@ -70,6 +82,7 @@ struct OverviewView: View {
             // 热力图从「今天（1 行）」切到「近 7 天（7 行）」时带动下方卡片一起平滑滑动，
             // 避免子视图单独动画造成卡片间距撕裂或短暂重叠；TrendChart 与 HeatmapCanvas 已各自禁帧内插值。
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: heatmap.chart?.id)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: filteredLiveSessions.isEmpty)
         }
         // 切换范围时旧数据留在原处，不再整页盖遮罩（那会让窗口闪一下）；
         // 读得慢（超过 0.4 秒）才在顶部浮一个小提示，读失败才盖住内容
@@ -124,24 +137,6 @@ struct OverviewView: View {
         return state.liveSessions.filter { $0.tool == agent }
     }
 
-    private func liveCard(wide: Bool) -> some View {
-        LiveActivityCard(
-            sessions: filteredLiveSessions,
-            yi: yi,
-            wide: wide,
-            onSelect: { state.openLiveSession($0) }
-        )
-    }
-
-    /// 侧栏纵向堆叠：上方「实时读取」（空闲时自动收起为精简一行），下方「配额」自然衔接。
-    private var sideColumn: some View {
-        VStack(alignment: .leading, spacing: Metrics.gridSpacing) {
-            liveCard(wide: false)
-            quotaCard(wide: false)
-        }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: filteredLiveSessions.isEmpty)
-    }
-
     /// 有官方数据的账号；配额不随时间范围和 Agent 筛选变化。同一账号的多把 API Key 合并为一行。
     private var quotaGroups: [SubscriptionCardGroup] {
         state.subscriptionGroups.filter {
@@ -160,11 +155,14 @@ struct OverviewView: View {
     }
 
     /// 配额列表：每个账号一行，点一行去账号页看这个账号。
-    /// 侧栏位置（左 / 右）纵向排列；页面顶部 / 底部时按宽度自适应多列。
+    /// 侧栏位置（左 / 右）按行高权重截断以与主图卡片等高；页面顶部 / 底部时按宽度自适应多列。
     private func quotaCard(wide: Bool) -> some View {
         let groups = quotaGroups
         let disambiguated = QuotaPresentation.disambiguatedProviders(in: groups)
-        let limit = wide ? 12 : 8
+        let hasWindowFlags = groups.map {
+            QuotaPresentation.tightestWindow(in: $0.primary.snapshot.windows) != nil
+        }
+        let limit = OverviewQuotaBudget.visibleCount(hasWindowFlags: hasWindowFlags, wide: wide)
         let shown = Array(groups.prefix(limit))
         return VStack(alignment: .leading, spacing: 4) {
             CardHeader(title: L10n.text("配额")) {
@@ -198,6 +196,9 @@ struct OverviewView: View {
                     quotaButton(group, showAccountLabel: disambiguated.contains(group.primary.account.provider))
                 }
             }
+            if !wide {
+                Spacer(minLength: 0)
+            }
             if groups.count > shown.count || unreadableAccounts > 0 {
                 HStack(spacing: 8) {
                     if groups.count > shown.count {
@@ -216,7 +217,7 @@ struct OverviewView: View {
                 .padding(.top, 4)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: wide ? nil : .infinity, alignment: .topLeading)
         .card()
     }
 
@@ -359,7 +360,7 @@ struct OverviewView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .card()
         .onChange(of: displayedRange) { _, next in
             if next != "day" { forceTodayBarChart = false }
@@ -577,6 +578,30 @@ struct OverviewView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, minHeight: 60)
+    }
+}
+
+/// 侧栏配额行数预算：含进度条窗口行记 2 单位（~56pt），纯余额行记 1 单位（~32pt），
+/// 使侧栏配额卡片自然高度稳定不超过主图卡片（~384pt），避免左右高度失衡。
+enum OverviewQuotaBudget {
+    static let sidebarMaxUnits = 10
+    static let sidebarMaxRows = 8
+    static let wideMaxRows = 12
+
+    static func visibleCount(hasWindowFlags: [Bool], wide: Bool) -> Int {
+        guard !hasWindowFlags.isEmpty else { return 0 }
+        if wide { return min(hasWindowFlags.count, wideMaxRows) }
+        var units = 0
+        var count = 0
+        for hasWindow in hasWindowFlags {
+            let cost = hasWindow ? 2 : 1
+            if count > 0 && (count >= sidebarMaxRows || units + cost > sidebarMaxUnits) {
+                break
+            }
+            units += cost
+            count += 1
+        }
+        return count
     }
 }
 

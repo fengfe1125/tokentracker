@@ -1211,3 +1211,7 @@
 "无首帧样本" = "No TTFT data";
 "{0}/{1} 样本" = "{0}/{1} samples";
 "输出 {0}" = "Output {0}";
+"展开全部（{0}）" = "Show all ({0})";
+"收起列表" = "Show less";
+"耗时" = "Elapsed";
+"仅展示最近 {0} 个，共 {1} 个活跃会话" = "Showing {0} most recent of {1} active sessions";
