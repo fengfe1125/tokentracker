@@ -252,4 +252,73 @@ final class SessionSourceResolverTests: XCTestCase {
         XCTAssertEqual(realPath(byID["antigravity|ag-conv-1"]?.workspacePath ?? ""), realPath(workspace))
         XCTAssertEqual(byID["antigravity|ag-conv-1"]?.workspaceExists, true)
     }
+
+    func testCodexCompressedAndArchivedSourceAndWorkspaceResolution() throws {
+        let tmp = try TempDir()
+        let store = try tmp.store()
+        let workspace = tmp.path("workspaces/codex-cli-proj")
+        try FileManager.default.createDirectory(atPath: workspace, withIntermediateDirectories: true)
+
+        let sessionsDir = tmp.path("codex/sessions")
+        let archivedDir = tmp.path("codex/archived_sessions")
+        let plainPath = "\(sessionsDir)/2026/12/12/rollout-2026-12-12T04-42-04-codex-zst-1.jsonl"
+        let zstPath = plainPath + ".zst"
+        try FileManager.default.createDirectory(
+            atPath: (plainPath as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: archivedDir, withIntermediateDirectories: true)
+
+        // 模拟现代 Codex 较大的首行 session_meta（> 28 KB）并压缩为 .jsonl.zst
+        let padding = String(repeating: "x", count: 30_000)
+        let metaLine: [String: Any] = [
+            "type": "session_meta",
+            "timestamp": "2026-12-12T04:42:04Z",
+            "payload": [
+                "id": "codex-zst-1",
+                "cwd": workspace,
+                "base_instructions": ["text": padding],
+            ],
+        ]
+        let rawData = try JSONSerialization.data(withJSONObject: metaLine) + Data("\n".utf8)
+        try rawData.write(to: URL(fileURLWithPath: plainPath))
+
+        let zstdProc = Process()
+        zstdProc.executableURL = URL(fileURLWithPath: findTool("zstd"))
+        zstdProc.arguments = ["-q", "-f", plainPath, "-o", zstPath]
+        try zstdProc.run()
+        zstdProc.waitUntilExit()
+        XCTAssertEqual(zstdProc.terminationStatus, 0)
+        try FileManager.default.removeItem(atPath: plainPath)
+
+        // 库里保留压缩前的 legacy|...jsonl src_key，且 project 为空以验证 zstd 头流式提取 cwd
+        try store.putEvent(tool: "codex", srcKey: "legacy|\(plainPath)|5", sessionID: "codex-zst-1",
+                           project: "", ts: 20_000, model: "gpt-6.2-sol", input: 100,
+                           sourceKind: "codex_jsonl")
+
+        var roots = ScanRoots(environment: [:])
+        roots.codexSessions = sessionsDir
+        roots.codexArchivedSessions = archivedDir
+
+        let compressedRow = try XCTUnwrap(store.sessions(rangeKey: "all", tool: "codex", roots: roots).first)
+        XCTAssertEqual(compressedRow.filePath, zstPath)
+        XCTAssertTrue(compressedRow.fileExists)
+        XCTAssertEqual(realPath(compressedRow.workspacePath), realPath(workspace))
+        XCTAssertTrue(compressedRow.workspaceExists)
+
+        // 移动到 archived_sessions 后依然能解析到归档压缩文件与工作区
+        let archivedZst = "\(archivedDir)/rollout-2026-12-12T04-42-04-codex-zst-1.jsonl.zst"
+        try FileManager.default.moveItem(atPath: zstPath, toPath: archivedZst)
+
+        let archivedRow = try XCTUnwrap(store.sessions(rangeKey: "all", tool: "codex", roots: roots).first)
+        XCTAssertEqual(archivedRow.filePath, archivedZst)
+        XCTAssertTrue(archivedRow.fileExists)
+        XCTAssertEqual(realPath(archivedRow.workspacePath), realPath(workspace))
+        XCTAssertTrue(archivedRow.workspaceExists)
+
+        // ProjectBackfill 也能从 archived_sessions 里的 .jsonl.zst 回填项目路径
+        roots.claude = tmp.path("missing-claude")
+        let progress = try ProjectBackfill.runBatch(store: store, roots: roots)
+        XCTAssertTrue(progress.complete)
+        XCTAssertEqual(try store.projectSummaries(UsageQuery()).first?.name, "codex-cli-proj")
+    }
 }

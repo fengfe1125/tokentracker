@@ -35,9 +35,20 @@ public enum ProjectBackfill {
         }
         try store.conn.commit()
         var files:[(String,String)]=[]
-        for (tool,root) in [("claude",roots.claude),("codex",roots.codexSessions)] {
+        if let entries=FileManager.default.enumerator(atPath:roots.claude) {
+            for case let entry as String in entries where entry.hasSuffix(".jsonl") {
+                files.append(("claude",(roots.claude as NSString).appendingPathComponent(entry)))
+            }
+        }
+        var seenCodexPaths=Set<String>()
+        for root in [roots.codexSessions, roots.codexArchivedSessions] where !root.isEmpty {
             guard let entries=FileManager.default.enumerator(atPath:root) else { continue }
-            for case let entry as String in entries where entry.hasSuffix(".jsonl") { files.append((tool,(root as NSString).appendingPathComponent(entry))) }
+            for case let entry as String in entries where CodexScanner.isRolloutFile(entry) {
+                let fullPath=(root as NSString).appendingPathComponent(entry)
+                if seenCodexPaths.insert(fullPath).inserted {
+                    files.append(("codex",fullPath))
+                }
+            }
         }
         files.sort{$0.1<$1.1}
         var processed=0,batch=0
@@ -48,9 +59,10 @@ public enum ProjectBackfill {
             if batch >= limit { continue }
             var session="",paths=Set<String>()
             // Only session-level cwd evidence with one unambiguous directory is propagated.
-            for (_,object) in iterJSONL(path) {
+            let records = (tool == "codex" && CodexScanner.isCompressedRollout(path)) ? iterZstdJSONL(path) : iterJSONL(path)
+            for (_,object) in records {
                 if tool == "codex",object["type"] as? String == "session_meta",let payload=object["payload"] as? [String:Any] {
-                    session=payload["id"] as? String ?? session
+                    if session.isEmpty { session=payload["id"] as? String ?? session }
                     if let cwd=payload["cwd"] as? String,cwd.hasPrefix("/") { paths.insert(cwd) }
                 } else if tool == "claude" {
                     session=object["sessionId"] as? String ?? session
