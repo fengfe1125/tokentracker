@@ -14,7 +14,7 @@ import SwiftUI
 import TokenTrackerCore
 
 @MainActor
-final class StatusItemController: NSObject, NSMenuDelegate {
+final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     private static let animInterval = 0.12
     private static let healDelay = 10.0      // 图标不可见多久后触发自愈
     private static let healBackoff = 30.0    // 自愈失败后的重试退避
@@ -229,7 +229,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     var panelShown: Bool { popover?.isShown == true }
 
-    func closePanel() { popover?.performClose(nil) }
+    func closePanel() {
+        popover?.performClose(nil)
+        if appState.isMenuBarPanelOpen {
+            appState.isMenuBarPanelOpen = false
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if appState.isMenuBarPanelOpen {
+            appState.isMenuBarPanelOpen = false
+        }
+    }
 
     private func togglePanel() {
         if panelShown { closePanel() } else { showPanel() }
@@ -241,6 +252,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let actions = MenuBarPanelActions(
             openMain: { [weak self] in self?.closePanel(); self?.onOpenMain?() },
             openSession: { [weak self] tool, session in self?.closePanel(); self?.onOpenSession?(tool, session) },
+            openLiveSession: { [weak self] live in
+                guard let self else { return }
+                self.closePanel()
+                self.onOpenMain?()
+                self.appState.openLiveSession(live)
+            },
             openAccounts: { [weak self] in self?.closePanel(); self?.onOpenAccounts?() },
             openAccount: { [weak self] id in self?.closePanel(); self?.onOpenAccount?(id) },
             openSettings: { [weak self] in self?.closePanel(); self?.onOpenSettings?() },
@@ -264,8 +281,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         hosting.sizingOptions = [.preferredContentSize]   // 面板高度跟随内容
         let popover = NSPopover()
         popover.behavior = .transient                     // 点面板外即关闭
+        popover.delegate = self
         popover.contentViewController = hosting
         self.popover = popover
+        appState.isMenuBarPanelOpen = true
         // 无 Dock 图标的应用要先激活，面板才能拿到键盘焦点、外部点击才会触发关闭
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

@@ -199,4 +199,216 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         let expired = LiveSessionProbe.probe(roots: roots, nowMs: nowMs + 300_000)
         XCTAssertTrue(expired.isEmpty)
     }
+
+    func testCodexLiveProbeLargeHeaderMidTurnAndTaskCompleteTiming() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:])
+        roots.claude = tmp.path("empty-claude")
+        roots.codexSessions = tmp.path("codex/sessions")
+        roots.antigravityRoots = [tmp.path("empty-ag")]
+        roots.antigravityWorkspaceMap = tmp.path("empty-ag/ws.json")
+        roots.piRoots = [tmp.path("empty-pi")]
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        let dayDir = tmp.path("codex/sessions/2026/12/12")
+        try FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
+
+        // 1) 超大头部 (>30KB session_meta + >200KB developer preamble) 且总长 >300KB，
+        //    确保 tail (256KB) 不包含 task_started / turn_context / user，验证头读与 mid-turn 推断。
+        let liveFile = (dayDir as NSString).appendingPathComponent("rollout-2026-12-12T10-00-00-uuid-live-codex.jsonl")
+        let bigInstructions = String(repeating: "x", count: 32_000)
+        let bigDevMsg = String(repeating: "d", count: 60_000)
+        let bigTailPad = String(repeating: "p", count: 70_000)
+        let t0 = iso.string(from: now.addingTimeInterval(-30))
+        let t1 = iso.string(from: now.addingTimeInterval(-20))
+        let t2 = iso.string(from: now.addingTimeInterval(-10))
+        let t3 = iso.string(from: now.addingTimeInterval(-6))
+        let t4 = iso.string(from: now.addingTimeInterval(-2))
+
+        let liveLines: [String] = [
+            #"{"timestamp":"\#(t0)","type":"session_meta","payload":{"id":"01a2670e-5dc3-7fa1-9b3d-938853f68889","cwd":"/tmp/codex-live-proj","base_instructions":"\#(bigInstructions)"}}"#,
+            #"{"timestamp":"\#(t0)","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            #"{"timestamp":"\#(t0)","type":"response_item","payload":{"type":"message","role":"developer","content":"\#(bigDevMsg)"}}"#,
+            #"{"timestamp":"\#(t0)","type":"response_item","payload":{"type":"message","role":"developer","content":"\#(bigDevMsg)"}}"#,
+            #"{"timestamp":"\#(t0)","type":"response_item","payload":{"type":"message","role":"developer","content":"\#(bigDevMsg)"}}"#,
+            #"{"timestamp":"\#(t0)","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/tmp/codex-live-proj","turn_id":"turn-1"}}"#,
+            #"{"timestamp":"\#(t0)","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor live watcher"}]}}"#,
+            // 超过 256 KB 之后才进入尾部窗口
+            #"{"timestamp":"\#(t1)","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"\#(bigTailPad)"}]}}"#,
+            #"{"timestamp":"\#(t1)","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"\#(bigTailPad)"}]}}"#,
+            #"{"timestamp":"\#(t2)","type":"response_item","payload":{"type":"custom_tool_call","name":"exec_command","call_id":"c1"}}"#,
+            #"{"timestamp":"\#(t3)","type":"token_usage_record","payload":{"thread_id":"01a2670e-5dc3-7fa1-9b3d-938853f68889","usage":{"input_tokens":5000,"output_tokens":400},"thread_token_usage":{"input_tokens":5000,"output_tokens":400}}}"#,
+            #"{"timestamp":"\#(t3)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"output_tokens":400},"last_token_usage":{"input_tokens":5000,"output_tokens":400}}}}"#,
+            #"{"timestamp":"\#(t4)","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"ok"}}"#,
+        ]
+        try liveLines.joined(separator: "\n").write(toFile: liveFile, atomically: true, encoding: .utf8)
+
+        // 2) 仅含 token_usage_record（无 token_count）+ task_complete 带 time_to_first_token_ms & duration_ms
+        let doneFile = (dayDir as NSString).appendingPathComponent("rollout-2026-12-12T10-01-00-uuid-done-codex.jsonl")
+        let doneLines: [String] = [
+            #"{"timestamp":"\#(t1)","type":"session_meta","payload":{"id":"01a2670e-done-0000-0000-000000000002","cwd":"/tmp/codex-done-proj"}}"#,
+            #"{"timestamp":"\#(t1)","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/tmp/codex-done-proj","turn_id":"turn-2"}}"#,
+            #"{"timestamp":"\#(t1)","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check TTFT"}]}}"#,
+            #"{"timestamp":"\#(t3)","type":"token_usage_record","payload":{"thread_id":"01a2670e-done-0000-0000-000000000002","usage":{"input_tokens":1200,"output_tokens":300},"thread_token_usage":{"input_tokens":1200,"output_tokens":300}}}"#,
+            #"{"timestamp":"\#(t4)","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","duration_ms":4200,"time_to_first_token_ms":1200}}"#,
+        ]
+        try doneLines.joined(separator: "\n").write(toFile: doneFile, atomically: true, encoding: .utf8)
+
+        let snapshots = LiveSessionProbe.probe(roots: roots, nowMs: nowMs)
+        XCTAssertEqual(snapshots.count, 2)
+
+        let liveSnap = try XCTUnwrap(snapshots.first { $0.sessionID == "01a2670e-5dc3-7fa1-9b3d-938853f68889" })
+        XCTAssertEqual(liveSnap.project, "codex-live-proj")
+        XCTAssertEqual(liveSnap.model, "gpt-6.2-sol")
+        XCTAssertEqual(liveSnap.title, "Refactor live watcher")
+        XCTAssertEqual(liveSnap.phase, .waitingFirstToken, "Mid-turn tool output past 256 KB must remain in-progress")
+        XCTAssertTrue(liveSnap.isInProgress)
+        XCTAssertEqual(liveSnap.recentTokens, 5400)
+
+        let doneSnap = try XCTUnwrap(snapshots.first { $0.sessionID == "01a2670e-done-0000-0000-000000000002" })
+        XCTAssertEqual(doneSnap.phase, .recentlyActive)
+        XCTAssertEqual(doneSnap.recentTokens, 1500)
+        XCTAssertEqual(doneSnap.ttftSamples, 1)
+        XCTAssertEqual(try XCTUnwrap(doneSnap.lastTtftMs), 1200.0, accuracy: 1.0)
+        XCTAssertNotNil(doneSnap.lastSpeedTokPerSec)
+    }
+
+    func testAntigravityLiveProbeParallelToolsCheckpointAndDBRunningFallback() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:])
+        roots.claude = tmp.path("empty-claude")
+        roots.codexSessions = tmp.path("empty-codex")
+        let agBase = tmp.path("antigravity-cli")
+        let agBrain = (agBase as NSString).appendingPathComponent("brain")
+        roots.antigravityRoots = [agBrain]
+        roots.antigravityWorkspaceMap = tmp.path("ag-ws.json")
+        roots.piRoots = [tmp.path("empty-pi")]
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        // 1) 并行 3 个 tool_calls：第 1 个 DONE 后应保持 runningTool("grep_search")；CHECKPOINT 累加 token
+        let convParallel = (agBrain as NSString).appendingPathComponent("conv-parallel/.system_generated/logs")
+        try FileManager.default.createDirectory(atPath: convParallel, withIntermediateDirectories: true)
+        let t0 = iso.string(from: now.addingTimeInterval(-20))
+        let t1 = iso.string(from: now.addingTimeInterval(-12))
+        let t2 = iso.string(from: now.addingTimeInterval(-8))
+        let t3 = iso.string(from: now.addingTimeInterval(-4))
+        let parallelLines = [
+            #"{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"\#(t0)","content":"<SYSTEM_MESSAGE>start</SYSTEM_MESSAGE>"}"#,
+            #"{"step_index":1,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"\#(t1)","input_tokens":1000,"cache_read_tokens":500,"output_tokens":100}"#,
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(t2)","model":"gemini-4-neon-high","input_tokens":2000,"output_tokens":300,"tool_calls":[{"name":"read_file","args":{}},{"name":"grep_search","args":{}},{"name":"run_command","args":{}}]}"#,
+            #"{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(t3)","content":"ok"}"#,
+        ]
+        try parallelLines.joined(separator: "\n").write(
+            toFile: (convParallel as NSString).appendingPathComponent("transcript.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        // 2) CANCELED / ERROR_MESSAGE 回到 recentlyActive
+        let convCanceled = (agBrain as NSString).appendingPathComponent("conv-canceled/.system_generated/logs")
+        try FileManager.default.createDirectory(atPath: convCanceled, withIntermediateDirectories: true)
+        let canceledLines = [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"\#(t1)","content":"Cancel me"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"CANCELED","created_at":"\#(t3)","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":10,"tool_calls":[{"name":"run_command","args":{}}]}"#,
+        ]
+        try canceledLines.joined(separator: "\n").write(
+            toFile: (convCanceled as NSString).appendingPathComponent("transcript.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        // 3) 长时间思考 (>120s 无新 transcript 行) 但 conversation_summaries.db 报告 CASCADE_RUN_STATUS_RUNNING
+        let convLong = (agBrain as NSString).appendingPathComponent("conv-long-think/.system_generated/logs")
+        try FileManager.default.createDirectory(atPath: convLong, withIntermediateDirectories: true)
+        let oldTime = iso.string(from: now.addingTimeInterval(-240))
+        let longTranscript = (convLong as NSString).appendingPathComponent("transcript.jsonl")
+        let longLines = [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"\#(oldTime)","content":"Deep reasoning task"}"#,
+        ]
+        try longLines.joined(separator: "\n").write(toFile: longTranscript, atomically: true, encoding: .utf8)
+        let oldDate = now.addingTimeInterval(-240)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: longTranscript)
+
+        let summariesDB = (agBase as NSString).appendingPathComponent("conversation_summaries.db")
+        let conn = try SQLiteConnection(path: summariesDB)
+        _ = try conn.execute("""
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL DEFAULT '',
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            );
+            """)
+        let recentSQLiteTS = iso.string(from: now.addingTimeInterval(-5))
+            .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "Z", with: "123+00:00")
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)",
+            ["conv-long-think", #"["file:///tmp/ag-cli-repo"]"#, "CASCADE_RUN_STATUS_RUNNING", 1, recentSQLiteTS, "antigravity-cli"]
+        )
+        try conn.commit()
+
+        let statuses = AntigravityWorkspaceMap.loadLiveStatuses(brainRoots: [agBrain])
+        let longStatus = try XCTUnwrap(statuses["conv-long-think"])
+        XCTAssertTrue(longStatus.isRunning)
+        XCTAssertEqual(longStatus.appDataDir, "antigravity-cli")
+        XCTAssertGreaterThan(longStatus.lastModifiedMs, nowMs - 20_000)
+
+        let live = LiveSessionProbe.probe(roots: roots, nowMs: nowMs)
+        let parallelSnap = try XCTUnwrap(live.first { $0.sessionID == "conv-parallel" })
+        XCTAssertEqual(parallelSnap.phase, .runningTool("grep_search"))
+        XCTAssertEqual(parallelSnap.recentTokens, 3900)
+
+        let canceledSnap = try XCTUnwrap(live.first { $0.sessionID == "conv-canceled" })
+        XCTAssertEqual(canceledSnap.phase, .recentlyActive)
+        XCTAssertFalse(canceledSnap.isInProgress)
+
+        let longSnap = try XCTUnwrap(live.first { $0.sessionID == "conv-long-think" })
+        XCTAssertTrue(longSnap.isInProgress)
+        XCTAssertEqual(longSnap.phase, .waitingFirstToken)
+        XCTAssertEqual(longSnap.project, "ag-cli-repo")
+        XCTAssertEqual(longSnap.title, "Deep reasoning task")
+    }
+
+    func testLiveDirectoryWatcherDetectsFileChangeAndStopsCleanly() throws {
+        let tmp = try TempDir()
+        let dir = tmp.path("watch-dir")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        final class FlagBox: @unchecked Sendable {
+            let lock = NSLock()
+            var fired = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !fired else { return false }
+                fired = true
+                return true
+            }
+        }
+        let fired = expectation(description: "FSEvents watcher fires on file write")
+        let flag = FlagBox()
+        let watcher = LiveDirectoryWatcher(directories: [dir, tmp.path("nonexistent")],
+                                           latency: 0.1, debounceInterval: 0.1) { paths in
+            guard !paths.isEmpty, flag.claim() else { return }
+            fired.fulfill()
+        }
+        XCTAssertEqual(watcher.watchedDirectories.count, 1)
+        watcher.start()
+        XCTAssertTrue(watcher.isRunning)
+        defer { watcher.stop() }
+
+        let target = (dir as NSString).appendingPathComponent("session.jsonl")
+        try #"{"type":"user"}"#.write(toFile: target, atomically: true, encoding: .utf8)
+
+        wait(for: [fired], timeout: 3.0)
+        watcher.stop()
+        XCTAssertFalse(watcher.isRunning)
+    }
 }

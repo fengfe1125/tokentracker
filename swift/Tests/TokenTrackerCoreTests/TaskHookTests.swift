@@ -29,7 +29,11 @@ final class TaskHookTests: XCTestCase {
         let engine = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
         XCTAssertEqual(codex(engine, ["codex", "-c", "features.code_mode_host=true", "app-server", "--analytics-default-enabled"]),
                        .codexDesktop)
+        XCTAssertEqual(codex(engine, ["codex", "app-server-daemon"]), .codexDesktop)
+        XCTAssertEqual(codex(engine, ["codex", "app-server-daemon"], host: nil), .unknown)
         XCTAssertEqual(codex(engine, ["codex"]), .codexCLI)
+        XCTAssertEqual(codex("/opt/homebrew/bin/codex", ["codex", "agents", "list"]), .codexCLI)
+        XCTAssertEqual(codex("/opt/homebrew/bin/codex", ["codex", "queue", "status"]), .codexCLI)
         XCTAssertEqual(codex("/opt/homebrew/bin/codex", ["codex", "--config=fixture=true", "exec", "app-server"]), .codexCLI,
                        "A prompt after exec is not a subcommand")
         XCTAssertEqual(codex("/opt/homebrew/bin/codex", ["codex", "app-server"]), .unknown)
@@ -184,9 +188,38 @@ final class TaskHookTests: XCTestCase {
             Data(#"{"hookEventName":"PreInvocation","conversationId":"conv-ag-1","invocationNum":1,"cwd":"/tmp/DemoRepo"}"#.utf8),
             provider: .antigravity)
         XCTAssertEqual(preFirst.event, "UserPromptSubmit")
-        XCTAssertThrowsError(try TaskHookEvent.parse(
+        let preSecond = try TaskHookEvent.parse(
             Data(#"{"hookEventName":"PreInvocation","conversationId":"conv-ag-1","invocationNum":2,"cwd":"/tmp/DemoRepo"}"#.utf8),
-            provider: .antigravity), "轮内中间步骤不发送重复提示事件")
+            provider: .antigravity)
+        XCTAssertEqual(preSecond.event, "PreInvocation", "轮内中间步骤保留为实时活跃信号，不映射为 UserPromptSubmit")
+
+        let preTool = try TaskHookEvent.parse(
+            Data(#"{"hookEventName":"PreToolUse","conversationId":"conv-ag-1","toolCall":{"id":"call-1","name":"run_command","args":{"cmd":"secret"}}}"#.utf8),
+            provider: .antigravity)
+        XCTAssertEqual(preTool.event, "PreToolUse")
+        XCTAssertEqual(preTool.tool, "run_command")
+        XCTAssertEqual(preTool.call, "call-1")
+        XCTAssertNil(preTool.arguments, "非审批事件不得保留工具参数")
+
+        let perm = try TaskHookEvent.parse(
+            Data(#"{"hookEventName":"PermissionRequest","conversationId":"conv-ag-1","toolCall":{"id":"call-2","name":"run_command","args":{"cmd":"rm -rf /tmp/demo"}}}"#.utf8),
+            provider: .antigravity)
+        XCTAssertEqual(perm.event, "PermissionRequest")
+        XCTAssertTrue(perm.requiresReply)
+        XCTAssertEqual(perm.tool, "run_command")
+        XCTAssertEqual(perm.call, "call-2")
+        XCTAssertTrue(perm.arguments?.contains("rm -rf /tmp/demo") == true)
+
+        let postToolErr = try TaskHookEvent.parse(
+            Data(#"{"hookEventName":"PostToolUse","conversationId":"conv-ag-1","toolCall":{"id":"call-2","name":"run_command"},"isError":true}"#.utf8),
+            provider: .antigravity)
+        XCTAssertEqual(postToolErr.event, "PostToolUse")
+        XCTAssertTrue(postToolErr.failed)
+
+        let sessionEnd = try TaskHookEvent.parse(
+            Data(#"{"hookEventName":"SessionEnd","conversationId":"conv-ag-1"}"#.utf8),
+            provider: .antigravity)
+        XCTAssertEqual(sessionEnd.event, "SessionEnd")
 
         let cancelled = try TaskHookEvent.parse(
             Data(#"{"hookEventName":"Stop","conversationId":"conv-ag-1","executionNum":3,"terminationReason":"USER_CANCELED"}"#.utf8),
@@ -198,6 +231,12 @@ final class TaskHookTests: XCTestCase {
                                                configurationRoot: "/Users/fixture/.gemini/config", home: "/Users/fixture")
         XCTAssertEqual(source.client, .antigravity)
         XCTAssertEqual(source.confidence, .launchContext)
+        let agyCLI = TaskClientSource.identify(provider: .antigravity, enginePath: "/Users/fixture/.local/bin/agy",
+                                               arguments: [], entrypoint: nil, host: "com.apple.Terminal",
+                                               configurationRoot: "/Users/fixture/.gemini/config", home: "/Users/fixture")
+        XCTAssertEqual(agyCLI.client, .antigravity)
+        XCTAssertEqual(agyCLI.confidence, .launchContext)
+        XCTAssertEqual(agyCLI.location, .local)
         let resolvedRoot = try XCTUnwrap(TaskHookConfigurationRoot.resolve(
             client: .antigravity, home: "/Users/fixture", environment: [:], exists: { $0 == "/Users/fixture/.gemini" }))
         XCTAssertEqual(resolvedRoot.path, "/Users/fixture/.gemini/config")
@@ -221,7 +260,12 @@ final class TaskHookTests: XCTestCase {
         let parsed = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path))) as! [String: Any]
         XCTAssertNotNil(parsed["tokentracker-workspace"], "工作区映射 Hook 不得被覆盖")
         XCTAssertNotNil(parsed["custom"], "用户自定义 Hook 不得被覆盖")
-        XCTAssertNotNil(parsed["tokentracker-tasks-dev"])
+        let agEntry = try XCTUnwrap(parsed["tokentracker-tasks-dev"] as? [String: Any])
+        for eventKey in ["SessionStart", "UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"] {
+            XCTAssertNotNil(agEntry[eventKey], "Antigravity Hook 应注册 \(eventKey)")
+        }
+        let agPerm = try XCTUnwrap((agEntry["PermissionRequest"] as? [[String: Any]])?.first)
+        XCTAssertEqual(agPerm["timeout"] as? Int, TaskSocket.hookTimeout)
 
         let remove = try TaskHookConfiguration.preview(provider: .antigravity, path: path,
                                                        helper: "/tmp/TokenTrackerHook",

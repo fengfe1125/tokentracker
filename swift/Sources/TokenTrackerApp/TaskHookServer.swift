@@ -11,6 +11,12 @@ final class TaskHookServer: @unchecked Sendable {
     let path: String
     let approvalTimeout: TimeInterval
     var onEvent: (@Sendable (TaskHookEvent) -> Void)?
+    /// 轻量只读观察者：无论任务提醒开关是否开启，收到任何有效 Hook 事件均回调（用于唤醒实时读取与增量扫描）。
+    private var observeHandler: (@Sendable (TaskHookEvent) -> Void)?
+    var onObserveEvent: (@Sendable (TaskHookEvent) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return observeHandler }
+        set { lock.lock(); observeHandler = newValue; lock.unlock() }
+    }
     var onExpire: (@Sendable (String) -> Void)?
     init(channel: String, path: String? = nil, approvalTimeout: TimeInterval = TaskSocket.approvalTimeout) {
         self.path = path ?? TaskSocket.path(channel: channel); self.approvalTimeout = approvalTimeout
@@ -45,7 +51,10 @@ final class TaskHookServer: @unchecked Sendable {
             if !event.requiresReply {
                 let reply = try JSONEncoder().encode(TaskHookReply(id: event.id, decision: .pass))
                 try TaskSocket.send(reply, fd: fd, deadline: Date().addingTimeInterval(1))
-                Darwin.close(fd); onEvent?(event); return
+                Darwin.close(fd)
+                onObserveEvent?(event)
+                onEvent?(event)
+                return
             }
             let id = event.id
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
@@ -59,6 +68,7 @@ final class TaskHookServer: @unchecked Sendable {
             lock.unlock()
             source.resume()
             queue.asyncAfter(deadline: .now() + approvalTimeout) { [weak self] in self?.expire(id) }
+            onObserveEvent?(event)
             onEvent?(event)
         } catch { Darwin.close(fd) }
     }

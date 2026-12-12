@@ -35,7 +35,7 @@ func clientSource(provider: TaskProvider, host: String?, environment: [String: S
                 let path = String(decoding: pathBytes.prefix(while: { $0 != 0 }), as: UTF8.self)
                 let low = path.lowercased()
                 let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
-                if low.contains("antigravity") || name == "agy" || name.contains("language_server") {
+                if low.contains("antigravity") || name == "agy" || name.hasPrefix("agy-") || name.contains("language_server") {
                     enginePath = path
                     break
                 }

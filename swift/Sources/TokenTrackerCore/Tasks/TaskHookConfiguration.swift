@@ -77,10 +77,25 @@ public struct TaskHookConfiguration {
                     "command": command,
                     "timeout": 3,
                 ]
+                let approvalHandler: [String: Any] = [
+                    "type": "command",
+                    "command": command,
+                    "timeout": TaskSocket.hookTimeout,
+                ]
+                let exitHandler: [String: Any] = [
+                    "type": "command",
+                    "command": command,
+                    "timeout": 1,
+                ]
                 root[key] = [
                     "SessionStart": [handler],
+                    "UserPromptSubmit": [handler],
                     "PreInvocation": [handler],
+                    "PreToolUse": [handler],
+                    "PostToolUse": [handler],
+                    "PermissionRequest": [approvalHandler],
                     "Stop": [handler],
+                    "SessionEnd": [exitHandler],
                 ]
             } else {
                 root.removeValue(forKey: key)
