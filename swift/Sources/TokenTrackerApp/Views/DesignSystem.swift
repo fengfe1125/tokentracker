@@ -19,12 +19,26 @@ enum Metrics {
     static let cardPadding: CGFloat = 16
 }
 
-extension Color {
+extension NSColor {
+    /// 主窗口画布底色：macOS 26+（SDK 26+）在浅色模式下把 `windowBackgroundColor` 调整为纯白，
+    /// 会让无描边白色卡片融进背景；浅色使用柔和浅灰以保持卡片清晰浮起，深色沿用系统原生窗口底色。
+    static let windowCanvas = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? .windowBackgroundColor
+            : NSColor(srgbRed: 0.933, green: 0.933, blue: 0.941, alpha: 1)
+    }
+
     /// 卡片表面：浅色为白，深色为叠在窗口背景上的一层微亮。
-    static let cardSurface = Color(nsColor: NSColor(name: nil) { appearance in
+    static let cardSurface = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(white: 1, alpha: 0.06) : .white
-    })
+    }
+}
+
+extension Color {
+    static let windowCanvas = Color(nsColor: .windowCanvas)
+    /// 卡片表面：浅色为白，深色为叠在窗口背景上的一层微亮。
+    static let cardSurface = Color(nsColor: .cardSurface)
     static let cardBorder = Color.primary.opacity(0.07)
     /// 卡片内的下沉面板、输入底色
     static let sunkSurface = Color.primary.opacity(0.05)

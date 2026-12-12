@@ -351,4 +351,26 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertTrue(multiHost.fittingSize.height.isFinite)
         XCTAssertLessThan(multiHost.fittingSize.height, 220)
     }
+
+    func testWindowCanvasPreservesCardContrastInLightAndDarkAppearances() {
+        let light = NSAppearance(named: .aqua)!
+        light.performAsCurrentDrawingAppearance {
+            let canvas = NSColor.windowCanvas.usingColorSpace(.sRGB)!
+            let card = NSColor.cardSurface.usingColorSpace(.sRGB)!
+            // 浅色下画布不能退化为纯白，必须与白色卡片保持明显明度差
+            XCTAssertLessThan(canvas.redComponent, 0.96)
+            XCTAssertGreaterThan(card.redComponent - canvas.redComponent, 0.04)
+        }
+
+        let dark = NSAppearance(named: .darkAqua)!
+        dark.performAsCurrentDrawingAppearance {
+            let canvas = NSColor.windowCanvas.usingColorSpace(.sRGB)!
+            let sys = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)!
+            let card = NSColor.cardSurface.usingColorSpace(.sRGB)!
+            XCTAssertEqual(canvas.redComponent, sys.redComponent, accuracy: 0.001)
+            XCTAssertEqual(canvas.greenComponent, sys.greenComponent, accuracy: 0.001)
+            XCTAssertEqual(canvas.blueComponent, sys.blueComponent, accuracy: 0.001)
+            XCTAssertGreaterThan(card.alphaComponent, 0.04)
+        }
+    }
 }

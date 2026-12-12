@@ -42,7 +42,7 @@ struct RootView: View {
         }
         // 工具栏不单独画背景，和页面栏、内容连成一整块
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+        .background(Color.windowCanvas.ignoresSafeArea())
         .tint(.brand)
         .background {
             GeometryReader { proxy in
