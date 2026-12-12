@@ -110,6 +110,59 @@ final class SessionTranscriptTests: XCTestCase {
                        .unsupported)
     }
 
+    func testCodexZstdAndExtendedToolCalls() throws {
+        let tmp = try TempDir()
+        let zstPath = tmp.path("rollout-1.jsonl.zst")
+        FileManager.default.createFile(atPath: zstPath, contents: Data([0]))
+        let records: [[String: Any]] = [
+            ["type": "turn_context", "payload": ["model": "gpt-6.1-sol"]],
+            ["type": "response_item", "timestamp": "2026-12-12T10:00:00Z",
+             "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "执行多项工具"]]]],
+            ["type": "response_item",
+             "payload": ["type": "mcp_call", "call_id": "m1", "server_label": "github", "name": "list_issues",
+                         "arguments": "{\"repo\":\"a/b\"}"]],
+            ["type": "response_item",
+             "payload": ["type": "mcp_call_output", "call_id": "m1", "output": "3 issues"]],
+            ["type": "response_item",
+             "payload": ["type": "shell_call", "call_id": "sh1", "action": ["command": ["swift", "test"]]]],
+            ["type": "response_item",
+             "payload": ["type": "shell_call_output", "call_id": "sh1", "status": "failed", "output": "test failed"]],
+            ["type": "response_item",
+             "payload": ["type": "apply_patch_call", "call_id": "ap1", "operation": ["type": "update_file", "path": "a.swift"]]],
+            ["type": "response_item",
+             "payload": ["type": "apply_patch_call_output", "call_id": "ap1", "output": "patched"]],
+            ["type": "response_item",
+             "payload": ["type": "computer_call", "call_id": "cc1", "action": ["type": "click", "x": 10, "y": 20]]],
+            ["type": "response_item",
+             "payload": ["type": "computer_call_output", "call_id": "cc1", "output": "clicked"]],
+        ]
+        let t = SessionTranscriptReader.load(tool: "codex", sessionID: "s", filePath: zstPath,
+                                             zstdReader: { _ in records.enumerated().map { ($0.offset, $0.element) } })
+        XCTAssertEqual(t.status, .ok)
+        XCTAssertEqual(kinds(t), [.user, .toolCall, .toolResult, .toolCall, .toolResult, .toolCall, .toolResult, .toolCall, .toolResult])
+        XCTAssertEqual(t.entries[1].toolName, "mcp__github__list_issues")
+        XCTAssertEqual(t.entries[2].toolName, "mcp__github__list_issues")
+        XCTAssertEqual(t.entries[2].text, "3 issues")
+        XCTAssertEqual(t.entries[3].toolName, "shell")
+        XCTAssertEqual(t.entries[4].toolName, "shell")
+        XCTAssertTrue(t.entries[4].isError)
+        XCTAssertEqual(t.entries[5].toolName, "apply_patch")
+        XCTAssertEqual(t.entries[6].toolName, "apply_patch")
+        XCTAssertEqual(t.entries[7].toolName, "computer")
+        XCTAssertEqual(t.entries[8].toolName, "computer")
+
+        let unreadable = SessionTranscriptReader.load(tool: "codex", sessionID: "s", filePath: zstPath,
+                                                      zstdReader: { _ in [] })
+        XCTAssertEqual(unreadable.status, .unreadable)
+
+        let zstdPath = tmp.path("rollout-2.jsonl.zstd")
+        FileManager.default.createFile(atPath: zstdPath, contents: Data([0]))
+        let t2 = SessionTranscriptReader.load(tool: "codex", sessionID: "s", filePath: zstdPath,
+                                              zstdReader: { _ in records.enumerated().map { ($0.offset, $0.element) } })
+        XCTAssertEqual(t2.status, .ok)
+        XCTAssertEqual(t2.entries.count, 9)
+    }
+
     func testPiMessages() throws {
         let tmp = try TempDir()
         let path = try writeJSONL(tmp, "pi.jsonl", [
@@ -183,6 +236,46 @@ final class SessionTranscriptTests: XCTestCase {
         XCTAssertFalse(t.entries[2].text.contains("toolSummary"))
         XCTAssertEqual(t.entries[3].toolName, "run_command")
         XCTAssertEqual(t.entries[3].callID, t.entries[2].callID)
+    }
+
+    func testAntigravityPrefersTranscriptFullAndParsesErrors() throws {
+        let tmp = try TempDir()
+        let compact = try writeJSONL(tmp, "logs/transcript.jsonl", [
+            ["type": "USER_INPUT", "content": "截断版本"],
+        ])
+        let full = try writeJSONL(tmp, "logs/transcript_full.jsonl", [
+            ["type": "USER_INPUT", "created_at": "2026-12-12T10:00:00Z", "content": "完整未截断提问"],
+            ["type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+             "tool_calls": [
+                ["name": "run_command", "args": ["CommandLine": "false"]],
+                ["name": "read_file", "args": ["Path": "/missing"]],
+             ]],
+            // 仅通过 status=ERROR 标记错误（无 error 字段）
+            ["type": "GENERIC", "status": "ERROR", "content": "exit code 1"],
+            // status=INVALID 且正文在 error 字段中
+            ["type": "GENERIC", "status": "INVALID", "error": "invalid arguments"],
+            ["type": "ERROR_MESSAGE", "created_at": "2026-12-12T10:00:05Z", "error": "backend timeout"],
+        ])
+
+        let t = SessionTranscriptReader.load(tool: "antigravity", sessionID: "s", filePath: compact)
+        XCTAssertEqual(t.status, .ok)
+        XCTAssertEqual(t.sourcePath, full)
+        XCTAssertEqual(kinds(t), [.user, .toolCall, .toolCall, .toolResult, .toolResult, .system])
+        XCTAssertEqual(t.entries[0].text, "完整未截断提问")
+        XCTAssertTrue(t.entries[3].isError)
+        XCTAssertEqual(t.entries[3].toolName, "run_command")
+        XCTAssertTrue(t.entries[4].isError)
+        XCTAssertEqual(t.entries[4].toolName, "read_file")
+        XCTAssertEqual(t.entries[4].text, "invalid arguments")
+        XCTAssertTrue(t.entries[5].isError)
+        XCTAssertEqual(t.entries[5].text, "backend timeout")
+
+        // transcript_full.jsonl 为空时自动回退到 transcript.jsonl
+        try Data().write(to: URL(fileURLWithPath: full))
+        let fallback = SessionTranscriptReader.load(tool: "antigravity", sessionID: "s", filePath: compact)
+        XCTAssertEqual(fallback.status, .ok)
+        XCTAssertEqual(fallback.sourcePath, compact)
+        XCTAssertEqual(fallback.entries.first?.text, "截断版本")
     }
 
     func testOpencodeDatabase() throws {

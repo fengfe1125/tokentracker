@@ -158,13 +158,18 @@ public enum SessionTranscriptReader {
             guard let records = readJSONL(filePath) else { return unreadable(result) }
             parseClaude(records, into: &builder)
         case "codex":
-            guard filePath.hasSuffix(".jsonl") else {
+            if filePath.hasSuffix(".jsonl.zst") || filePath.hasSuffix(".jsonl.zstd") {
+                let records = zstdReader(filePath).map(\.1)
+                guard !records.isEmpty else { return unreadable(result) }
+                parseCodex(records, into: &builder)
+            } else if filePath.hasSuffix(".jsonl") {
+                guard let records = readJSONL(filePath) else { return unreadable(result) }
+                parseCodex(records, into: &builder)
+            } else {
                 // logs_2.sqlite 只有遥测级别的用量记录，没有对话正文
                 result.status = .unsupported
                 return result
             }
-            guard let records = readJSONL(filePath) else { return unreadable(result) }
-            parseCodex(records, into: &builder)
         case "kimi":
             guard let records = readJSONL(filePath) else { return unreadable(result) }
             parseKimi(records, into: &builder)
@@ -178,7 +183,16 @@ public enum SessionTranscriptReader {
             guard !records.isEmpty else { return unreadable(result) }
             parseDsh(records, into: &builder)
         case "antigravity":
-            guard let records = readJSONL(filePath) else { return unreadable(result) }
+            let effectivePath = preferredAntigravityTranscriptPath(for: filePath)
+            let records: [[String: Any]]
+            if effectivePath != filePath, let fullRecords = readJSONL(effectivePath), !fullRecords.isEmpty {
+                result.sourcePath = effectivePath
+                records = fullRecords
+            } else if let compactRecords = readJSONL(filePath) {
+                records = compactRecords
+            } else {
+                return unreadable(result)
+            }
             parseAntigravity(records, into: &builder)
         case "opencode":
             do { try parseOpencode(dbPath: filePath, sessionID: sessionID, into: &builder) }
@@ -205,6 +219,21 @@ public enum SessionTranscriptReader {
     private static func readJSONL(_ path: String) -> [[String: Any]]? {
         guard FileManager.default.isReadableFile(atPath: path) else { return nil }
         return iterJSONL(path).map(\.1)
+    }
+
+    /// 预览/导出 Antigravity 对话时优先读取同目录未截断的 `transcript_full.jsonl`；
+    /// 缺失或不可读时回退 `transcript.jsonl`。仅用于对话预览，不参与 Token 扫描。
+    private static func preferredAntigravityTranscriptPath(for filePath: String) -> String {
+        guard (filePath as NSString).lastPathComponent == "transcript.jsonl" else { return filePath }
+        let fullPath = ((filePath as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent("transcript_full.jsonl")
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: fullPath, isDirectory: &isDir),
+              !isDir.boolValue,
+              FileManager.default.isReadableFile(atPath: fullPath) else {
+            return filePath
+        }
+        return fullPath
     }
 
     // ------------------------------------------------------------ Claude Code ----
@@ -323,10 +352,41 @@ public enum SessionTranscriptReader {
             case "custom_tool_call":
                 b.add(.toolCall, jsonText(payload["input"]), toolName: payload["name"] as? String ?? "",
                       callID: payload["call_id"] as? String ?? "", ts: ts, model: model)
-            case "local_shell_call":
-                let action = payload["action"] as? [String: Any] ?? [:]
-                b.add(.toolCall, jsonText(action), toolName: "shell",
-                      callID: payload["call_id"] as? String ?? "", ts: ts, model: model)
+            case "local_shell_call", "shell_call":
+                let callID = firstString(payload["call_id"], payload["callId"], payload["id"])
+                let body = payload["action"] ?? payload["arguments"] ?? payload["input"] ?? payload["command"] ?? [:]
+                let rawName = firstString(payload["name"])
+                b.add(.toolCall, jsonText(body), toolName: rawName.isEmpty ? "shell" : rawName,
+                      callID: callID, ts: ts, model: model)
+            case "mcp_call":
+                let callID = firstString(payload["call_id"], payload["callId"], payload["id"])
+                let server = firstString(payload["server_label"], payload["server"])
+                let baseName = firstString(payload["name"], payload["tool_name"], payload["tool"])
+                let toolName: String
+                if !server.isEmpty && !baseName.isEmpty && !baseName.hasPrefix("mcp__") {
+                    toolName = "mcp__\(server)__\(baseName)"
+                } else {
+                    toolName = baseName.isEmpty ? "mcp" : baseName
+                }
+                b.add(.toolCall, jsonText(payload["arguments"] ?? payload["input"]),
+                      toolName: toolName, callID: callID, ts: ts, model: model)
+                if let err = payload["error"] {
+                    b.add(.toolResult, jsonText(err), toolName: toolName, callID: callID, isError: true, ts: ts)
+                } else if let out = payload["output"] {
+                    b.add(.toolResult, jsonText(out), toolName: toolName, callID: callID, ts: ts)
+                }
+            case "apply_patch_call":
+                let callID = firstString(payload["call_id"], payload["callId"], payload["id"])
+                let body = payload["operation"] ?? payload["input"] ?? payload["arguments"] ?? payload["patch"]
+                let rawName = firstString(payload["name"])
+                b.add(.toolCall, jsonText(body), toolName: rawName.isEmpty ? "apply_patch" : rawName,
+                      callID: callID, ts: ts, model: model)
+            case "computer_call":
+                let callID = firstString(payload["call_id"], payload["callId"], payload["id"])
+                let body = payload["action"] ?? payload["actions"] ?? payload["arguments"] ?? payload["input"]
+                let rawName = firstString(payload["name"])
+                b.add(.toolCall, jsonText(body), toolName: rawName.isEmpty ? "computer" : rawName,
+                      callID: callID, ts: ts, model: model)
             case "web_search_call":
                 // 搜索结果不落盘，只有状态；把状态记作结果，避免显示成「未记录结果」
                 let action = payload["action"] as? [String: Any] ?? [:]
@@ -335,9 +395,13 @@ public enum SessionTranscriptReader {
                 if let status = payload["status"] as? String, !status.isEmpty {
                     b.add(.toolResult, status, callID: callID, isError: status == "failed", ts: ts)
                 }
-            case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
-                var output = payload["output"]
-                var isError = false
+            case "function_call_output", "custom_tool_call_output", "local_shell_call_output",
+                 "mcp_call_output", "shell_call_output", "apply_patch_call_output", "computer_call_output":
+                var output = payload["output"] ?? payload["error"]
+                let status = (payload["status"] as? String ?? "").lowercased()
+                var isError = payload["error"] != nil
+                    || payload["is_error"] as? Bool == true
+                    || status == "failed" || status == "error"
                 // 旧版 output 是 JSON 字符串 {"output": "...", "metadata": {"exit_code": 1}}
                 if let s = output as? String, s.hasPrefix("{"),
                    let obj = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any],
@@ -346,7 +410,8 @@ public enum SessionTranscriptReader {
                     if let meta = obj["metadata"] as? [String: Any],
                        let code = meta["exit_code"] as? NSNumber, code.intValue != 0 { isError = true }
                 }
-                b.add(.toolResult, jsonText(output), callID: payload["call_id"] as? String ?? "",
+                let callID = firstString(payload["call_id"], payload["callId"], payload["id"])
+                b.add(.toolResult, jsonText(output), callID: callID,
                       isError: isError, ts: ts)
             default:
                 continue
@@ -557,8 +622,14 @@ public enum SessionTranscriptReader {
                 }
             case "GENERIC":
                 let next = pending.isEmpty ? nil : pending.removeFirst()
-                b.add(.toolResult, content, toolName: next?.name ?? "", callID: next?.id ?? "",
-                      isError: o["error"] != nil, ts: ts)
+                let status = (o["status"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let isError = o["error"] != nil || status == "ERROR" || status == "INVALID"
+                let text = !content.isEmpty ? content : (o["error"].map(jsonText) ?? "")
+                b.add(.toolResult, text, toolName: next?.name ?? "", callID: next?.id ?? "",
+                      isError: isError, ts: ts)
+            case "ERROR_MESSAGE":
+                let errText = !content.isEmpty ? content : jsonText(o["error"])
+                b.add(.system, errText, isError: true, ts: ts)
             case "SYSTEM_MESSAGE", "CHECKPOINT":
                 b.add(.system, content, ts: ts)
             default:

@@ -18,6 +18,7 @@ public struct Resume {
         "opencode": ["opencode", "--session"],
         "pi": ["pi", "--session"],
         "hermes": ["hermes", "--resume"],
+        "antigravity": ["agy", "--resume"],
     ]
 
     public static let terminalApps = ["auto", "terminal", "iterm", "wezterm", "ghostty"]
