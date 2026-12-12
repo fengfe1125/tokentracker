@@ -24,6 +24,11 @@ jobs:
           test -x "build/TokenTracker Dev.app/Contents/MacOS/TokenTracker"
           codesign --verify --deep --strict dist/TokenTracker.app
           codesign --verify --deep --strict "build/TokenTracker Dev.app"
+          expected_sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          prod_sdk="$(otool -l dist/TokenTracker.app/Contents/MacOS/TokenTracker | awk '$1=="cmd" && $2=="LC_BUILD_VERSION"{in_bv=1;next} in_bv && $1=="cmd"{in_bv=0} in_bv && $1=="sdk"{print $2;exit}')"
+          dev_sdk="$(otool -l 'build/TokenTracker Dev.app/Contents/MacOS/TokenTracker' | awk '$1=="cmd" && $2=="LC_BUILD_VERSION"{in_bv=1;next} in_bv && $1=="cmd"{in_bv=0} in_bv && $1=="sdk"{print $2;exit}')"
+          test "$prod_sdk" = "$expected_sdk"
+          test "$dev_sdk" = "$expected_sdk"
           prod_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' dist/TokenTracker.app/Contents/Info.plist)"
           dev_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 'build/TokenTracker Dev.app/Contents/Info.plist')"
           prod_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' dist/TokenTracker.app/Contents/Info.plist)"

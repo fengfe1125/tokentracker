@@ -493,4 +493,310 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         XCTAssertTrue(watched.contains(realPath(agCustomBrain)))
         XCTAssertTrue(watched.contains(realPath(agCustomConvs)))
     }
+
+    func testAntigravityZeroByteWalIdleCoordinatorSwarmWaitAndDisplayTitles() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:])
+        roots.claude = tmp.path("empty-claude")
+        roots.codexSessions = tmp.path("empty-codex")
+        roots.piRoots = [tmp.path("empty-pi")]
+        let agBase = tmp.path("antigravity")
+        let agBrain = (agBase as NSString).appendingPathComponent("brain")
+        let agConvs = (agBase as NSString).appendingPathComponent("conversations")
+        try FileManager.default.createDirectory(atPath: agConvs, withIntermediateDirectories: true)
+        roots.antigravityRoots = [agBrain]
+        roots.antigravityWorkspaceMap = tmp.path("missing-map.json")
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        func writeTranscript(_ id: String, lines: [String], mtimeOffsetSec: TimeInterval) throws {
+            let dir = (agBrain as NSString).appendingPathComponent("\(id)/.system_generated/logs")
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let file = (dir as NSString).appendingPathComponent("transcript.jsonl")
+            try lines.joined(separator: "\n").write(toFile: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes(
+                [.modificationDate: now.addingTimeInterval(mtimeOffsetSec)], ofItemAtPath: file)
+        }
+
+        let tOld = iso.string(from: now.addingTimeInterval(-300))
+        let tRecent = iso.string(from: now.addingTimeInterval(-12))
+        let tNow = iso.string(from: now.addingTimeInterval(-3))
+
+        // 1) 父会话（Coordinator）：已结束本轮且 DB 为 CASCADE_RUN_STATUS_IDLE + not_fully_idle=1（等待子代理），
+        //    不应被强制推回 waitingFirstToken；最近 12s 内仅显示为 recentlyActive，且采用原对话 title 而非 raw /swarm 提示词。
+        try writeTranscript("coord-root", lines: [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"\#(tOld)","content":"/swarm raw prompt that should not win"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(tRecent)","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":120,"tool_calls":[]}"#,
+        ], mtimeOffsetSec: -12)
+
+        // 2) 已 killed 且 5 分钟前结束的旧 swarm worker：即使 conversations/<id>.db-wal 被触碰为 0 字节且 mtime=now，
+        //    也绝不能复活出现在实时列表里。
+        try writeTranscript("worker-killed", lines: [
+            #"{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"\#(tOld)","content":"brief"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(tOld)","model":"gemini-4-neon-high","input_tokens":400,"output_tokens":80,"tool_calls":[{"name":"post_message","args":{}},{"name":"swarm_wait","args":{}}]}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(tOld)","content":"ok"}"#,
+            #"{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(tOld)","content":"waiting"}"#,
+        ], mtimeOffsetSec: -300)
+        // 制造 0 字节 .db-wal 与最新 .db mtime
+        FileManager.default.createFile(
+            atPath: (agConvs as NSString).appendingPathComponent("worker-killed.db-wal"),
+            contents: Data())
+        try Data("sqlite-stub".utf8).write(
+            to: URL(fileURLWithPath: (agConvs as NSString).appendingPathComponent("worker-killed.db")))
+
+        // 3) 刚刚以 swarm_wait 休眠的 worker（无 DB 行回退场景）：仅靠 transcript 识别 swarm_wait 也应收敛为 recentlyActive，
+        //    并在超过 recentAgeMs 后自然消失。
+        try writeTranscript("worker-parked-nodb", lines: [
+            #"{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"\#(tRecent)","content":"brief"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(tRecent)","model":"gemini-4-neon-high","input_tokens":300,"output_tokens":60,"tool_calls":[{"name":"post_message","args":{}},{"name":"swarm_wait","args":{}}]}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(tNow)","content":"posted"}"#,
+            #"{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"\#(tNow)","content":"parked"}"#,
+        ], mtimeOffsetSec: -3)
+
+        // 4) 正在运行的新建子 worker（last_modified_time 为 0001-01-01，挂在 coord-root 下，且再带一层 helper 测试多级追溯）：
+        try writeTranscript("worker-running", lines: [
+            #"{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"\#(tRecent)","content":"brief"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(tNow)","model":"gemini-4-neon-high","input_tokens":600,"output_tokens":90,"tool_calls":[{"name":"run_command","args":{}}]}"#,
+            #"{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"\#(tNow)","content":""}"#,
+        ], mtimeOffsetSec: -3)
+        try writeTranscript("helper-nested", lines: [
+            #"{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"\#(tNow)","content":"sub-brief"}"#,
+        ], mtimeOffsetSec: -2)
+
+        let summariesDB = (agBase as NSString).appendingPathComponent("conversation_summaries.db")
+        let conn = try SQLiteConnection(path: summariesDB)
+        _ = try conn.execute("""
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL DEFAULT '',
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            );
+            """)
+        let recentSQLiteTS = iso.string(from: now.addingTimeInterval(-12))
+            .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "Z", with: "+00:00")
+        let oldSQLiteTS = iso.string(from: now.addingTimeInterval(-300))
+            .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "Z", with: "+00:00")
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["coord-root", "Fix Live Session Titles", #"["file:///tmp/TokenTracker"]"#,
+             "CASCADE_RUN_STATUS_IDLE", "", "", 1, 0, recentSQLiteTS, "antigravity"])
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["worker-killed", "", #"["file:///tmp/TokenTracker"]"#,
+             "CASCADE_RUN_STATUS_IDLE", "verifier", "coord-root", 0, 1, oldSQLiteTS, "antigravity"])
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["worker-running", "", #"["file:///tmp/TokenTracker"]"#,
+             "CASCADE_RUN_STATUS_RUNNING", "title-dev", "coord-root", 1, 0, "0001-01-01 00:00:00+00:00", "antigravity"])
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["helper-nested", "", #"["file:///tmp/TokenTracker"]"#,
+             "CASCADE_RUN_STATUS_RUNNING", "sub-helper", "worker-running", 1, 0, "0001-01-01 00:00:00+00:00", "antigravity"])
+        // 防环校验：构造互相引用的无标题环
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["cycle-a", "", "[]", "CASCADE_RUN_STATUS_IDLE", "alpha", "cycle-b", 0, 0, oldSQLiteTS, "antigravity"])
+        _ = try conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ["cycle-b", "", "[]", "CASCADE_RUN_STATUS_IDLE", "beta", "cycle-a", 0, 0, oldSQLiteTS, "antigravity"])
+        try conn.commit()
+
+        let statuses = AntigravityWorkspaceMap.loadLiveStatuses(brainRoots: [agBrain])
+        XCTAssertFalse(statuses["coord-root"]?.isRunning ?? true)
+        XCTAssertTrue(statuses["coord-root"]?.isExplicitlyIdle ?? false)
+        XCTAssertTrue(statuses["worker-running"]?.isRunning ?? false)
+        XCTAssertEqual(statuses["worker-running"]?.lastModifiedMs, 0)
+        XCTAssertEqual(AntigravityWorkspaceMap.resolveDisplayTitle(for: "cycle-a", in: statuses), "alpha")
+
+        let live = LiveSessionProbe.probe(roots: roots, nowMs: nowMs)
+        XCTAssertNil(live.first { $0.sessionID == "worker-killed" }, "0-byte WAL must not resurrect killed idle worker")
+
+        let coordSnap = try XCTUnwrap(live.first { $0.sessionID == "coord-root" })
+        XCTAssertEqual(coordSnap.phase, .recentlyActive)
+        XCTAssertFalse(coordSnap.isInProgress)
+        XCTAssertNil(coordSnap.stepStartedAtMs)
+        XCTAssertEqual(coordSnap.title, "Fix Live Session Titles")
+
+        let parkedSnap = try XCTUnwrap(live.first { $0.sessionID == "worker-parked-nodb" })
+        XCTAssertEqual(parkedSnap.phase, .recentlyActive)
+        XCTAssertFalse(parkedSnap.isInProgress)
+        XCTAssertNil(parkedSnap.stepStartedAtMs)
+
+        let runningSnap = try XCTUnwrap(live.first { $0.sessionID == "worker-running" })
+        XCTAssertEqual(runningSnap.phase, .runningTool("run_command"))
+        XCTAssertTrue(runningSnap.isInProgress)
+        XCTAssertEqual(runningSnap.title, "Fix Live Session Titles · title-dev")
+
+        let nestedSnap = try XCTUnwrap(live.first { $0.sessionID == "helper-nested" })
+        XCTAssertEqual(nestedSnap.phase, .waitingFirstToken)
+        XCTAssertTrue(nestedSnap.isInProgress)
+        XCTAssertEqual(nestedSnap.title, "Fix Live Session Titles · sub-helper")
+
+        // 推进 60s（> recentAgeMs=45s）：空闲 coordinator 与 swarm_wait worker 均应消失，仅保留真正 RUNNING 的 worker
+        let later = LiveSessionProbe.probe(roots: roots, nowMs: nowMs + 60_000)
+        XCTAssertNil(later.first { $0.sessionID == "coord-root" })
+        XCTAssertNil(later.first { $0.sessionID == "worker-parked-nodb" })
+        XCTAssertNotNil(later.first { $0.sessionID == "worker-running" })
+    }
+
+    func testCodexLiveProbeResolvesOriginalTitlesFromStateDBAndSessionIndex() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:])
+        roots.claude = tmp.path("empty-claude")
+        let codexHome = tmp.path("codex")
+        roots.codexSessions = (codexHome as NSString).appendingPathComponent("sessions")
+        roots.antigravityRoots = [tmp.path("empty-ag")]
+        roots.antigravityWorkspaceMap = tmp.path("empty-ag/ws.json")
+        roots.piRoots = [tmp.path("empty-pi")]
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let t0 = iso.string(from: now.addingTimeInterval(-10))
+        let t1 = iso.string(from: now.addingTimeInterval(-4))
+
+        let dayDir = (roots.codexSessions as NSString).appendingPathComponent("2026/12/12")
+        try FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
+
+        func writeCodexSession(_ file: String, id: String, prompt: String) throws {
+            let lines = [
+                #"{"timestamp":"\#(t0)","type":"session_meta","payload":{"id":"\#(id)","cwd":"/tmp/codex-app"}}"#,
+                #"{"timestamp":"\#(t0)","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/tmp/codex-app"}}"#,
+                #"{"timestamp":"\#(t1)","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"\#(prompt)"}]}}"#,
+            ]
+            try lines.joined(separator: "\n").write(
+                toFile: (dayDir as NSString).appendingPathComponent(file),
+                atomically: true, encoding: .utf8)
+        }
+
+        try writeCodexSession("s1.jsonl", id: "codex-uuid-name", prompt: "Very long raw prompt 1")
+        try writeCodexSession("s2.jsonl", id: "codex-uuid-index", prompt: "Very long raw prompt 2")
+        try writeCodexSession("s3.jsonl", id: "codex-uuid-title", prompt: "Very long raw prompt 3")
+        try writeCodexSession("s4.jsonl", id: "codex-uuid-nick", prompt: "<environment_context>only ctx")
+
+        // 旧版 state_5.sqlite（应被更高版本 state_6.sqlite 覆盖）
+        let db5 = try SQLiteConnection(path: (codexHome as NSString).appendingPathComponent("state_5.sqlite"))
+        _ = try db5.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, agent_nickname TEXT);")
+        _ = try db5.execute("INSERT INTO threads VALUES (?,?,?,?)", ["codex-uuid-name", "Stale DB5 Name", "", ""])
+        try db5.commit()
+
+        // 最新 state_6.sqlite
+        let db6 = try SQLiteConnection(path: (codexHome as NSString).appendingPathComponent("state_6.sqlite"))
+        _ = try db6.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, agent_nickname TEXT);")
+        _ = try db6.execute("INSERT INTO threads VALUES (?,?,?,?)", ["codex-uuid-name", "Short Codex Name", "Longer Raw Title", "nick-1"])
+        _ = try db6.execute("INSERT INTO threads VALUES (?,?,?,?)", ["codex-uuid-index", "", "Fallback DB Title", ""])
+        _ = try db6.execute("INSERT INTO threads VALUES (?,?,?,?)", ["codex-uuid-title", "", "Cleaned   DB\nTitle", ""])
+        _ = try db6.execute("INSERT INTO threads VALUES (?,?,?,?)", ["codex-uuid-nick", "", "# AGENTS.md injected", "guardian-bot"])
+        try db6.commit()
+
+        // session_index.jsonl：为 codex-uuid-index 提供 thread_name（且后者覆盖前者）
+        let idxLines = [
+            #"{"id":"codex-uuid-index","thread_name":"Older Index Name","updated_at":"\#(t0)"}"#,
+            #"{"id":"codex-uuid-index","thread_name":"Fresh Index Name","updated_at":"\#(t1)"}"#,
+            #"{"id":"codex-uuid-name","thread_name":"Index Must Not Override DB Name","updated_at":"\#(t1)"}"#,
+        ]
+        try idxLines.joined(separator: "\n").write(
+            toFile: (codexHome as NSString).appendingPathComponent("session_index.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        let live = LiveSessionProbe.probe(roots: roots, nowMs: nowMs)
+        XCTAssertEqual(live.first { $0.sessionID == "codex-uuid-name" }?.title, "Short Codex Name")
+        XCTAssertEqual(live.first { $0.sessionID == "codex-uuid-index" }?.title, "Fresh Index Name")
+        XCTAssertEqual(live.first { $0.sessionID == "codex-uuid-title" }?.title, "Cleaned DB Title")
+        XCTAssertEqual(live.first { $0.sessionID == "codex-uuid-nick" }?.title, "guardian-bot")
+    }
+
+    func testClaudeAndPiLiveProbeOriginalTitlesAndWrapperSkipping() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:])
+        roots.claude = tmp.path("claude")
+        roots.codexSessions = tmp.path("empty-codex")
+        roots.antigravityRoots = [tmp.path("empty-ag")]
+        roots.antigravityWorkspaceMap = tmp.path("empty-ag/ws.json")
+        roots.piRoots = [tmp.path("pi")]
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let t0 = iso.string(from: now.addingTimeInterval(-10))
+        let t1 = iso.string(from: now.addingTimeInterval(-5))
+        let t2 = iso.string(from: now.addingTimeInterval(-2))
+
+        let clDir = (roots.claude as NSString).appendingPathComponent("proj")
+        try FileManager.default.createDirectory(atPath: clDir, withIntermediateDirectories: true)
+
+        // 1) Claude：head 含 custom-title（>256KB 后 tail 含更低优先级的 agent-name 与 ai-title），高优先级 custom-title 必须胜出
+        let pad = String(repeating: "a", count: 70_000)
+        let clPriorityLines = [
+            #"{"type":"user","timestamp":"\#(t0)","cwd":"/tmp/proj","message":{"role":"user","content":"<relay from=\"coordinator\">ignored</relay>"}}"#,
+            #"{"type":"custom-title","timestamp":"\#(t0)","customTitle":"Original Custom Title"}"#,
+            #"{"type":"assistant","timestamp":"\#(t1)","message":{"id":"m1","model":"claude-opus-5-5","content":[{"type":"text","text":"\#(pad)"}]}}"#,
+            #"{"type":"assistant","timestamp":"\#(t1)","message":{"id":"m2","model":"claude-opus-5-5","content":[{"type":"text","text":"\#(pad)"}]}}"#,
+            #"{"type":"assistant","timestamp":"\#(t1)","message":{"id":"m3","model":"claude-opus-5-5","content":[{"type":"text","text":"\#(pad)"}]}}"#,
+            #"{"type":"assistant","timestamp":"\#(t1)","message":{"id":"m4","model":"claude-opus-5-5","content":[{"type":"text","text":"\#(pad)"}]}}"#,
+            #"{"type":"ai-title","timestamp":"\#(t2)","aiTitle":"Lower Priority AI Title"}"#,
+            #"{"type":"agent-name","timestamp":"\#(t2)","agentName":"Lower Priority Agent"}"#,
+            #"{"type":"api-request","timestamp":"\#(t2)"}"#,
+        ]
+        try clPriorityLines.joined(separator: "\n").write(
+            toFile: (clDir as NSString).appendingPathComponent("claude-custom.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        // 2) Claude：无显式标题，首条为 <relay>/<wake>/<ide_ 包装，跳过并取真实用户消息
+        let clFallbackLines = [
+            #"{"type":"user","timestamp":"\#(t0)","cwd":"/tmp/proj","message":{"role":"user","content":"<relay from=\"coordinator\" session=\"s1\">internal</relay>"}}"#,
+            #"{"type":"user","timestamp":"\#(t0)","cwd":"/tmp/proj","message":{"role":"user","content":"<wake reason=\"timer\"/>"}}"#,
+            #"{"type":"user","timestamp":"\#(t0)","cwd":"/tmp/proj","message":{"role":"user","content":"<ide_selection>foo</ide_selection>"}}"#,
+            #"{"type":"user","timestamp":"\#(t1)","cwd":"/tmp/proj","message":{"role":"user","content":"Real user question"}}"#,
+            #"{"type":"api-request","timestamp":"\#(t2)"}"#,
+        ]
+        try clFallbackLines.joined(separator: "\n").write(
+            toFile: (clDir as NSString).appendingPathComponent("claude-relay.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        // 3) Claude：同优先级后写覆盖先写（ai-title 覆盖 summary，新 ai-title 覆盖旧 ai-title）
+        let clUpdateLines = [
+            #"{"type":"summary","timestamp":"\#(t0)","summary":"Older Summary"}"#,
+            #"{"type":"ai-title","timestamp":"\#(t0)","aiTitle":"First AI Title"}"#,
+            #"{"type":"ai-title","timestamp":"\#(t1)","aiTitle":"Latest AI Title"}"#,
+            #"{"type":"api-request","timestamp":"\#(t2)"}"#,
+        ]
+        try clUpdateLines.joined(separator: "\n").write(
+            toFile: (clDir as NSString).appendingPathComponent("claude-ai.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        // 4) Pi：head 与 tail 均出现 session_info，最后一个 name 胜出
+        let piDir = (roots.piRoots[0] as NSString).appendingPathComponent("proj")
+        try FileManager.default.createDirectory(atPath: piDir, withIntermediateDirectories: true)
+        let piLines = [
+            #"{"type":"session","id":"pi-named","cwd":"/tmp/pi-proj","timestamp":"\#(t0)"}"#,
+            #"{"type":"session_info","id":"si1","name":"Initial Pi Title","timestamp":"\#(t0)"}"#,
+            #"{"type":"message","timestamp":"\#(t0)","message":{"role":"user","content":"Raw Pi prompt"}}"#,
+            #"{"type":"session_info","id":"si2","name":"Renamed Pi Title","timestamp":"\#(t1)"}"#,
+            #"{"type":"message","timestamp":"\#(t2)","message":{"role":"user","content":"Follow up"}}"#,
+        ]
+        try piLines.joined(separator: "\n").write(
+            toFile: (piDir as NSString).appendingPathComponent("pi-named.jsonl"),
+            atomically: true, encoding: .utf8)
+
+        let live = LiveSessionProbe.probe(roots: roots, nowMs: nowMs)
+        XCTAssertEqual(live.first { $0.sessionID == "claude-custom" }?.title, "Original Custom Title")
+        XCTAssertEqual(live.first { $0.sessionID == "claude-relay" }?.title, "Real user question")
+        XCTAssertEqual(live.first { $0.sessionID == "claude-ai" }?.title, "Latest AI Title")
+        XCTAssertEqual(live.first { $0.sessionID == "pi-named" }?.title, "Renamed Pi Title")
+    }
 }

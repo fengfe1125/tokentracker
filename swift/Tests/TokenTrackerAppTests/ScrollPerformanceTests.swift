@@ -189,4 +189,188 @@ final class ScrollPerformanceTests: XCTestCase {
         }
         XCTAssertEqual(focusCalls, 1)
     }
+
+    func testAdaptiveSplitAndLeadingFixedEqualHeight() {
+        var splitTrailingHeight: CGFloat = 0
+        let splitWide = NSHostingView(rootView: AdaptiveSplitLayout(
+            minLeadingWidth: 480, trailingWidth: 300, spacing: 12, equalHeight: true
+        ) {
+            VStack {
+                Color.red.frame(height: 220)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            VStack {
+                Color.blue.frame(height: 90)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(GeometryReader { proxy in
+                Color.clear.onAppear { splitTrailingHeight = proxy.size.height }
+            })
+        }.frame(width: 900, height: 220))
+        splitWide.layoutSubtreeIfNeeded()
+        XCTAssertEqual(splitWide.fittingSize.height, 220, accuracy: 1)
+        XCTAssertEqual(splitTrailingHeight, 220, accuracy: 1)
+
+        // 窄屏纵排时 equalHeight 不应拉出无限高度，仍按自然高度堆叠
+        let splitNarrow = NSHostingView(rootView: AdaptiveSplitLayout(
+            minLeadingWidth: 480, trailingWidth: 300, spacing: 12, equalHeight: true
+        ) {
+            VStack { Color.red.frame(height: 220) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            VStack {
+                Color.blue.frame(height: 90)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }.frame(width: 600))
+        XCTAssertEqual(splitNarrow.fittingSize.height, 322, accuracy: 1)
+
+        var leadingFixedHeight: CGFloat = 0
+        let leadingWide = NSHostingView(rootView: AdaptiveLeadingFixedLayout(
+            leadingWidth: 300, minTrailingWidth: 480, spacing: 12, equalHeight: true
+        ) {
+            VStack {
+                Color.blue.frame(height: 110)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(GeometryReader { proxy in
+                Color.clear.onAppear { leadingFixedHeight = proxy.size.height }
+            })
+            VStack { Color.red.frame(height: 240) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }.frame(width: 900, height: 240))
+        leadingWide.layoutSubtreeIfNeeded()
+        XCTAssertEqual(leadingWide.fittingSize.height, 240, accuracy: 1)
+        XCTAssertEqual(leadingFixedHeight, 240, accuracy: 1)
+    }
+
+    func testAdaptiveAutoGridBreakpointsAndRowHeights() {
+        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 748, minColumnWidth: 260, maxColumns: 4, spacing: 10), 2)
+        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 828, minColumnWidth: 260, maxColumns: 4, spacing: 10), 3)
+        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 1008, minColumnWidth: 260, maxColumns: 4, spacing: 10), 3)
+        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 1128, minColumnWidth: 260, maxColumns: 4, spacing: 10), 4)
+        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 1328, minColumnWidth: 260, maxColumns: 4, spacing: 10), 4)
+        XCTAssertEqual(AdaptiveAutoGridLayout.columns(for: 1008, itemCount: 2, minColumnWidth: 260, maxColumns: 4, spacing: 10), 2)
+
+        // 8 个卡片在 1008pt 下为 3 列（3+3+2 共 3 行），每行取该行最高子视图
+        let heights: [CGFloat] = [80, 92, 84, 70, 88, 76, 82, 95]
+        let grid3Col = NSHostingView(rootView: AdaptiveAutoGridLayout(
+            minColumnWidth: 260, maxColumns: 4, spacing: 10
+        ) {
+            ForEach(heights.indices, id: \.self) { idx in
+                Color.blue.frame(height: heights[idx])
+            }
+        }.frame(width: 1008))
+        // Row0 max=92, Row1 max=88, Row2 max=95 + 2*10 spacing = 295
+        XCTAssertEqual(grid3Col.fittingSize.height, 92 + 88 + 95 + 20, accuracy: 1)
+
+        // 同样 8 个卡片在 1208pt 下为 4 列（4+4 共 2 行）
+        let grid4Col = NSHostingView(rootView: AdaptiveAutoGridLayout(
+            minColumnWidth: 260, maxColumns: 4, spacing: 10
+        ) {
+            ForEach(heights.indices, id: \.self) { idx in
+                Color.blue.frame(height: heights[idx])
+            }
+        }.frame(width: 1208))
+        // Row0 max=92 (80,92,84,70), Row1 max=95 (88,76,82,95) + 10 spacing = 197
+        XCTAssertEqual(grid4Col.fittingSize.height, 92 + 95 + 10, accuracy: 1)
+    }
+
+    func testOverviewQuotaBudgetMatchesSidebarAndWideCaps() {
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: [], wide: false), 0)
+        // 纯窗口行每行 2 单位，上限 10 单位 => 最多 5 行
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: Array(repeating: true, count: 5), wide: false), 5)
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: Array(repeating: true, count: 8), wide: false), 5)
+        // 3 窗口 + 2 余额（共 8 单位）全部展示
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: [true, true, false, false, true], wide: false), 5)
+        // 3 窗口 + 4 余额（共 10 单位）全部展示
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: [true, true, true, false, false, false, false], wide: false), 7)
+        // 纯余额行每行 1 单位，受 sidebarMaxRows=8 限制
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: Array(repeating: false, count: 10), wide: false), 8)
+        // 宽卡片模式上限 12 行
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: Array(repeating: true, count: 15), wide: true), 12)
+    }
+
+    func testLiveSessionPresentationDeduplicatesProjectAndRendersCard() {
+        let now = Date(timeIntervalSince1970: 1_700_000_120)
+        let startMs = Int64((now.timeIntervalSince1970 - 15) * 1000)
+
+        let dupProject = LiveSessionSnapshot(
+            tool: "antigravity",
+            sessionID: "s1",
+            title: "TokenTracker",
+            project: "TokenTracker",
+            model: "gemini-3.5-pro",
+            phase: .waitingFirstToken,
+            stepStartedAtMs: startMs,
+            lastActivityAtMs: startMs,
+            recentTokens: 2_750_000,
+            lastSpeedTokPerSec: 12.0
+        )
+        XCTAssertFalse(LiveSessionPresentation.metaLine(for: dupProject).hasSuffix("· TokenTracker"))
+
+        let distinctProject = LiveSessionSnapshot(
+            tool: "antigravity",
+            sessionID: "s2",
+            title: "/swarm 修复首页布局",
+            project: "TokenTracker",
+            model: "gemini-3.5-pro",
+            phase: .generating,
+            stepStartedAtMs: startMs,
+            lastActivityAtMs: startMs,
+            recentTokens: 3_481_000,
+            lastSpeedTokPerSec: 81.0,
+            lastTtftMs: 1420
+        )
+        XCTAssertTrue(LiveSessionPresentation.metaLine(for: distinctProject).hasSuffix("· TokenTracker"))
+
+        let singleHost = NSHostingView(rootView: LiveActivityCard(
+            sessions: [distinctProject], yi: true, onSelect: { _ in }
+        ).frame(width: 1040))
+        XCTAssertTrue(singleHost.fittingSize.height.isFinite)
+        XCTAssertGreaterThan(singleHost.fittingSize.height, 60)
+
+        let multiSessions = (0..<8).map { i in
+            LiveSessionSnapshot(
+                tool: "antigravity",
+                sessionID: "m\(i)",
+                title: "Session \(i)",
+                project: "TokenTracker",
+                model: "gemini-3.5-pro",
+                phase: .waitingFirstToken,
+                stepStartedAtMs: startMs,
+                lastActivityAtMs: startMs,
+                recentTokens: 1_000_000
+            )
+        }
+        let multiHost = NSHostingView(rootView: LiveActivityCard(
+            sessions: multiSessions, yi: true, onSelect: { _ in }
+        ).frame(width: 1040))
+        XCTAssertTrue(multiHost.fittingSize.height.isFinite)
+        XCTAssertLessThan(multiHost.fittingSize.height, 220)
+    }
+
+    func testWindowCanvasPreservesCardContrastInLightAndDarkAppearances() {
+        let light = NSAppearance(named: .aqua)!
+        light.performAsCurrentDrawingAppearance {
+            let canvas = NSColor.windowCanvas.usingColorSpace(.sRGB)!
+            let card = NSColor.cardSurface.usingColorSpace(.sRGB)!
+            // 浅色下画布不能退化为纯白，必须与白色卡片保持明显明度差
+            XCTAssertLessThan(canvas.redComponent, 0.96)
+            XCTAssertGreaterThan(card.redComponent - canvas.redComponent, 0.04)
+        }
+
+        let dark = NSAppearance(named: .darkAqua)!
+        dark.performAsCurrentDrawingAppearance {
+            let canvas = NSColor.windowCanvas.usingColorSpace(.sRGB)!
+            let sys = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)!
+            let card = NSColor.cardSurface.usingColorSpace(.sRGB)!
+            XCTAssertEqual(canvas.redComponent, sys.redComponent, accuracy: 0.001)
+            XCTAssertEqual(canvas.greenComponent, sys.greenComponent, accuracy: 0.001)
+            XCTAssertEqual(canvas.blueComponent, sys.blueComponent, accuracy: 0.001)
+            XCTAssertGreaterThan(card.alphaComponent, 0.04)
+        }
+    }
 }

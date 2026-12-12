@@ -166,6 +166,7 @@ struct AdaptiveSplitLayout: Layout {
     let minLeadingWidth: CGFloat
     let trailingWidth: CGFloat
     let spacing: CGFloat
+    var equalHeight: Bool = false
 
     private var horizontalThreshold: CGFloat {
         minLeadingWidth + spacing + trailingWidth
@@ -209,10 +210,11 @@ struct AdaptiveSplitLayout: Layout {
             let leadingW = max(1, bounds.width - trailingWidth - spacing)
             let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingW, height: nil))
             let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingWidth, height: nil))
+            let rowH = max(s0.height, s1.height)
             subviews[0].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: leadingW, height: s0.height))
+                              proposal: ProposedViewSize(width: leadingW, height: equalHeight ? rowH : s0.height))
             subviews[1].place(at: CGPoint(x: bounds.minX + leadingW + spacing, y: bounds.minY),
-                              proposal: ProposedViewSize(width: trailingWidth, height: s1.height))
+                              proposal: ProposedViewSize(width: trailingWidth, height: equalHeight ? rowH : s1.height))
         } else {
             var y = bounds.minY
             for subview in subviews {
@@ -233,17 +235,20 @@ struct AdaptiveLeadingFixedLayout: Layout {
     let verticalSpacing: CGFloat
     var horizontalAlignment: VerticalAlignment = .top
     var stackCenterLeading: Bool = false
+    var equalHeight: Bool = false
 
     init(leadingWidth: CGFloat, minTrailingWidth: CGFloat, spacing: CGFloat,
          verticalSpacing: CGFloat? = nil,
          horizontalAlignment: VerticalAlignment = .top,
-         stackCenterLeading: Bool = false) {
+         stackCenterLeading: Bool = false,
+         equalHeight: Bool = false) {
         self.leadingWidth = leadingWidth
         self.minTrailingWidth = minTrailingWidth
         self.horizontalSpacing = spacing
         self.verticalSpacing = verticalSpacing ?? spacing
         self.horizontalAlignment = horizontalAlignment
         self.stackCenterLeading = stackCenterLeading
+        self.equalHeight = equalHeight
     }
 
     private var horizontalThreshold: CGFloat {
@@ -284,12 +289,14 @@ struct AdaptiveLeadingFixedLayout: Layout {
             let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingWidth, height: nil))
             let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingW, height: nil))
             let rowH = max(s0.height, s1.height)
-            let y0 = horizontalAlignment == .center ? bounds.minY + (rowH - s0.height) / 2 : bounds.minY
-            let y1 = horizontalAlignment == .center ? bounds.minY + (rowH - s1.height) / 2 : bounds.minY
+            let h0 = equalHeight ? rowH : s0.height
+            let h1 = equalHeight ? rowH : s1.height
+            let y0 = equalHeight ? bounds.minY : (horizontalAlignment == .center ? bounds.minY + (rowH - s0.height) / 2 : bounds.minY)
+            let y1 = equalHeight ? bounds.minY : (horizontalAlignment == .center ? bounds.minY + (rowH - s1.height) / 2 : bounds.minY)
             subviews[0].place(at: CGPoint(x: bounds.minX, y: y0),
-                              proposal: ProposedViewSize(width: leadingWidth, height: s0.height))
+                              proposal: ProposedViewSize(width: leadingWidth, height: h0))
             subviews[1].place(at: CGPoint(x: bounds.minX + leadingWidth + horizontalSpacing, y: y1),
-                              proposal: ProposedViewSize(width: trailingW, height: s1.height))
+                              proposal: ProposedViewSize(width: trailingW, height: h1))
         } else {
             let leadingW = stackCenterLeading ? min(leadingWidth, bounds.width) : bounds.width
             let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingW, height: nil))
@@ -440,6 +447,106 @@ struct AdaptiveTileGridLayout: Layout {
                 let x = bounds.minX + CGFloat(col) * (colW + spacing)
                 subviews[idx].place(at: CGPoint(x: x, y: y),
                                     proposal: ProposedViewSize(width: colW, height: rowH))
+            }
+            y += rowH + spacing
+        }
+    }
+}
+
+/// 自适应多列等高网格：按可用宽度在 `1...maxColumns` 间平滑切换列数，同行等高，末行不足时保持等宽不拉伸。
+struct AdaptiveAutoGridLayout: Layout {
+    let minColumnWidth: CGFloat
+    let maxColumns: Int
+    let spacing: CGFloat
+
+    static func maxColumnsFitting(
+        width: CGFloat?,
+        minColumnWidth: CGFloat,
+        maxColumns: Int,
+        spacing: CGFloat
+    ) -> Int {
+        let cap = max(1, maxColumns)
+        guard let width, width.isFinite else { return cap }
+        let stride = max(1, minColumnWidth + spacing)
+        let fit = Int(((width + spacing) / stride).rounded(.down))
+        return max(1, min(cap, fit))
+    }
+
+    static func columns(
+        for width: CGFloat?,
+        itemCount: Int,
+        minColumnWidth: CGFloat,
+        maxColumns: Int,
+        spacing: CGFloat
+    ) -> Int {
+        guard itemCount > 0 else { return 1 }
+        return min(
+            itemCount,
+            maxColumnsFitting(
+                width: width,
+                minColumnWidth: minColumnWidth,
+                maxColumns: maxColumns,
+                spacing: spacing
+            )
+        )
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let count = subviews.count
+        guard count > 0 else { return .zero }
+        let cols = Self.columns(
+            for: proposal.width,
+            itemCount: count,
+            minColumnWidth: minColumnWidth,
+            maxColumns: maxColumns,
+            spacing: spacing
+        )
+        let defaultW = CGFloat(cols) * minColumnWidth + CGFloat(max(0, cols - 1)) * spacing
+        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? defaultW
+        let colW = max(1, (totalWidth - CGFloat(cols - 1) * spacing) / CGFloat(cols))
+        let rows = (count + cols - 1) / cols
+        var totalHeight: CGFloat = 0
+        for row in 0..<rows {
+            var rowH: CGFloat = 0
+            for col in 0..<cols {
+                let idx = row * cols + col
+                guard idx < count else { break }
+                let s = subviews[idx].sizeThatFits(ProposedViewSize(width: colW, height: nil))
+                rowH = max(rowH, s.height)
+            }
+            totalHeight += rowH + (row > 0 ? spacing : 0)
+        }
+        return CGSize(width: totalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let count = subviews.count
+        guard count > 0 else { return }
+        let cols = Self.columns(
+            for: bounds.width,
+            itemCount: count,
+            minColumnWidth: minColumnWidth,
+            maxColumns: maxColumns,
+            spacing: spacing
+        )
+        let colW = max(1, (bounds.width - CGFloat(cols - 1) * spacing) / CGFloat(cols))
+        let rows = (count + cols - 1) / cols
+        var y = bounds.minY
+        for row in 0..<rows {
+            var rowH: CGFloat = 0
+            for col in 0..<cols {
+                let idx = row * cols + col
+                guard idx < count else { break }
+                rowH = max(rowH, subviews[idx].sizeThatFits(ProposedViewSize(width: colW, height: nil)).height)
+            }
+            for col in 0..<cols {
+                let idx = row * cols + col
+                guard idx < count else { break }
+                let x = bounds.minX + CGFloat(col) * (colW + spacing)
+                subviews[idx].place(
+                    at: CGPoint(x: x, y: y),
+                    proposal: ProposedViewSize(width: colW, height: rowH)
+                )
             }
             y += rowH + spacing
         }

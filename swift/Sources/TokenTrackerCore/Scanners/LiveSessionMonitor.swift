@@ -224,6 +224,49 @@ public enum LiveSessionProbe {
 
     // -------------------------------------------------------- Claude Code ----
 
+    /// 实时回退标题过滤：仅在 LiveSessionMonitor 内部跳过中继/唤醒/IDE 包装前缀，不影响历史扫描器与差分基线。
+    private static let liveIgnoredUserPrefixes = [
+        "<relay",
+        "<wake",
+        "<ide_",
+    ]
+
+    private static func liveFallbackUserText(_ obj: [String: Any]) -> String {
+        let text = userText(obj)
+        guard !text.isEmpty else { return "" }
+        let lowered = text.lowercased()
+        if liveIgnoredUserPrefixes.contains(where: { lowered.hasPrefix($0) }) {
+            return ""
+        }
+        return text
+    }
+
+    /// Claude Code 显式标题记录优先级：`custom-title` > `ai-title` > `summary` > `agent-name`。
+    private static func claudeRecordTitle(_ obj: [String: Any]) -> (priority: Int, title: String)? {
+        guard let kind = obj["type"] as? String else { return nil }
+        let raw: String?
+        let priority: Int
+        switch kind {
+        case "custom-title":
+            raw = obj["customTitle"] as? String
+            priority = 4
+        case "ai-title":
+            raw = obj["aiTitle"] as? String
+            priority = 3
+        case "summary":
+            raw = obj["summary"] as? String
+            priority = 2
+        case "agent-name":
+            raw = obj["agentName"] as? String
+            priority = 1
+        default:
+            return nil
+        }
+        guard let raw else { return nil }
+        let cleaned = cleanSessionTitle(raw)
+        return cleaned.isEmpty ? nil : (priority, cleaned)
+    }
+
     private static func probeClaude(root: String, nowMs: Int64,
                                     maxAgeMs: Int64, recentAgeMs: Int64) -> [LiveSessionSnapshot] {
         let files = recentFiles(under: root, suffix: ".jsonl", nowMs: nowMs, maxAgeMs: maxAgeMs)
@@ -234,17 +277,22 @@ public enum LiveSessionProbe {
             let tail = readTailObjects(path)
             guard !tail.isEmpty else { continue }
 
-            var title = ""
+            var explicitTitle = ""
+            var explicitTitlePriority = 0
+            var fallbackTitle = ""
             var project = ""
             for obj in head {
-                if title.isEmpty {
-                    let t = userText(obj)
-                    if !t.isEmpty { title = t }
+                if let candidate = claudeRecordTitle(obj), candidate.priority >= explicitTitlePriority {
+                    explicitTitlePriority = candidate.priority
+                    explicitTitle = candidate.title
+                }
+                if fallbackTitle.isEmpty {
+                    let t = liveFallbackUserText(obj)
+                    if !t.isEmpty { fallbackTitle = t }
                 }
                 if project.isEmpty, let cwd = obj["cwd"] as? String, !cwd.isEmpty {
                     project = shortProjectName(cwd)
                 }
-                if !title.isEmpty && !project.isEmpty { break }
             }
 
             var model = ""
@@ -274,8 +322,9 @@ public enum LiveSessionProbe {
                 if project.isEmpty, let cwd = obj["cwd"] as? String, !cwd.isEmpty {
                     project = shortProjectName(cwd)
                 }
-                if kind == "custom-title", let ct = obj["customTitle"] as? String, !ct.isEmpty {
-                    title = cleanSessionTitle(ct)
+                if let candidate = claudeRecordTitle(obj), candidate.priority >= explicitTitlePriority {
+                    explicitTitlePriority = candidate.priority
+                    explicitTitle = candidate.title
                 }
                 if kind == "api-request" {
                     if ts > 0 {
@@ -292,9 +341,9 @@ public enum LiveSessionProbe {
                     lastApiReqTs = nil
                     pendingToolName = nil
                     activePhase = .waitingFirstToken
-                    if title.isEmpty {
-                        let t = userText(obj)
-                        if !t.isEmpty { title = t }
+                    if fallbackTitle.isEmpty {
+                        let t = liveFallbackUserText(obj)
+                        if !t.isEmpty { fallbackTitle = t }
                     }
                 } else if kind == "assistant" {
                     let msg = obj["message"] as? [String: Any] ?? [:]
@@ -399,7 +448,8 @@ public enum LiveSessionProbe {
 
             let avgSpeed: Double? = timedDur > 0 ? Double(timedOut) * 1000.0 / Double(timedDur) : nil
             let avgTtft: Double? = ttftCount > 0 ? Double(ttftSum) / Double(ttftCount) : nil
-            let effectiveTitle = title.isEmpty ? (project.isEmpty ? sessionID : project) : title
+            let resolvedTitle = explicitTitle.isEmpty ? fallbackTitle : explicitTitle
+            let effectiveTitle = resolvedTitle.isEmpty ? (project.isEmpty ? sessionID : project) : resolvedTitle
 
             out.append(LiveSessionSnapshot(
                 tool: "claude", sessionID: sessionID, title: effectiveTitle, project: project,
@@ -432,11 +482,120 @@ public enum LiveSessionProbe {
         return itemType
     }
 
+    private static func latestCodexStateDB(in codexHome: String) -> String? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: codexHome) else {
+            return nil
+        }
+        var best: (version: Int, path: String)?
+        for name in entries {
+            guard name.hasPrefix("state_"), name.hasSuffix(".sqlite") else { continue }
+            let mid = name.dropFirst("state_".count).dropLast(".sqlite".count)
+            guard let ver = Int(mid) else { continue }
+            let full = (codexHome as NSString).appendingPathComponent(name)
+            if best == nil || ver > best!.version {
+                best = (ver, full)
+            }
+        }
+        if let best { return best.path }
+        let fallback = (codexHome as NSString).appendingPathComponent("state.sqlite")
+        return FileManager.default.fileExists(atPath: fallback) ? fallback : nil
+    }
+
+    /// 轻量只读 Codex 原始对话标题（仅驻留内存供实时读取 UI 使用）：
+    /// 优先级 `threads.name` > `session_index.jsonl` `thread_name` > 清洗后的 `threads.title` > `threads.agent_nickname`。
+    private static func loadCodexTitles(codexHome: String, sessionIDs: Set<String>) -> [String: String] {
+        guard !sessionIDs.isEmpty else { return [:] }
+        struct DBThreadTitles {
+            var name: String
+            var title: String
+            var nickname: String
+        }
+        var dbEntries: [String: DBThreadTitles] = [:]
+        if let dbPath = latestCodexStateDB(in: codexHome),
+           let conn = try? sqliteRO(dbPath),
+           let colRows = try? conn.query("PRAGMA table_info(threads)") {
+            let available = Set(colRows.map { $0.string("name") })
+            if available.contains("id") {
+                let nameExpr = available.contains("name") ? "name" : "'' AS name"
+                let titleExpr = available.contains("title") ? "title" : "'' AS title"
+                let nickExpr = available.contains("agent_nickname") ? "agent_nickname" : "'' AS agent_nickname"
+                let orderedIDs = Array(sessionIDs).sorted()
+                let placeholders = Array(repeating: "?", count: orderedIDs.count).joined(separator: ",")
+                let sql = "SELECT id, \(nameExpr), \(titleExpr), \(nickExpr) FROM threads WHERE id IN (\(placeholders))"
+                let args: [Any?] = orderedIDs.map { $0 }
+                if let rows = try? conn.query(sql, args) {
+                    for row in rows {
+                        let id = row.string("id")
+                        guard !id.isEmpty else { continue }
+                        dbEntries[id] = DBThreadTitles(
+                            name: cleanSessionTitle(row.string("name")),
+                            title: sessionTitle(fromUserText: row.string("title")) ?? "",
+                            nickname: cleanSessionTitle(row.string("agent_nickname"))
+                        )
+                    }
+                }
+            }
+        }
+
+        // 若存在尚未命中 threads.name 的会话，再读 session_index.jsonl 作为回退
+        let needsIndex = sessionIDs.contains { (dbEntries[$0]?.name ?? "").isEmpty }
+        var indexNames: [String: String] = [:]
+        if needsIndex {
+            let indexPath = (codexHome as NSString).appendingPathComponent("session_index.jsonl")
+            if let reader = ByteLineReader(path: indexPath, offset: 0) {
+                while let (_, rawLine, _) = reader.readLine() {
+                    let payload = rawLine.last == 0x0A ? Data(rawLine.dropLast()) : rawLine
+                    guard let obj = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+                          let id = obj["id"] as? String, sessionIDs.contains(id),
+                          let rawName = obj["thread_name"] as? String else { continue }
+                    let cleaned = cleanSessionTitle(rawName)
+                    if !cleaned.isEmpty {
+                        indexNames[id] = cleaned
+                    }
+                }
+            }
+        }
+
+        var out: [String: String] = [:]
+        for sid in sessionIDs {
+            let db = dbEntries[sid]
+            if let name = db?.name, !name.isEmpty {
+                out[sid] = name
+            } else if let idxName = indexNames[sid], !idxName.isEmpty {
+                out[sid] = idxName
+            } else if let title = db?.title, !title.isEmpty {
+                out[sid] = title
+            } else if let nick = db?.nickname, !nick.isEmpty {
+                out[sid] = nick
+            }
+        }
+        return out
+    }
+
     private static func probeCodex(sessionsDir: String, nowMs: Int64,
                                    maxAgeMs: Int64, recentAgeMs: Int64) -> [LiveSessionSnapshot] {
         let files = recentFiles(under: sessionsDir, suffix: ".jsonl", nowMs: nowMs, maxAgeMs: maxAgeMs)
+        guard !files.isEmpty else { return [] }
 
-        var out: [LiveSessionSnapshot] = []
+        struct PendingCodexSnapshot {
+            var sid: String
+            var fallbackTitle: String
+            var project: String
+            var model: String
+            var phase: LiveSessionPhase
+            var stepStartedAtMs: Int64?
+            var lastActivityAtMs: Int64
+            var recentTokens: Int64
+            var recentOutputTokens: Int64
+            var lastSpeedTokPerSec: Double?
+            var lastTtftMs: Double?
+            var avgSpeedTokPerSec: Double?
+            var avgTtftMs: Double?
+            var timedSamples: Int
+            var ttftSamples: Int
+        }
+
+        var pending: [PendingCodexSnapshot] = []
         for (path, mtimeMs) in files {
             let head = readHeadObjects(path)
             let tail = readTailObjects(path)
@@ -703,11 +862,9 @@ public enum LiveSessionProbe {
 
             let avgSpeed: Double? = timedDur > 0 ? Double(timedOut) * 1000.0 / Double(timedDur) : nil
             let avgTtft: Double? = ttftCount > 0 ? Double(ttftSum) / Double(ttftCount) : nil
-            let effectiveTitle = title.isEmpty ? (project.isEmpty ? sid : project) : title
 
-            out.append(LiveSessionSnapshot(
-                tool: "codex", sessionID: sid, title: effectiveTitle, project: project,
-                model: model, phase: phase,
+            pending.append(PendingCodexSnapshot(
+                sid: sid, fallbackTitle: title, project: project, model: model, phase: phase,
                 stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalSessionTokens, recentOutputTokens: lastOut,
@@ -715,10 +872,34 @@ public enum LiveSessionProbe {
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: avgTtft,
                 timedSamples: timedCount, ttftSamples: ttftCount))
         }
-        return out
+        guard !pending.isEmpty else { return [] }
+
+        let codexHome = (expandPath(sessionsDir) as NSString).deletingLastPathComponent
+        let codexTitles = loadCodexTitles(codexHome: codexHome, sessionIDs: Set(pending.map(\.sid)))
+
+        return pending.map { item in
+            let resolvedTitle = codexTitles[item.sid] ?? item.fallbackTitle
+            let effectiveTitle = resolvedTitle.isEmpty
+                ? (item.project.isEmpty ? item.sid : item.project)
+                : resolvedTitle
+            return LiveSessionSnapshot(
+                tool: "codex", sessionID: item.sid, title: effectiveTitle, project: item.project,
+                model: item.model, phase: item.phase,
+                stepStartedAtMs: item.stepStartedAtMs,
+                lastActivityAtMs: item.lastActivityAtMs,
+                recentTokens: item.recentTokens, recentOutputTokens: item.recentOutputTokens,
+                lastSpeedTokPerSec: item.lastSpeedTokPerSec, lastTtftMs: item.lastTtftMs,
+                avgSpeedTokPerSec: item.avgSpeedTokPerSec, avgTtftMs: item.avgTtftMs,
+                timedSamples: item.timedSamples, ttftSamples: item.ttftSamples)
+        }
     }
 
     // -------------------------------------------------------- Antigravity ----
+
+    /// 结束当前轮并使会话进入休眠等待的工具名（例如 Swarm worker 的 `swarm_wait`）。
+    private static let antigravityParkingTools: Set<String> = [
+        "swarm_wait",
+    ]
 
     private static func antigravityConversationMtimeMs(brainRoot: String, sessionID: String) -> Int64 {
         let parent = (brainRoot as NSString).deletingLastPathComponent
@@ -726,7 +907,8 @@ public enum LiveSessionProbe {
         let wal = (convs as NSString).appendingPathComponent("\(sessionID).db-wal")
         let db = (convs as NSString).appendingPathComponent("\(sessionID).db")
         var best: Int64 = 0
-        if let sk = StatKey(path: wal) { best = max(best, sk.m / 1_000_000) }
+        // SQLite WAL 模式只读打开历史会话时会触碰 0 字节 .db-wal；仅当存在未刷盘页 (s > 0) 才视作实时写入。
+        if let sk = StatKey(path: wal), sk.s > 0 { best = max(best, sk.m / 1_000_000) }
         if let sk = StatKey(path: db) { best = max(best, sk.m / 1_000_000) }
         return best
     }
@@ -737,6 +919,7 @@ public enum LiveSessionProbe {
         let fm = FileManager.default
         let effectiveRoots = roots
         let cutoffMs = nowMs - maxAgeMs
+        let recentCutoffMs = nowMs - recentAgeMs
         let runningMaxAgeMs = max(maxAgeMs, UsageTiming.maxDurationMs)
         let runningCutoffMs = nowMs - runningMaxAgeMs
         let liveStatuses = AntigravityWorkspaceMap.loadLiveStatuses(brainRoots: effectiveRoots)
@@ -760,12 +943,21 @@ public enum LiveSessionProbe {
                     .appendingPathComponent(".system_generated/logs/transcript.jsonl"))
                 guard let sk = StatKey(path: transcript) else { continue }
                 let transcriptMtimeMs = sk.m / 1_000_000
-                let walMtimeMs = antigravityConversationMtimeMs(brainRoot: expanded, sessionID: entry)
                 let liveStatus = liveStatuses[entry]
-                let effectiveMtimeMs = max(transcriptMtimeMs, walMtimeMs, liveStatus?.lastModifiedMs ?? 0)
-                let dbRunning = liveStatus?.isRunning == true
+                let dbRunning = liveStatus?.isExplicitlyRunning == true
+                let dbIdle = liveStatus?.isExplicitlyIdle == true
+                let validSummaryMs = (liveStatus?.lastModifiedMs ?? 0) > 0 ? (liveStatus?.lastModifiedMs ?? 0) : 0
+                // 对已明确 IDLE 或 killed 的会话，禁止用 .db / .db-wal mtime 将其从历史中复活。
+                let walMtimeMs: Int64 = dbIdle
+                    ? 0
+                    : antigravityConversationMtimeMs(brainRoot: expanded, sessionID: entry)
+                let effectiveMtimeMs: Int64 = dbIdle
+                    ? transcriptMtimeMs
+                    : max(transcriptMtimeMs, walMtimeMs, validSummaryMs)
                 if dbRunning {
                     guard effectiveMtimeMs >= runningCutoffMs else { continue }
+                } else if dbIdle {
+                    guard transcriptMtimeMs >= recentCutoffMs else { continue }
                 } else {
                     guard effectiveMtimeMs >= cutoffMs else { continue }
                 }
@@ -783,8 +975,8 @@ public enum LiveSessionProbe {
         }
         guard !candidates.isEmpty else { return [] }
         candidates.sort { lhs, rhs in
-            let lRun = lhs.liveStatus?.isRunning == true
-            let rRun = rhs.liveStatus?.isRunning == true
+            let lRun = lhs.liveStatus?.isExplicitlyRunning == true
+            let rRun = rhs.liveStatus?.isExplicitlyRunning == true
             if lRun != rRun { return lRun }
             return lhs.effectiveMtimeMs > rhs.effectiveMtimeMs
         }
@@ -798,10 +990,12 @@ public enum LiveSessionProbe {
             guard !tail.isEmpty else { continue }
 
             let project = shortProjectName(workspaceMap[item.sessionID] ?? "")
-            var title = ""
-            for obj in head {
-                let t = userText(obj)
-                if !t.isEmpty { title = t; break }
+            var title = AntigravityWorkspaceMap.resolveDisplayTitle(for: item.sessionID, in: liveStatuses)
+            if title.isEmpty {
+                for obj in head {
+                    let t = userText(obj)
+                    if !t.isEmpty { title = t; break }
+                }
             }
 
             var model = ""
@@ -814,6 +1008,7 @@ public enum LiveSessionProbe {
             var pendingTools: [String] = []
             var runningTools: [(stepID: String, name: String)] = []
             var lastToolName = ""
+            var turnEndedByParkingTool = false
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
             var lastSpeed: Double?
 
@@ -826,6 +1021,7 @@ public enum LiveSessionProbe {
                     pendingPlanner = nil
                     pendingTools.removeAll()
                     runningTools.removeAll()
+                    turnEndedByParkingTool = false
                     phase = .waitingFirstToken
                     stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                     if title.isEmpty {
@@ -836,6 +1032,7 @@ public enum LiveSessionProbe {
                     pendingPlanner = nil
                     pendingTools.removeAll()
                     runningTools.removeAll()
+                    turnEndedByParkingTool = false
                     phase = .waitingFirstToken
                     stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                 } else if kind == "CHECKPOINT" {
@@ -854,12 +1051,14 @@ public enum LiveSessionProbe {
                     pendingPlanner = nil
                     pendingTools.removeAll()
                     runningTools.removeAll()
+                    turnEndedByParkingTool = false
                     phase = .recentlyActive
                     stepStartTs = nil
                 } else if kind == "PLANNER_RESPONSE" {
                     pendingPlanner = nil
                     pendingTools.removeAll()
                     runningTools.removeAll()
+                    turnEndedByParkingTool = false
                     let m = jsonOrString(obj["model"], obj["model_name"])
                     if !m.isEmpty { model = m }
                     let usage = (obj["usage"] as? [String: Any]) ?? obj
@@ -932,10 +1131,17 @@ public enum LiveSessionProbe {
                             finishedTool = lastToolName
                         }
                         if !finishedTool.isEmpty { lastToolName = finishedTool }
+                        if antigravityParkingTools.contains(finishedTool) {
+                            turnEndedByParkingTool = true
+                        }
                         if let nextTool = pendingTools.first ?? runningTools.first?.name {
                             // 并行工具调用仍有未完成或仍在执行中的工具：保持 runningTool
                             phase = .runningTool(nextTool)
                             if stepStartTs == nil { stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs }
+                        } else if turnEndedByParkingTool {
+                            // 本轮以 swarm_wait 等休眠/结束工具收尾：进入刚完成态而非等待首帧
+                            phase = .recentlyActive
+                            stepStartTs = nil
                         } else {
                             // 所有本轮工具均已结束，等待下一轮模型响应
                             phase = .waitingFirstToken
@@ -945,13 +1151,19 @@ public enum LiveSessionProbe {
                 }
             }
 
-            let dbRunning = item.liveStatus?.isRunning == true
+            let dbRunning = item.liveStatus?.isExplicitlyRunning == true
+            let dbIdle = item.liveStatus?.isExplicitlyIdle == true
             if dbRunning {
                 lastEventTs = max(lastEventTs, item.effectiveMtimeMs)
                 if !phase.isInProgress {
                     phase = .waitingFirstToken
                     stepStartTs = stepStartTs ?? lastEventTs
                 }
+            } else if dbIdle {
+                // DB 明确报告 CASCADE_RUN_STATUS_IDLE 或 killed：收敛为 recentlyActive，并以 transcript 真实修改时间为准
+                phase = .recentlyActive
+                stepStartTs = nil
+                lastEventTs = item.transcriptMtimeMs
             }
 
             let ageMs = nowMs - lastEventTs
@@ -991,15 +1203,20 @@ public enum LiveSessionProbe {
                 guard !tail.isEmpty else { continue }
                 var sid = ""
                 var project = ""
-                var title = ""
+                var explicitTitle = ""
+                var fallbackTitle = ""
                 for obj in head {
-                    if obj["type"] as? String == "session" {
+                    let kind = obj["type"] as? String ?? ""
+                    if kind == "session" {
                         sid = obj["id"] as? String ?? ""
                         project = shortProjectName(obj["cwd"] as? String ?? "")
+                    } else if kind == "session_info", let rawName = obj["name"] as? String {
+                        let cleaned = cleanSessionTitle(rawName)
+                        if !cleaned.isEmpty { explicitTitle = cleaned }
                     }
-                    if title.isEmpty {
+                    if fallbackTitle.isEmpty {
                         let t = userText(obj)
-                        if !t.isEmpty { title = t }
+                        if !t.isEmpty { fallbackTitle = t }
                     }
                 }
                 if sid.isEmpty {
@@ -1017,12 +1234,22 @@ public enum LiveSessionProbe {
                 for obj in tail {
                     let ts = parseAnyTS(obj["timestamp"])
                     if ts > 0 { lastEventTs = max(lastEventTs, ts) }
-                    guard obj["type"] as? String == "message",
+                    let kind = obj["type"] as? String ?? ""
+                    if kind == "session_info", let rawName = obj["name"] as? String {
+                        let cleaned = cleanSessionTitle(rawName)
+                        if !cleaned.isEmpty { explicitTitle = cleaned }
+                        continue
+                    }
+                    guard kind == "message",
                           let msg = obj["message"] as? [String: Any] else { continue }
                     let role = msg["role"] as? String ?? ""
                     if role == "user" || role == "toolResult" {
                         phase = .waitingFirstToken
                         stepStartTs = ts > 0 ? ts : mtimeMs
+                        if role == "user", fallbackTitle.isEmpty {
+                            let t = userText(obj)
+                            if !t.isEmpty { fallbackTitle = t }
+                        }
                     } else if role == "assistant" {
                         let m = jsonOrString(msg["model"], obj["modelId"])
                         if !m.isEmpty { model = m }
@@ -1057,9 +1284,10 @@ public enum LiveSessionProbe {
                 if !phase.isInProgress && ageMs > recentAgeMs { continue }
                 if phase.isInProgress && ageMs > maxAgeMs { continue }
                 let avgSpeed: Double? = timedDur > 0 ? Double(timedOut) * 1000.0 / Double(timedDur) : nil
+                let resolvedTitle = explicitTitle.isEmpty ? fallbackTitle : explicitTitle
                 out.append(LiveSessionSnapshot(
                     tool: "pi", sessionID: sid,
-                    title: title.isEmpty ? (project.isEmpty ? sid : project) : title,
+                    title: resolvedTitle.isEmpty ? (project.isEmpty ? sid : project) : resolvedTitle,
                     project: project, model: model, phase: phase,
                     stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                     lastActivityAtMs: lastEventTs,

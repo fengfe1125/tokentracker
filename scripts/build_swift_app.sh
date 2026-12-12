@@ -30,18 +30,35 @@ VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' \
 [ -n "$VERSION" ] || { echo "!! 解析不到 TokenTrackerCore.version" >&2; exit 1; }
 echo "==> 版本 $VERSION"
 
-SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
-LINKER_ARGS=()
-if [ -n "$SDK_VER" ]; then
-  # SwiftPM 默认把 LC_BUILD_VERSION 的 sdk 压成 deployment target（14.0），
-  # 在 macOS 26+ 会回退到旧窗口外观；显式写入当前 SDK 版本以启用原生液态玻璃红绿灯与圆角，
-  # 同时保留 14.0 最低系统兼容。
-  LINKER_ARGS=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VER")
+SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+if [ -z "$SDK_VER" ]; then
+  SDK_PATH="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$SDK_PATH" ] && [ -f "$SDK_PATH/SDKSettings.plist" ]; then
+    SDK_VER="$(plutil -extract Version raw "$SDK_PATH/SDKSettings.plist" 2>/dev/null || true)"
+  fi
 fi
+[ -n "$SDK_VER" ] || { echo "!! 解析不到 macOS SDK 版本" >&2; exit 1; }
 
-echo "==> swift build -c release (sdk ${SDK_VER:-default})"
-swift build -c release --package-path "$PKG" ${LINKER_ARGS[@]+"${LINKER_ARGS[@]}"}
+# SwiftPM 默认把 LC_BUILD_VERSION 的 sdk 压成 deployment target（14.0），
+# 在 macOS 26+ 会回退到旧窗口外观；显式写入当前 SDK 版本以启用原生液态玻璃红绿灯与圆角，
+# 同时保留 14.0 最低系统兼容。
+LINKER_ARGS=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VER")
+
+echo "==> swift build -c release (sdk $SDK_VER)"
+swift build -c release --package-path "$PKG" "${LINKER_ARGS[@]}"
 BIN="$PKG/.build/release/TokenTrackerApp"
+
+EXPECTED_SDK="$SDK_VER"
+[[ "$EXPECTED_SDK" == *.* ]] || EXPECTED_SDK="${EXPECTED_SDK}.0"
+BUILT_SDK="$(otool -l "$BIN" | awk '
+  $1 == "cmd" && $2 == "LC_BUILD_VERSION" { in_bv = 1; next }
+  in_bv && $1 == "cmd" { in_bv = 0 }
+  in_bv && $1 == "sdk" { print $2; exit }
+')"
+if [ "$BUILT_SDK" != "$EXPECTED_SDK" ]; then
+  echo "!! $BIN 的 LC_BUILD_VERSION sdk 为 '${BUILT_SDK:-unknown}'，期望 '$EXPECTED_SDK'" >&2
+  exit 1
+fi
 
 echo "==> 组装 $APP"
 rm -rf "$APP"

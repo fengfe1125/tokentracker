@@ -37,6 +37,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             // 标题栏透明、不画分隔线：工具栏、页面栏和内容是同一块背景
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
+            window.backgroundColor = .windowCanvas
             window.isReleasedWhenClosed = false     // 关闭只隐藏
             window.isRestorable = false             // 启动显示由 AppLaunchPolicy 管理
             window.delegate = self
