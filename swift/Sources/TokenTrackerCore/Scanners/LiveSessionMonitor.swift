@@ -75,11 +75,14 @@ public enum LiveSessionProbe {
     private static let headMaxLines: Int = 32
     private static let headMaxBytes: Int64 = 512 * 1024
 
-    /// 返回适合交由 FSEvents 监听的实时日志目录列表（去重且自动兼容 CODEX_HOME 与 antigravity* 目录）。
+    /// 返回适合交由 FSEvents 监听的实时日志目录列表（复用 ScanRoots 的 CODEX_HOME 与 antigravity* 动态目录解析）。
     public static func watchedDirectories(roots: ScanRoots) -> [String] {
-        var dirs: [String] = [roots.claude]
-        dirs.append(contentsOf: effectiveCodexSessionsDirs(roots.codexSessions))
-        let agRoots = effectiveAntigravityRoots(roots.antigravityRoots)
+        var dirs: [String] = [
+            roots.claude,
+            roots.codexSessions,
+            roots.codexArchivedSessions,
+        ]
+        let agRoots = effectiveAntigravityRoots(roots)
         dirs.append(contentsOf: agRoots)
         // 同时监听 Antigravity 同级 conversations 目录（含 .db-wal 实时写入）
         for root in agRoots {
@@ -104,7 +107,7 @@ public enum LiveSessionProbe {
                                            maxAgeMs: maxAgeMs, recentAgeMs: recentAgeMs))
         out.append(contentsOf: probeCodex(sessionsDir: roots.codexSessions, nowMs: nowMs,
                                           maxAgeMs: maxAgeMs, recentAgeMs: recentAgeMs))
-        out.append(contentsOf: probeAntigravity(roots: roots.antigravityRoots,
+        out.append(contentsOf: probeAntigravity(roots: effectiveAntigravityRoots(roots),
                                                 workspaceMapPath: roots.antigravityWorkspaceMap,
                                                 nowMs: nowMs,
                                                 maxAgeMs: maxAgeMs, recentAgeMs: recentAgeMs))
@@ -120,48 +123,11 @@ public enum LiveSessionProbe {
 
     // -------------------------------------------------------- 路径解析 ----
 
-    /// 若使用默认 `~/.codex/sessions` 且环境设置了 `CODEX_HOME`，补充监听 `$CODEX_HOME/sessions`。
-    static func effectiveCodexSessionsDirs(_ sessionsDir: String,
-                                           environment: [String: String] = ProcessInfo.processInfo.environment,
-                                           home: String = NSHomeDirectory()) -> [String] {
-        let primary = expandPath(sessionsDir)
-        var candidates = [primary]
-        let defaultDir = expandPath("\(home)/.codex/sessions")
-        if primary == defaultDir,
-           let codexHome = environment["CODEX_HOME"], !codexHome.isEmpty {
-            let envSessions = (expandPath(codexHome) as NSString).appendingPathComponent("sessions")
-            candidates.append(envSessions)
-        }
+    /// 委托给 `ScanRoots.resolvedAntigravityRoots()` 动态解析 `~/.gemini/antigravity*/brain` 与 T3 Code 目录，并按真实路径去重。
+    static func effectiveAntigravityRoots(_ roots: ScanRoots) -> [String] {
         var seen = Set<String>()
-        return candidates.filter { path in
-            let key = realPath(path)
-            return seen.insert(key).inserted
-        }
-    }
-
-    /// 若使用默认 Antigravity 根目录，动态合并本机存在的 `~/.gemini/antigravity*/brain`。
-    static func effectiveAntigravityRoots(_ roots: [String],
-                                          home: String = NSHomeDirectory()) -> [String] {
-        var candidates = roots.map(expandPath)
-        let defaultRoot = expandPath("\(home)/.gemini/antigravity/brain")
-        if candidates.contains(defaultRoot) {
-            let geminiDir = expandPath("\(home)/.gemini")
-            let fm = FileManager.default
-            if let entries = try? fm.contentsOfDirectory(atPath: geminiDir) {
-                for entry in entries.sorted() where entry.hasPrefix("antigravity") {
-                    let brain = ((geminiDir as NSString).appendingPathComponent(entry) as NSString)
-                        .appendingPathComponent("brain")
-                    var isDir: ObjCBool = false
-                    if fm.fileExists(atPath: brain, isDirectory: &isDir), isDir.boolValue {
-                        candidates.append(brain)
-                    }
-                }
-            }
-        }
-        var seen = Set<String>()
-        return candidates.filter { path in
-            let key = realPath(path)
-            return seen.insert(key).inserted
+        return roots.resolvedAntigravityRoots().map(expandPath).filter { path in
+            seen.insert(realPath(path)).inserted
         }
     }
 
@@ -468,19 +434,7 @@ public enum LiveSessionProbe {
 
     private static func probeCodex(sessionsDir: String, nowMs: Int64,
                                    maxAgeMs: Int64, recentAgeMs: Int64) -> [LiveSessionSnapshot] {
-        let dirs = effectiveCodexSessionsDirs(sessionsDir)
-        var candidates: [(path: String, mtimeMs: Int64)] = []
-        var seenPaths = Set<String>()
-        for dir in dirs {
-            for item in recentFiles(under: dir, suffix: ".jsonl", nowMs: nowMs, maxAgeMs: maxAgeMs) {
-                let resolved = realPath(item.path)
-                if seenPaths.insert(resolved).inserted {
-                    candidates.append(item)
-                }
-            }
-        }
-        candidates.sort { $0.mtimeMs > $1.mtimeMs }
-        let files = Array(candidates.prefix(8))
+        let files = recentFiles(under: sessionsDir, suffix: ".jsonl", nowMs: nowMs, maxAgeMs: maxAgeMs)
 
         var out: [LiveSessionSnapshot] = []
         for (path, mtimeMs) in files {
@@ -781,7 +735,7 @@ public enum LiveSessionProbe {
                                          nowMs: Int64, maxAgeMs: Int64,
                                          recentAgeMs: Int64) -> [LiveSessionSnapshot] {
         let fm = FileManager.default
-        let effectiveRoots = effectiveAntigravityRoots(roots)
+        let effectiveRoots = roots
         let cutoffMs = nowMs - maxAgeMs
         let runningMaxAgeMs = max(maxAgeMs, UsageTiming.maxDurationMs)
         let runningCutoffMs = nowMs - runningMaxAgeMs

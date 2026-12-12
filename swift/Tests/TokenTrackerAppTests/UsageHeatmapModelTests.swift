@@ -153,7 +153,9 @@ final class UsageHeatmapModelTests: XCTestCase {
         let now = Date()
         let today = cal.startOfDay(for: now)
         let prevWeekDay = cal.date(byAdding: .day, value: -8, to: today)!.addingTimeInterval(3600)
-        let lastMonthDay = cal.date(byAdding: .day, value: -1, to: cal.dateInterval(of: .month, for: today)!.start)!.addingTimeInterval(3600)
+        // Use the 1st day of last month so lastMonthDay never overlaps prevWeek (today-13..today-7) on day 1..13 of any month.
+        let thisMonthStart = cal.dateInterval(of: .month, for: today)!.start
+        let lastMonthDay = cal.date(byAdding: .month, value: -1, to: thisMonthStart)!.addingTimeInterval(3600)
         try writer.putEvent(tool: "codex", srcKey: "pw", ts: Int64(prevWeekDay.timeIntervalSince1970 * 1000), input: 42)
         try writer.putEvent(tool: "claude", srcKey: "lm", ts: Int64(lastMonthDay.timeIntervalSince1970 * 1000), input: 100)
 

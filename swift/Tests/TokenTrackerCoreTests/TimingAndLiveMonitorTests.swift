@@ -411,4 +411,29 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         watcher.stop()
         XCTAssertFalse(watcher.isRunning)
     }
+
+    func testWatchedDirectoriesHonorsCodexHomeAndDynamicAntigravityRoots() throws {
+        let tmp = try TempDir()
+        let home = tmp.path("home")
+        let codexHome = tmp.path("custom-codex")
+        let codexSessions = (codexHome as NSString).appendingPathComponent("sessions")
+        let codexArchived = (codexHome as NSString).appendingPathComponent("archived_sessions")
+        let agCliBrain = "\(home)/.gemini/antigravity-cli/brain"
+        let agCliConvs = "\(home)/.gemini/antigravity-cli/conversations"
+        let agCustomBrain = "\(home)/.gemini/antigravity-nightly/brain"
+        let agCustomConvs = "\(home)/.gemini/antigravity-nightly/conversations"
+        for dir in [codexSessions, codexArchived, agCliBrain, agCliConvs, agCustomBrain, agCustomConvs] {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+
+        let roots = ScanRoots(environment: ["CODEX_HOME": codexHome], home: home)
+        let watched = Set(LiveSessionProbe.watchedDirectories(roots: roots).map(realPath))
+
+        XCTAssertTrue(watched.contains(realPath(codexSessions)))
+        XCTAssertTrue(watched.contains(realPath(codexArchived)))
+        XCTAssertTrue(watched.contains(realPath(agCliBrain)))
+        XCTAssertTrue(watched.contains(realPath(agCliConvs)))
+        XCTAssertTrue(watched.contains(realPath(agCustomBrain)))
+        XCTAssertTrue(watched.contains(realPath(agCustomConvs)))
+    }
 }
