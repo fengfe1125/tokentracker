@@ -955,13 +955,15 @@ final class AppState: ObservableObject {
         subscriptionRefreshing = force
         let path = readStore.path
         quotaQueue.async { [weak self] in
+            let local = ClaudeLocalQuota.read()
             service.discover()
-            let initial = service.cards()
+            let initial = ClaudeLocalQuota.adding(local, to: service.cards())
             DispatchQueue.main.async { self?.publishSubscriptions(initial) }
             service.refresh(force: force) { cards in
-                DispatchQueue.main.async { self?.publishSubscriptions(cards) }
+                let combined = ClaudeLocalQuota.adding(local, to: cards)
+                DispatchQueue.main.async { self?.publishSubscriptions(combined) }
             }
-            let final = service.cards()
+            let final = ClaudeLocalQuota.adding(local, to: service.cards())
             if let store = try? UsageStore(path: path) { try? QuotaRefresh.record(store: store, cards: final) }
             DispatchQueue.main.async {
                 guard let self else { return }

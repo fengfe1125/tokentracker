@@ -2,8 +2,7 @@
 //  AccountsView.swift
 //  TokenTrackerApp
 //
-//  账号：左栏选账号，右栏看这个账号的官方配额或余额并管理它（用于菜单栏、重新登录、
-//  移除）；顶部是登录、添加 / 导入 API Key、刷新。Codex 多账号切换在 Codex 账号下方。
+//  账号卡片墙与单账号详情。只读展示 Claude Code 登录账号的本机额度快照。
 //  凭据快照仅存本机 ~/.tokentracker（0600）。
 //
 
@@ -13,51 +12,70 @@ import TokenTrackerCore
 struct AccountsView: View {
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject var state: AppState
+    @State private var showPrivacy = false
     @State private var addingKey = false
     @State private var removing: SubscriptionCard?
 
     private var cards: [SubscriptionCard] { state.subscriptionCards }
     /// 同一账号的多把 API Key（余额完全相同）合并为一行。
     private var groups: [SubscriptionCardGroup] { state.subscriptionGroups }
+    @State private var filter = WallFilter.all
+
     private var selected: SubscriptionCardGroup? {
-        let groups = groups
-        return state.accountFocus.flatMap { focus in groups.first { $0.contains(focus) } } ?? groups.first
+        state.accountFocus.flatMap { focus in groups.first { $0.contains(focus) } }
     }
-    private var needAttention: Int {
-        groups.filter { AccountStatus.needsAttention($0.primary.snapshot.status) }.count
-    }
+
     private var showsCodex: Bool { state.detectInfo["codex"]?.installed == true }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Metrics.gridSpacing) {
-                actionBar
-                if cards.isEmpty {
-                    ContentUnavailableView {
-                        Label(L10n.text("未发现本机订阅账号"), systemImage: "creditcard")
-                    } description: {
-                        Text(L10n.text("登录或添加 API Key 后，这里会显示官方配额与余额。"))
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 220)
-                    .card()
-                } else {
-                    AdaptiveLeadingFixedLayout(
-                        leadingWidth: 280,
-                        minTrailingWidth: 420,
-                        spacing: Metrics.gridSpacing
-                    ) {
-                        accountList
-                        detailColumn
-                    }
-                }
-                if cards.isEmpty && showsCodex { CodexAccountsCard(model: state.codex) }
-                Text(L10n.text("账号由 TokenTracker 自己登录并续期，与其他软件的登录互不影响；凭据保存在 ~/.tokentracker/subscription_accounts.json（仅本人可读）。导入只复制一次 API Key；Antigravity 以只读方式自动读取本机登录态，不修改原工具凭据。"))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 16) {
+            if let notice = state.subscriptionNotice {
+                Text(notice).font(.callout).foregroundStyle(.secondary)
             }
-            .padding(Metrics.pagePadding)
+            if let group = selected {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        AccountDetail(state: state, group: group) { removing = $0 }
+                            .id(group.id).card(padding: 22)
+                        if showsCodex && group.primary.account.provider == .codex {
+                            CodexAccountsCard(model: state.codex).card()
+                        }
+                    }
+                    .frame(maxWidth: 800)
+                    .frame(maxWidth: .infinity)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 14) {
+                        let visible = groups.filter(filter.includes)
+                        if visible.isEmpty {
+                            ContentUnavailableView {
+                                Label(L10n.text(cards.isEmpty ? "未发现本机订阅账号" : "没有匹配的账号"), systemImage: "creditcard")
+                            } description: {
+                                if cards.isEmpty { Text(L10n.text("登录或添加 API Key 后，这里会显示官方配额与余额。")) }
+                            }
+                            .frame(minHeight: 160)
+                        } else {
+                            AdaptiveTileGridLayout(maxColumns: 3, fallbackColumns: 2,
+                                                   minColumnWidth: 278, spacing: 14) {
+                                ForEach(visible) { group in
+                                    AccountTile(group: group) { state.accountFocus = group.id }
+                                }
+                            }
+                        }
+                        if filter == .all {
+                            if showsCodex && !groups.contains(where: { $0.primary.account.provider == .codex }) {
+                                CodexAccountsCard(model: state.codex).card()
+                            }
+                        }
+                    }.padding(.vertical, 4)
+                }
+            }
         }
-        .pageChrome(title: L10n.text("账号"))
+        .padding(.horizontal, Metrics.pagePadding)
+        .padding(.top, 6)
+        .padding(.bottom, Metrics.pagePadding)
+        .pageChrome(title: L10n.text("账号"), leading: { accountFilter }) { accountActions }
         .sheet(isPresented: $addingKey) { AddAPIKeySheet(state: state) }
         .sheet(item: Binding(get: { state.subscriptionLogin },
                              set: { if $0 == nil { state.cancelSubscriptionLogin() } })) { login in
@@ -75,60 +93,216 @@ struct AccountsView: View {
         }
     }
 
-    private var actionBar: some View {
-        HStack(spacing: 8) {
-            Text(needAttention > 0
-                 ? L10n.text("\(groups.count) 个账号 · \(needAttention) 个需要留意")
-                 : L10n.text("\(groups.count) 个账号"))
-                .font(.callout).foregroundStyle(.secondary)
-            if let notice = state.subscriptionNotice {
-                Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+    @ViewBuilder private var accountFilter: some View {
+        if selected != nil {
+            Button { state.accountFocus = nil } label: {
+                Label(L10n.text("我的账号"), systemImage: "chevron.left")
+                    .font(.system(size: PageControl.fontSize, weight: .medium))
+                    .padding(.horizontal, 11)
+                    .frame(height: PageControl.height)
+                    .contentShape(Capsule())
             }
-            Spacer(minLength: 8)
-            if state.subscriptionRefreshing { ProgressView().controlSize(.small) }
-            Button {
-                state.refreshQuotas(force: true)
-            } label: {
-                Label(L10n.text("刷新"), systemImage: "arrow.clockwise")
-            }
-            .disabled(state.subscriptionRefreshing)
-            Button(L10n.text("从本机导入 API Key")) { state.importSubscriptionKeys() }
-            Button(L10n.text("添加 API Key…")) { addingKey = true }
-            SubscriptionLoginMenu(state: state)
-        }
-    }
-
-    // ------------------------------------------------------------ 左栏 ----
-
-    private var accountList: some View {
-        VStack(spacing: 2) {
-            ForEach(groups) { group in
-                Button {
-                    state.accountFocus = group.id
-                } label: {
-                    AccountListRow(group: group, selected: group.id == selected?.id)
+            .buttonStyle(PagePillButtonStyle(activeTint: nil))
+        } else {
+            SegmentedPillPicker(
+                accessibilityTitle: L10n.text("账号"),
+                selection: $filter,
+                options: WallFilter.allCases.map { tab in
+                    SegmentedOption(value: tab, title: tab.title + "  " + String(groups.filter(tab.includes).count))
                 }
-                .buttonStyle(.plain)
+            )
+            Button { showPrivacy.toggle() } label: {
+                Image(systemName: "info.circle").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.text("凭据与隐私"))
+            .popover(isPresented: $showPrivacy) {
+                Text(L10n.text("Claude Code 仅读取与当前账号匹配的额度快照，不读取或续期登录凭据。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。"))
+                    .font(.callout).lineSpacing(4).frame(width: 320).padding()
             }
         }
-        .frame(maxWidth: .infinity)
-        .card(padding: 8)
     }
 
-    // ------------------------------------------------------------ 右栏 ----
-
-    @ViewBuilder
-    private var detailColumn: some View {
-        VStack(spacing: Metrics.gridSpacing) {
-            if let group = selected {
-                AccountDetail(state: state, group: group) { removing = $0 }
-                    .id(group.id)
+    private var accountActions: some View {
+        HStack(spacing: 8) {
+            if state.subscriptionRefreshing { ProgressView().controlSize(.small) }
+            Button { state.refreshQuotas(force: true) } label: {
+                Label(L10n.text("刷新"), systemImage: "arrow.clockwise")
+                    .font(.system(size: PageControl.fontSize, weight: .medium))
+                    .padding(.horizontal, 11)
+                    .frame(height: PageControl.height)
+                    .contentShape(Capsule())
             }
-            if showsCodex && (selected?.primary.account.provider == .codex || selected == nil) {
-                CodexAccountsCard(model: state.codex)
+            .buttonStyle(PagePillButtonStyle(activeTint: nil))
+            .disabled(state.subscriptionRefreshing)
+            if selected == nil {
+                PageMenuPill {
+                    Image(systemName: "plus")
+                    Text(L10n.text("添加账号"))
+                } content: {
+                    SubscriptionLoginMenu(state: state)
+                    Divider()
+                    Button(L10n.text("添加 API Key…")) { addingKey = true }
+                    Button(L10n.text("从本机导入 API Key")) { state.importSubscriptionKeys() }
+                }
             }
         }
-        .frame(maxWidth: .infinity)
+    }
+
+}
+
+enum WallFilter: CaseIterable {
+    case all, connected, attention
+    var title: String {
+        switch self {
+        case .all: L10n.text("全部")
+        case .connected: L10n.text("已连接")
+        case .attention: L10n.text("需留意")
+        }
+    }
+
+    func includes(_ group: SubscriptionCardGroup) -> Bool {
+        let status = group.primary.snapshot.status
+        switch self {
+        case .all: return true
+        case .connected: return status == .current
+        case .attention: return AccountStatus.needsAttention(status) || status == .stale
+        }
+    }
+}
+
+private extension SubscriptionProvider {
+    var tileColor: Color {
+        switch self {
+        case .claude: Color(red: 0.83, green: 0.38, blue: 0.23)
+        case .deepseek, .codex: .blue
+        case .antigravity: .teal
+        case .copilot, .grok: .primary
+        case .zenFree, .go: .secondary
+        case .gemini, .kimi: .purple
+        default: providerColor(self)
+        }
+    }
+}
+
+private struct AccountTile: View {
+    let group: SubscriptionCardGroup
+    let open: () -> Void
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var card: SubscriptionCard { group.primary }
+    private var provider: SubscriptionProvider { card.account.provider }
+    private var tint: Color { provider.tileColor }
+    private var snapshot: SubscriptionSnapshot { card.snapshot }
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 11) {
+                    ProviderMark(provider: provider, size: 40)
+                        .rotationEffect(.degrees(hovered && !reduceMotion ? -6 : 0))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(provider.displayName).font(.system(size: 15, weight: .semibold))
+                        Text(SubscriptionText.account(group)).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 12)
+                summary
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, minHeight: 153, maxHeight: .infinity, alignment: .leading)
+            .background(alignment: .topTrailing) {
+                WaveMark(tint: tint, seed: provider.rawValue.utf8.reduce(0) { $0 + Int($1) })
+                    .frame(width: 150, height: 84)
+                    .offset(x: hovered ? 4 : 14, y: -8)
+            }
+            .background(LinearGradient(colors: [tint.opacity(0.10), .clear], startPoint: .topLeading, endPoint: .bottom))
+            .background(Color.cardSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous)
+                .strokeBorder(tint.opacity(hovered ? 0.38 : 0.07)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .offset(y: hovered && !reduceMotion ? -2 : 0)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: hovered)
+        .onHover { hovered = $0 }
+        .help(QuotaPresentation.accountTooltip(for: group))
+    }
+
+    @ViewBuilder private var summary: some View {
+        let pools = QuotaPresentation.overviewPools(from: snapshot.windows, provider: provider)
+        if card.usesClaudeLocalQuota, let sampled = snapshot.sampledAt {
+            Label(L10n.text(snapshot.status == .stale ? "较早的本机快照" : "本机快照") + " · " + SubscriptionText.time(sampled),
+                  systemImage: "desktopcomputer")
+                .font(.caption).foregroundStyle(snapshot.status == .stale ? Color.orange : .secondary)
+                .padding(.bottom, 6)
+        } else if snapshot.status == .stale {
+            StatusBadge(status: .stale).padding(.bottom, 5)
+        }
+        if AccountStatus.hasData(card), let balance = snapshot.balances.first {
+            BalanceView(balance: balance)
+        } else if AccountStatus.hasData(card), !pools.isEmpty {
+            VStack(spacing: 7) {
+                ForEach(pools) { pool in meter(pool.title, pool.window) }
+            }
+        } else if AccountStatus.hasData(card), !snapshot.windows.isEmpty {
+            let shown = QuotaPresentation.panelWindows(from: snapshot.windows)
+            VStack(spacing: 7) {
+                if shown.isEmpty { Text(L10n.text("额度不可读") + "  —").foregroundStyle(.secondary) }
+                ForEach(shown) { window in meter(SubscriptionText.window(window), window) }
+            }
+        } else {
+            HStack {
+                StatusBadge(status: snapshot.status)
+                Spacer()
+                Label(L10n.text("账号详情"), systemImage: "chevron.right")
+                    .labelStyle(.titleAndIcon).font(.callout).foregroundStyle(Color.brand)
+            }
+        }
+    }
+
+    private func meter(_ label: String, _ window: SubscriptionWindow) -> some View {
+        let percent = window.usedPercent
+        return HStack(spacing: 8) {
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .minimumScaleFactor(0.8).frame(width: 78, alignment: .leading)
+            GeometryReader { g in
+                Capsule().fill(Color.secondary.opacity(0.12))
+                    .overlay(alignment: .leading) {
+                        if let percent {
+                            Capsule().fill(percent >= 90 ? Color.red : tint)
+                                .frame(width: g.size.width * min(1, max(0, percent / 100)))
+                        }
+                    }
+            }.frame(height: 6)
+            Text(percent.map(SubscriptionText.percent) ?? "—")
+                .font(.body.monospacedDigit().weight(.semibold)).frame(width: 44, alignment: .trailing)
+        }.help(SubscriptionText.windowDetail(window))
+    }
+}
+
+private struct WaveMark: View {
+    let tint: Color
+    let seed: Int
+
+    var body: some View {
+        Canvas { context, size in
+            let phase = Double(seed % 9) / 9
+            for i in 0..<18 {
+                let t = Double(i) / 17
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: 12 + t * 64))
+                path.addCurve(to: CGPoint(x: size.width, y: 19 + t * 52),
+                              control1: CGPoint(x: 63, y: 139 - t * 106 - phase * 52),
+                              control2: CGPoint(x: 98 + phase * 20, y: -32 + t * 45 + phase * 34))
+                context.stroke(path, with: .color(tint.opacity(0.25 + t * 0.34)), lineWidth: 0.8)
+            }
+        }
+        .mask(LinearGradient(colors: [.clear, .white.opacity(0.78), .white], startPoint: .leading, endPoint: .trailing))
+        .accessibilityHidden(true)
     }
 }
 
@@ -150,18 +324,19 @@ enum AccountStatus {
     }
 }
 
-/// 账号的 Agent / 供应商图标标。
+/// 账号的 Agent / 供应商图标。
 private struct ProviderMark: View {
     let provider: SubscriptionProvider
     var size: CGFloat = 30
 
     var body: some View {
         ProviderIcon(provider: provider)
-            .foregroundStyle(providerColor(provider))
-            .frame(width: size * 0.56, height: size * 0.56)
+            .foregroundStyle(provider.tileColor)
+            .frame(width: size * 0.70, height: size * 0.70)
             .frame(width: size, height: size)
-            .background(providerColor(provider).opacity(0.16),
+            .background(Color.cardSurface,
                         in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
+            .shadow(color: .black.opacity(0.07), radius: 3, y: 2)
             .accessibilityHidden(true)
     }
 }
@@ -200,43 +375,38 @@ private struct ProviderIcon: View {
     }
 }
 
-/// Claude：8 向星芒。
+/// Claude 的不等长手绘光芒。
 private struct ClaudeGlyph: View {
     var body: some View {
-        Canvas { ctx, size in
-            let c = CGPoint(x: size.width / 2, y: size.height / 2)
-            let r = min(size.width, size.height) * 0.46
-            let stroke = StrokeStyle(lineWidth: max(1.6, size.width * 0.13), lineCap: .round)
-            for i in 0..<4 {
-                let angle = Double(i) * .pi / 4
-                let dx = CGFloat(cos(angle)) * r
-                let dy = CGFloat(sin(angle)) * r
-                var p = Path()
-                p.move(to: CGPoint(x: c.x - dx, y: c.y - dy))
-                p.addLine(to: CGPoint(x: c.x + dx, y: c.y + dy))
-                ctx.stroke(p, with: .foreground, style: stroke)
+        Canvas { context, size in
+            let radius = min(size.width, size.height) * 0.49
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            let lengths: [Double] = [0.97, 0.74, 1, 0.88, 0.98, 0.81, 0.94, 0.89, 1, 0.76, 0.96, 0.86]
+            var rays = Path()
+            for (i, length) in lengths.enumerated() {
+                let a = Double(i) * .pi / 6 - 0.17
+                func point(_ distance: Double, _ offset: Double) -> CGPoint {
+                    CGPoint(x: cos(a + offset) * radius * distance, y: sin(a + offset) * radius * distance)
+                }
+                rays.move(to: .zero)
+                rays.addLine(to: point(0.3, -0.32))
+                rays.addLine(to: point(length, -0.11))
+                rays.addQuadCurve(to: point(length - 0.02, 0.08), control: point(length + 0.06, 0))
+                rays.addLine(to: point(0.30, 0.29))
+                rays.closeSubpath()
             }
+            context.fill(rays, with: .foreground)
         }
     }
 }
 
-/// Codex (OpenAI)：六瓣交织花结。
 private struct CodexGlyph: View {
     var body: some View {
-        Canvas { ctx, size in
-            let c = CGPoint(x: size.width / 2, y: size.height / 2)
-            let r = min(size.width, size.height) * 0.25
-            let offset = min(size.width, size.height) * 0.20
-            let stroke = StrokeStyle(lineWidth: max(1.3, size.width * 0.105), lineCap: .round, lineJoin: .round)
-            for i in 0..<6 {
-                let angle = Double(i) * .pi / 3 - .pi / 2
-                let center = CGPoint(
-                    x: c.x + CGFloat(cos(angle)) * offset,
-                    y: c.y + CGFloat(sin(angle)) * offset
-                )
-                let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-                ctx.stroke(Path(ellipseIn: rect), with: .foreground, style: stroke)
-            }
+        ZStack {
+            Circle()
+            Text(">_")
+                .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                .foregroundStyle(.white)
         }
     }
 }
@@ -409,48 +579,14 @@ private struct ZCodeGlyph: View {
     }
 }
 
-private struct AccountListRow: View {
-    let group: SubscriptionCardGroup
-    let selected: Bool
-    private var card: SubscriptionCard { group.primary }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ProviderMark(provider: card.account.provider)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(card.account.provider.displayName).fontWeight(.semibold).lineLimit(1)
-                Text(SubscriptionText.account(group))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            Spacer(minLength: 6)
-            trailing
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(selected ? Color.brand.opacity(0.12) : .clear,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    @ViewBuilder
-    private var trailing: some View {
-        if AccountStatus.hasData(card), let window = AccountStatus.tightest(card) {
-            Text(SubscriptionText.percent(window.usedPercent ?? 0))
-                .font(.callout.monospacedDigit().weight(.semibold))
-                .foregroundStyle(quotaColor(window.usedPercent))
-        } else if AccountStatus.hasData(card), let balance = card.snapshot.balances.first {
-            Text(SubscriptionText.money(balance.total, currency: balance.currency))
-                .font(.callout.monospacedDigit())
-        } else {
-            StatusBadge(status: card.snapshot.status)
-        }
+private func usageTint(_ used: Double) -> Color {
+    switch MenuBarFmt.quotaUrgency(used) {
+    case "quota_crit", "quota_warn": return quotaColor(used)
+    default: return .brand
     }
 }
 
-/// 右栏：选中账号的额度、信息与操作。
+/// 账号详情：选中账号的额度、信息与操作。
 private struct AccountDetail: View {
     @ObservedObject var state: AppState
     let group: SubscriptionCardGroup
@@ -458,37 +594,45 @@ private struct AccountDetail: View {
 
     private var card: SubscriptionCard { group.primary }
 
+    @State private var showDetails = false
     private var supportsMenuBar: Bool { card.account.provider.menuBarID != nil }
     private var snapshot: SubscriptionSnapshot { card.snapshot }
     private var hasData: Bool { AccountStatus.hasData(card) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 20) {
             header
+            Divider()
             if let message = SubscriptionText.problem(snapshot, autoDiscovered: card.account.isAutoDiscovered) {
-                Text(message)
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .sunkPanel(padding: 10, radius: 10)
+                    .padding(10)
+                    .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+            }
+            if card.usesClaudeLocalQuota {
+                Text(L10n.text("仅读取 Claude Code 保存的订阅额度。刷新会重读本机快照，快照由 Claude Code 更新。"))
+                    .font(.callout).foregroundStyle(.secondary)
             }
             AccountQuotaView(card: card)
             if group.isMerged { keyList }
-            info
+            Divider()
             actions
+            if showDetails { info }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
     }
 
     private var header: some View {
         let plan = snapshot.plan.isEmpty ? card.account.planHint : snapshot.plan
         return HStack(spacing: 12) {
-            ProviderMark(provider: card.account.provider, size: 40)
+            ProviderMark(provider: card.account.provider, size: 44)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(card.account.provider.displayName).font(.title3.weight(.semibold))
-                    if !plan.isEmpty { Text(plan).font(.callout).foregroundStyle(.secondary) }
+                    Text(card.account.provider.displayName).font(.title.weight(.semibold))
+                    if !plan.isEmpty { Text(plan).font(.body).foregroundStyle(.secondary) }
                 }
                 Text(SubscriptionText.account(group))
                     .font(.caption).foregroundStyle(.secondary)
@@ -496,7 +640,17 @@ private struct AccountDetail: View {
                     .textSelection(.enabled)
             }
             Spacer(minLength: 8)
-            StatusBadge(status: snapshot.status)
+            VStack(alignment: .trailing, spacing: 5) {
+                if card.usesClaudeLocalQuota {
+                    Text(L10n.text(snapshot.status == .stale ? "较早的本机快照" : "本机快照")).font(.callout)
+                } else {
+                    StatusBadge(status: snapshot.status)
+                }
+                if let sampled = snapshot.sampledAt, hasData {
+                    Text(L10n.text("上次刷新") + " " + SubscriptionText.time(sampled))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -538,11 +692,8 @@ private struct AccountDetail: View {
                     Text(sources).fixedSize(horizontal: false, vertical: true).gridCellColumns(2)
                 }
             }
-            if let sampled = snapshot.sampledAt, hasData {
-                GridRow {
-                    Text(L10n.text("上次刷新")).foregroundStyle(.secondary)
-                    Text(SubscriptionText.time(sampled) + (snapshot.privateAPI ? " · " + L10n.text("非公开接口") : ""))
-                }
+            if snapshot.privateAPI {
+                GridRow { Text(L10n.text("非公开接口")).gridCellColumns(2) }
             }
             if let login = card.account.savedLogin {
                 GridRow {
@@ -551,21 +702,24 @@ private struct AccountDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if supportsMenuBar {
-                GridRow {
-                    Text(L10n.text("菜单栏")).foregroundStyle(.secondary)
-                    Text(card.account.isActive ? L10n.text("显示中") : L10n.text("未显示"))
-                }
-            }
         }
         .font(.callout)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .sunkPanel()
+        .foregroundStyle(.secondary)
     }
 
     private var actions: some View {
         HStack(spacing: 8) {
-            if snapshot.status == .expired || snapshot.status == .signedOut,
+            if !group.isMerged && !card.account.sources.isEmpty || card.account.savedLogin != nil || snapshot.privateAPI {
+                Button { showDetails.toggle() } label: {
+                    Label(L10n.text("账号详情"), systemImage: showDetails ? "chevron.down" : "chevron.right")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if snapshot.status == .expired || snapshot.status == .signedOut || snapshot.problem == .unauthorized || snapshot.problem == .credentialExpired,
+               !card.account.isAutoDiscovered,
                SubscriptionAuth.loginProviders.contains(card.account.provider),
                SubscriptionAuth.regions(for: card.account.provider).isEmpty {
                 Button(L10n.text("重新登录")) { state.startSubscriptionLogin(card.account.provider) }
@@ -573,141 +727,95 @@ private struct AccountDetail: View {
             }
             if supportsMenuBar {
                 if card.account.isActive {
-                    Pill(text: L10n.text("显示在菜单栏"), tint: .brand)
-                } else {
+                    Label(L10n.text("显示在菜单栏"), systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
+                } else if !card.account.isAutoDiscovered {
                     Button(L10n.text("用于菜单栏")) { state.setSubscriptionMenuBarAccount(card.id) }
                 }
             }
-            Spacer(minLength: 8)
             if card.account.isAutoDiscovered {
-                Pill(text: L10n.text("自动读取本机登录"), tint: .secondary)
+                Pill(text: L10n.text(card.usesClaudeLocalQuota ? "本机只读" : "自动读取本机登录"), tint: .secondary)
             } else if !group.isMerged {
-                Button(L10n.text("移除"), role: .destructive) { remove(card) }
+                Button(role: .destructive) { remove(card) } label: {
+                    Label(L10n.text("移除"), systemImage: "trash").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help(L10n.text("移除这个订阅账号？"))
             }
         }
     }
 }
 
-/// 一个账号的额度区：每个窗口一个圆环块（同名多周期按组归类），余额账号显示金额。
+/// 同一模型池内的额度条共享起点与宽度，便于比较不同周期。
 struct AccountQuotaView: View {
     let card: SubscriptionCard
     private var snapshot: SubscriptionSnapshot { card.snapshot }
-    private var hasData: Bool { AccountStatus.hasData(card) }
 
-    /// 读不到额度时显示「—」，不显示为 0。
     var body: some View {
-        if hasData && !snapshot.balances.isEmpty {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 10)], spacing: 10) {
+        if AccountStatus.hasData(card), !snapshot.balances.isEmpty {
+            AdaptiveTileGridLayout(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 215, spacing: 12) {
                 ForEach(snapshot.balances) { balance in
                     BalanceView(balance: balance)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .sunkPanel(padding: 14)
                 }
             }
-        } else if hasData && !snapshot.windows.isEmpty {
+        } else if AccountStatus.hasData(card), !snapshot.windows.isEmpty {
             if let groups = SubscriptionWindowGroup.groups(from: snapshot.windows) {
-                AdaptiveTileGridLayout(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 270, spacing: 10) {
+                AdaptiveTileGridLayout(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 230, spacing: 28) {
                     ForEach(groups) { group in
-                        QuotaGroupBlock(group: group, dimmed: snapshot.status == .stale)
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text(group.title).font(.headline)
+                            ForEach(group.windows) { window in
+                                quota(window, grouped: true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
                 }
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                VStack(spacing: 23) {
                     ForEach(snapshot.windows) { window in
-                        QuotaRingBlock(percent: window.usedPercent,
-                                       title: SubscriptionText.window(window),
-                                       detail: SubscriptionText.windowDetail(window),
-                                       dimmed: snapshot.status == .stale)
+                        quota(window, grouped: false)
                     }
                 }
             }
         } else {
-            QuotaRingBlock(percent: nil, title: L10n.text("额度不可读"),
-                           detail: L10n.text("缺失的额度不显示为 0"), dimmed: false)
-                .frame(maxWidth: 220)
+            Label(L10n.text("额度不可读") + "  —", systemImage: "gauge.with.dots.needle.bottom.0percent")
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 70)
+                .sunkPanel()
         }
     }
 
-}
-
-/// 同组多周期额度块：组名标题 + 并排圆环（如 Gemini / Claude 的 5 小时与周额度）。
-private struct QuotaGroupBlock: View {
-    let group: SubscriptionWindowGroup
-    let dimmed: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(group.title)
-                .font(.callout.weight(.semibold))
-                .lineLimit(1)
-            AdaptiveTileGridLayout(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 112, spacing: 10) {
-                ForEach(group.windows) { window in
-                    QuotaRingContent(percent: window.usedPercent,
-                                     title: SubscriptionText.windowInGroup(window),
-                                     detail: SubscriptionText.windowDetail(window),
-                                     dimmed: dimmed,
-                                     ringSize: 72,
-                                     titleFont: .subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .sunkPanel(padding: 14)
-    }
-}
-
-/// 一个额度窗口：大圆环 + 名称 + 重置时间。
-private struct QuotaRingBlock: View {
-    let percent: Double?
-    let title: String
-    let detail: String
-    let dimmed: Bool
-
-    var body: some View {
-        QuotaRingContent(percent: percent, title: title, detail: detail, dimmed: dimmed)
-            .frame(maxWidth: .infinity)
-            .sunkPanel(padding: 14)
-    }
-}
-
-private struct QuotaRingContent: View {
-    let percent: Double?
-    let title: String
-    let detail: String
-    let dimmed: Bool
-    var ringSize: CGFloat = 76
-    var titleFont: Font = .callout.weight(.semibold)
-    @State private var shown = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let color = quotaColor(percent)
-        VStack(spacing: 4) {
-            ZStack {
-                Circle().stroke(color.opacity(0.18), lineWidth: 7)
-                if let percent {
-                    Circle()
-                        .trim(from: 0, to: shown ? max(0, min(1, percent / 100)) : 0)
-                        .stroke(color.opacity(dimmed ? 0.5 : 1), style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                }
-                Text(percent.map(SubscriptionText.percent) ?? "—")
-                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+    private func quota(_ window: SubscriptionWindow, grouped: Bool) -> some View {
+        let used = window.usedPercent
+        let detail = SubscriptionText.windowDetail(window)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(grouped ? SubscriptionText.windowInGroup(window) : SubscriptionText.window(window))
+                    .font(.body.weight(.medium))
+                Spacer()
+                Text(L10n.text("已用")).font(.caption).foregroundStyle(.secondary)
+                Text(used.map(SubscriptionText.percent) ?? "—")
+                    .font(.system(size: 19, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(percent == nil ? .secondary : .primary)
             }
-            .frame(width: ringSize, height: ringSize)
-            .padding(.bottom, 4)
-            Text(title).font(titleFont).lineLimit(1).minimumScaleFactor(0.8)
-            Text(detail.isEmpty ? " " : detail)
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
+            if let used {
+                GeometryReader { proxy in
+                    Capsule().fill(.secondary.opacity(0.13))
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(usageTint(used))
+                                .frame(width: proxy.size.width * min(1, max(0, used / 100)))
+                                .opacity(snapshot.status == .stale ? 0.55 : 1)
+                        }
+                }
+                .frame(height: 6)
+            }
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .onAppear {
-            if reduceMotion { shown = true } else { withAnimation(.easeOut(duration: 0.7)) { shown = true } }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 }
@@ -750,7 +858,6 @@ struct CodexAccountsCard: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
     .alert(L10n.text("保存当前登录账号"), isPresented: $showCaptureSheet) {
         TextField(L10n.text("备注名（留空则用邮箱）"), text: $captureName)
         Button(L10n.text("保存")) {
@@ -810,7 +917,7 @@ struct CodexAccountsCard: View {
 
     private func codexAccountSubtitle(_ account: CodexAccount) -> String? {
         var parts: [String] = []
-        if let email = account.email, !email.isEmpty { parts.append(email) }
+        if let email = account.email, !email.isEmpty, email != account.name { parts.append(email) }
         if let plan = account.plan, !plan.isEmpty { parts.append(plan) }
         parts.append("id …\(account.id.suffix(6))")
         return parts.isEmpty ? nil : parts.joined(separator: " · ")

@@ -4,10 +4,16 @@
 `swift/Sources/TokenTrackerApp/Views/SubscriptionCardsView.swift`，设置页账号管理在
 `SubscriptionAccountsView.swift`。
 
-## 账号来源：只用 TokenTracker 自己的账号
+## 账号来源
 
-查询只使用 `~/.tokentracker/subscription_accounts.json`（0600，原子替换）中的账号，
-不读取其他软件的配置或登录态。ad-hoc 签名每次更新都会让钥匙串重新弹窗授权，
+桌面端每分钟及手动刷新时，只读 Claude Code 的 `~/.claude.json`（自定义目录为 `$CLAUDE_CONFIG_DIR/.claude.json`）。
+仅当 `oauthAccount.accountUuid` 与 `cachedUsageUtilization.accountUuid` 一致时显示订阅快照。
+超过 15 分钟标记为较早快照，已过重置时间的窗口和超过 24 小时的快照不显示。
+不读取 Claude Code 钥匙串或凭据文件，不执行 Claude 命令，不发起登录或续期。
+本机快照仅在展示时合并，不加入账号库。TokenTracker 自己登录的账号仍独立查询。
+
+自有账号查询只使用 `~/.tokentracker/subscription_accounts.json`（0600，原子替换）中的账号，
+不复用 Claude Code 的凭据。ad-hoc 签名每次更新都会让钥匙串重新弹窗授权，
 因此与发布 Token 一样使用仅本人可读的文件。
 
 | 方式 | 供应商 |
