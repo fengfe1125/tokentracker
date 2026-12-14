@@ -1,5 +1,6 @@
 {
   "format_version": 4,
+  "codex_v11": {"events": 2, "tokens": 30, "cost": 0.00006},
   "events": [
     {
       "tool": "antigravity",
