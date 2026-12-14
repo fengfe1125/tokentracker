@@ -36,6 +36,15 @@ struct SessionsView: View {
         cachedSortedRows = Self.buildSortedRows(state.sessionRows, order: sortOrder)
     }
 
+    @AppStorage("tt.sessions.removed") private var removedData = Data()
+    @State private var removed = false
+    @State private var pendingRemoval: SessionRowModel?
+    @State private var errorMessage: String?
+    @State private var handoff: AgentHandoff?
+    private var removedIDs: Set<String> {
+        (try? JSONDecoder().decode(Set<String>.self, from: removedData)) ?? []
+    }
+
     private var yi: Bool { state.prefs.unitYi }
 
     private var title: String {
@@ -43,8 +52,8 @@ struct SessionsView: View {
     }
 
     private var subtitle: String {
-        let n = state.sessionRows.count
-        if n >= AppState.sessionLimit { return L10n.text("最近 \(n) 个会话（查询上限）") }
+        let n = sortedRows.count
+        if state.sessionRows.count >= AppState.sessionLimit { return L10n.text("仅显示最近 300 个查询结果中的会话") }
         return state.sessionSearch.isEmpty ? L10n.text("共 \(n) 个会话") : L10n.text("匹配 \(n) 个会话")
     }
 
@@ -56,9 +65,9 @@ struct SessionsView: View {
                 selectedSessionCard(selected)
                     .padding(.horizontal, Metrics.pagePadding)
                     .padding(.vertical, 10)
-            } else if !cachedSortedRows.isEmpty {
+            } else if !sortedRows.isEmpty && !removed {
                 Divider()
-                SessionSummaryDock(rows: cachedSortedRows, yi: yi) { id in
+                SessionSummaryDock(rows: sortedRows, yi: yi) { id in
                     state.selectedSessionID = id
                 }
                 .padding(.horizontal, Metrics.pagePadding)
@@ -66,10 +75,43 @@ struct SessionsView: View {
             }
         }
         .pageChrome(title: title, subtitle: subtitle) {
+            Menu {
+                Button(L10n.text("时间")) { sortOrder = [KeyPathComparator(\.sortTs, order: .reverse)] }
+                Button(L10n.text("成本")) { sortOrder = [KeyPathComparator(\.sortCost, order: .reverse)] }
+                Button(L10n.text("活动")) { sortOrder = [KeyPathComparator(\.activityExact, order: .reverse)] }
+                Button(L10n.text("首帧")) { sortOrder = [KeyPathComparator(\.sortTtft, order: .reverse)] }
+                Button(L10n.text("工具")) { sortOrder = [KeyPathComparator(\.toolName)] }
+                Divider()
+                Button(L10n.text("反转排序")) {
+                    guard var first = sortOrder.first else { return }
+                    first.order = first.order == .forward ? .reverse : .forward
+                    sortOrder = [first]
+                }
+            } label: { Image(systemName: "arrow.up.arrow.down") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help(L10n.text("排序"))
+            Button { removed.toggle(); state.selectedSessionID = nil } label: {
+                Label(removed ? L10n.text("返回会话") : L10n.text("已移除"),
+                      systemImage: removed ? "arrow.left" : "trash")
+            }.buttonStyle(.borderless)
             PageSearchField(text: $state.sessionSearch,
                             prompt: L10n.text("搜索标题 / 项目 / 会话 / 模型"))
                 .frame(width: 220)
         }
+        .sheet(item: $handoff) { item in
+            AgentHandoffSheet(item: item, terminal: state.prefs.terminalApp)
+        }
+        .alert(L10n.text("从会话列表移除？"), isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { row in
+            Button(L10n.text("移除"), role: .destructive) { setRemoved(row, true) }
+            Button(L10n.text("取消"), role: .cancel) {}
+        } message: { row in
+            Text(row.title + "\n" + L10n.text("保留原始日志和用量统计，可在「已移除」中恢复。"))
+        }
+        .alert(errorMessage ?? "", isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) { Button(L10n.text("确定")) {} }
         .onChange(of: state.sessionRows) { _, _ in rebuildSortedRows() }
         .onChange(of: sortOrder) { _, _ in rebuildSortedRows() }
         .onChange(of: language.locale) { _, _ in rebuildSortedRows() }
@@ -98,12 +140,13 @@ struct SessionsView: View {
     // ------------------------------------------------------------ 表 ----
 
     private var sortedRows: [SessionRowModel] {
-        cachedSortedRows
+        let ids = removedIDs
+        return cachedSortedRows.filter { ids.contains($0.id) == removed }
     }
 
     private var selectedRow: SessionRowModel? {
         guard let id = state.selectedSessionID else { return nil }
-        return cachedSortedRows.first { $0.id == id }
+        return sortedRows.first { $0.id == id }
     }
 
     private func selectedSessionCard(_ row: SessionRowModel) -> some View {
@@ -164,120 +207,138 @@ struct SessionsView: View {
         .card(padding: 12)
     }
 
+    private func sessionLabel(_ row: SessionRowModel) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bubble.left.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(toolColor(row.tool))
+                .frame(width: 32, height: 32)
+                .background(toolColor(row.tool).opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 5) {
+                Button(row.title) {
+                    state.selectedSessionID = row.id
+                    state.showSessionDetail()
+                }
+                .buttonStyle(.plain).font(.body.weight(.semibold))
+                Text([row.toolName, row.folderShort == row.title ? "" : row.folderShort,
+                      row.modelShort, String(row.sessionID.prefix(8))]
+                    .filter { !$0.isEmpty && $0 != "—" }.joined(separator: "  ·  "))
+                    .foregroundStyle(.secondary).font(.caption)
+            }
+            .lineLimit(1)
+        }
+        .help(row.sessionTooltip + "\n" + row.modelsText)
+    }
+
+    private func rowActions(_ row: SessionRowModel) -> some View {
+        HStack(spacing: 8) {
+            if removed {
+                Button(L10n.text("恢复到列表")) { setRemoved(row, false) }
+                    .buttonStyle(.bordered)
+            } else {
+                Button(L10n.text("继续")) { launch(row, copyOnly: false) }
+                    .buttonStyle(.bordered).tint(.brand)
+                    .disabled(!canResume(row))
+                    .help(L10n.text("在首选终端继续原会话"))
+                Menu {
+                    Button(L10n.text("复制恢复命令")) { launch(row, copyOnly: true) }
+                        .disabled(!canResume(row))
+                    Button(L10n.text("在终端打开目录")) { openDirectory(row) }
+                        .disabled(!row.workspaceExists)
+                    Divider()
+                    Button(L10n.text("在 Finder 中显示记录文件")) {
+                        SessionFileActions.revealFile(row.filePath)
+                    }.disabled(!row.fileExists)
+                } label: { Image(systemName: "terminal") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help(L10n.text("终端与文件"))
+                Menu {
+                    ForEach(Resume.resumePrefix.keys.sorted().filter { $0 != row.tool }, id: \.self) { target in
+                        Button(toolDisplayName(target)) { handoff = AgentHandoff(row: row, target: target) }
+                    }
+                } label: {
+                    Text(L10n.text("换 Agent"))
+                }.fixedSize().help(L10n.text("换 Agent 继续"))
+                Button { pendingRemoval = row } label: { Image(systemName: "trash") }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help(L10n.text("从会话列表移除"))
+            }
+        }
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func canResume(_ row: SessionRowModel) -> Bool {
+        Resume.resumePrefix[row.tool] != nil && !row.sessionID.isEmpty &&
+            (row.tool != "codex" || row.fileExists && [".jsonl", ".jsonl.zst", ".jsonl.zstd"].contains(where: row.filePath.hasSuffix))
+    }
+
+    private func setRemoved(_ row: SessionRowModel, _ value: Bool) {
+        var ids = removedIDs
+        if value { ids.insert(row.id) } else { ids.remove(row.id) }
+        removedData = (try? JSONEncoder().encode(ids)) ?? removedData
+        state.selectedSessionID = nil
+    }
+
+    private func openDirectory(_ row: SessionRowModel) {
+        let pref = state.prefs.terminalApp
+        Task {
+            let ok = await Task.detached {
+                Resume().openTerminal("cd " + Resume.shlexQuote(row.workspacePath), pref: pref)
+            }.value
+            if !ok { errorMessage = L10n.text("终端打开失败") }
+        }
+    }
+
+    private func launch(_ row: SessionRowModel, copyOnly: Bool) {
+        let pref = state.prefs.terminalApp
+        Task {
+            let info = await Task.detached {
+                Resume().info(row.tool, row.sessionID, row.workspaceExists ? row.workspacePath : row.project)
+            }.value
+            guard info.ok else { errorMessage = L10n.label(info.reason); return }
+            if copyOnly { SessionFileActions.copy(info.command); return }
+            let ok = await Task.detached { Resume().openTerminal(info.command, pref: pref) }.value
+            if !ok { errorMessage = L10n.text("终端打开失败") }
+        }
+    }
+
     private var tableView: some View {
         Table(sortedRows, selection: $state.selectedSessionID, sortOrder: $sortOrder) {
-            TableColumn(L10n.text("时间"), value: \SessionRowModel.sortTs) { row in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(row.timeText)
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(row.hasTime ? .primary : .tertiary)
-                    if let date = row.dateText {
-                        Text(date)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .help(row.fullTimeText)
-            }
-            .width(min: 60, ideal: 64, max: 96)
-            TableColumn(L10n.text("会话"), value: \.title) { row in
-                // 文件夹与会话 ID 并入会话列的副行，表格不再需要横向滚动
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(row.title)
-                        .font(.callout)
-                        .lineLimit(1)
-                    Text(row.sessionSubtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .help(row.sessionTooltip)
-            }
-            .width(min: 140, ideal: 180)
-            TableColumn(L10n.text("工具"), value: \.toolName) { row in
-                // 只给色点上色，文字保持 primary（整条 Label 染色在深色模式下读不清）
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(toolColor(row.tool))
-                            .frame(width: 7, height: 7)
-                        Text(row.toolName)
-                            .font(.callout)
-                            .lineLimit(1)
-                    }
-                    Text(row.modelShort)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .padding(.leading, 13)
-                }
-                .help(row.modelsText)
-            }
-            .width(min: 110, ideal: 135, max: 230)
-            TableColumn(L10n.text("活动"), value: \SessionRowModel.activityExact) { row in
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(L10n.text("\(row.activityExact) 次"))
-                        .font(.callout.monospacedDigit())
-                    if row.activityDerived > 0 || row.skills > 0 {
-                        Text(activitySubtitle(row))
-                            .font(.caption2)
-                            .foregroundStyle(row.activityDerived > 0 ? .orange : .secondary)
-                    }
+            TableColumn(L10n.text("会话"), value: \SessionRowModel.title) { row in
+                sessionLabel(row)
+            }.width(min: 155, ideal: 175)
+            TableColumn(L10n.text("时间"), value: \.sortTs) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(row.timeText).monospacedDigit()
+                    Text(row.dateText.map { String($0.suffix(5)) } ?? (row.hasTime ? L10n.text("今天") : "—"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }.help(row.fullTimeText)
+            }.width(58)
+            TableColumn("Tokens", value: \.tokens) { row in
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(UIFormat.tokens(row.tokens, yi: yi)).fontWeight(.medium)
+                    Text(row.costLabel).font(.callout)
+                        .foregroundStyle(row.isUnpriced ? Color.secondary : Color.green)
+                }.monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                    .help(UIFormat.sessionTokenBreakdown(row.stats, yi: yi) + "\n" + row.costLabel)
+            }.width(min: 76, ideal: 78, max: 100)
+            TableColumn(L10n.text("速度"), value: \.sortSpeed) { row in
+                VStack(alignment: .trailing, spacing: 4) {
+                    SpeedTrace(samples: row.row.speedSamples).frame(width: 76, height: 18)
+                    Text(row.speedLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-            .width(min: 48, ideal: 54, max: 80)
-            TableColumn("Tokens", value: \SessionRowModel.tokens) { row in
-                Text(UIFormat.tokens(row.tokens, yi: yi))
-                    .font(.callout.monospacedDigit())
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .help(UIFormat.sessionTokenBreakdown(row.stats, yi: yi))
-            }
-            .width(min: 58, ideal: 64, max: 96)
-            TableColumn(L10n.text("速度"), value: \SessionRowModel.sortSpeed) { row in
-                Text(row.speedLabel)
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(row.stats.outputTokensPerSecond != nil ? .primary : .tertiary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .help(UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
-            }
-            .width(min: 62, ideal: 72, max: 96)
-            TableColumn(L10n.text("首帧"), value: \SessionRowModel.sortTtft) { row in
-                Text(row.ttftLabel)
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(row.stats.averageTtftMs != nil ? .secondary : .tertiary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .help(UIFormat.ttftTooltip(ttftEvents: row.stats.ttftEvents, totalEvents: row.stats.events))
-            }
-            .width(min: 52, ideal: 60, max: 84)
-            TableColumn(L10n.text("成本"), value: \SessionRowModel.cost) { row in
-                Text(row.costLabel)
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .help(UIFormat.sessionTokenBreakdown(row.stats, yi: yi) + "\n" + row.costLabel)
-            }
-            .width(min: 54, ideal: 60, max: 92)
-            TableColumn(L10n.text("文件")) { row in
-                HStack {
-                    Spacer(minLength: 0)
-                    Button {
-                        SessionFileActions.revealFile(row.filePath)
-                    } label: {
-                        Image(systemName: "arrow.up.forward.square")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(row.fileExists ? Color.secondary : Color.secondary.opacity(0.25))
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(!row.fileExists)
-                    .help(fileButtonHelp(row))
-                    Spacer(minLength: 0)
-                }
-            }
-            .width(36)
+                .help(L10n.text("最近 32 次计时输出 · 下方为区间平均速度") + "\n" +
+                      UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
+            }.width(84)
+            TableColumn(L10n.text("操作")) { row in rowActions(row) }.width(198)
         }
+        .environment(\.defaultMinListRowHeight, 62)
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .scrollContentBackground(.hidden)
+        .card(padding: 4)
+        .padding(.horizontal, Metrics.pagePadding)
         .contextMenu(forSelectionType: String.self) { selection in
             if let id = selection.first, let row = cachedSortedRows.first(where: { $0.id == id }) {
                 Button(L10n.text("查看详情")) {
@@ -289,6 +350,7 @@ struct SessionsView: View {
                     state.showSessionDetail(tab: "conversation")
                 }
                 .disabled(!row.fileExists)
+                Text(L10n.text("首帧") + " " + row.ttftLabel + " · " + L10n.text("\(row.activityExact) 次") + " " + activitySubtitle(row))
                 Divider()
                 Button(L10n.text("在 Finder 中显示记录文件")) {
                     SessionFileActions.revealFile(row.filePath)
@@ -326,13 +388,6 @@ struct SessionsView: View {
         }
     }
 
-    private func fileButtonHelp(_ row: SessionRowModel) -> String {
-        if row.filePath.isEmpty { return L10n.text("未找到原记录文件") }
-        let path = abbreviateHomePath(row.filePath)
-        return row.fileExists
-            ? "\(L10n.text("在 Finder 中显示"))\n\(path)"
-            : "\(L10n.text("原记录文件已不存在"))\n\(path)"
-    }
 }
 
 /// Table 需要 Identifiable + Comparable 键路径；包一层模型并预计算展示文本，
@@ -453,6 +508,7 @@ struct SessionRowModel: Identifiable {
     var skills: Int64 { row.skills }
     var tokens: Int64 { row.stats.tokens }
     var cost: Double { row.stats.cost }
+    var sortCost: Double { isUnpriced ? -1 : cost }
     var sortSpeed: Double { row.stats.outputTokensPerSecond ?? -1 }
     var sortTtft: Double { row.stats.averageTtftMs ?? -1 }
     var isUnpriced: Bool { row.stats.events > 0 && row.stats.unpriced == row.stats.events }
@@ -463,4 +519,25 @@ private func activitySubtitle(_ row: SessionRowModel) -> String {
     if row.activityDerived > 0 { parts.append(L10n.text("推断 \(row.activityDerived)")) }
     if row.skills > 0 { parts.append("Skill \(row.skills)") }
     return parts.joined(separator: " · ")
+}
+
+private struct SpeedTrace: View {
+    let samples: [Double]
+
+    var body: some View {
+        Canvas { context, size in
+            guard let peak = samples.max(), peak > 0 else { return }
+            let points = samples.enumerated().map { index, value in
+                CGPoint(x: 2 + (size.width - 4) * Double(index) / Double(max(samples.count - 1, 1)),
+                        y: size.height - 2 - (size.height - 4) * value / peak)
+            }
+            var trace = Path()
+            trace.addLines(points)
+            context.stroke(trace, with: .color(.brand), style: StrokeStyle(lineWidth: 1.6, lineJoin: .round))
+            if let end = points.last {
+                context.fill(Path(ellipseIn: CGRect(x: end.x - 2, y: end.y - 2, width: 4, height: 4)),
+                             with: .color(.brand))
+            }
+        }
+    }
 }

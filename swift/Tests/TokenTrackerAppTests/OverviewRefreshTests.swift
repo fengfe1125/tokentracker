@@ -434,15 +434,14 @@ final class OverviewRefreshTests: XCTestCase {
         refreshSub.cancel()
         XCTAssertEqual(state.statTotal.tokens, 17)
 
-        // 切到「用量 → 会话」后，加载完整元数据（含文件路径与存在标记）
+        // 切到「顶栏 → 会话」后，加载完整元数据（含文件路径与存在标记）
         let fullSessionsLoaded = expectation(description: "Sessions tab loads full metadata")
         let sessionSub = state.$updatedAt.dropFirst().sink { _ in
             if state.sessionRows.first(where: { $0.sessionID == "s-today" })?.filePath == jsonl.path {
                 fullSessionsLoaded.fulfill()
             }
         }
-        state.selection = .usage
-        state.usageTab = .sessions
+        state.selection = .sessions
         state.refreshVisibleData()
         await fulfillment(of: [fullSessionsLoaded], timeout: 5)
         sessionSub.cancel()

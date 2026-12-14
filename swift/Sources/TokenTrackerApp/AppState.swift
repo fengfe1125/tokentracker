@@ -14,7 +14,7 @@ import TokenTrackerCore
 
 /// 主窗口导航
 enum NavSelection: Hashable {
-    case overview, usage, ports, activity, reports, accounts, settings
+    case overview, usage, ports, activity, reports, accounts, sessions, settings
 }
 
 /// 主窗口里的下钻页（代替原来的独立详情窗口）
@@ -25,9 +25,9 @@ enum DetailRoute: Equatable {
     case activity(kind: ActivityKind? = nil, query: String? = nil)
 }
 
-/// 「用量」页的三个标签
+/// 「项目」页的两个标签
 enum UsageTab: String, CaseIterable, Identifiable {
-    case projects, sessions, models
+    case projects, models
     var id: String { rawValue }
 }
 
@@ -837,7 +837,7 @@ final class AppState: ObservableObject {
         let search = sessionSearch
         let roots = scanRoots
         let toolFilter = agentFilter
-        let fullSessions = selection == .usage && usageTab == .sessions
+        let fullSessions = selection == .sessions
         let nextHeatmap = HeatmapRequest(range: range, tool: toolFilter)
         if heatmap.request != nextHeatmap { heatmap.request = nextHeatmap }
         var warmHit = false
@@ -1101,10 +1101,10 @@ final class AppState: ObservableObject {
         detailQueue.async { [weak self] in
             do {
                 let rows = try UsageStore(path: path).sessions(rangeKey: range, tool: tool,
-                    limit: Self.sessionLimit, query: search.isEmpty ? nil : search, roots: roots)
+                    limit: Self.sessionLimit, query: search.isEmpty ? nil : search, roots: roots, includeSpeedSamples: true)
                 DispatchQueue.main.async {
                     guard let self, generation == self.sessionsGeneration,
-                          search == self.sessionSearch, range == self.range else { return }
+                          search == self.sessionSearch, range == self.range, tool == self.agentFilter else { return }
                     self.sessionRows = rows
                 }
             } catch { }
@@ -1235,7 +1235,7 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if !self.sessionRows.contains(where:{$0.tool==tool && $0.sessionID==sessionID}) { self.sessionRows.insert(row,at:0) }
-                self.selection = .usage;self.usageTab = .sessions
+                self.selection = .sessions
                 self.selectedSessionID=SessionRowModel(row:row).id
                 self.showSessionDetail(tab:tab)
             }
@@ -1358,7 +1358,7 @@ private final class OverviewQueryLoader: @unchecked Sendable {
                     limit: AppState.sessionLimit,
                     query: search.isEmpty ? nil : search,
                     roots: fullSessions ? roots : nil,
-                    includeMetadata: fullSessions)
+                    includeMetadata: fullSessions, includeSpeedSamples: fullSessions)
                 scopeSnapshot = ScopeSnapshot(
                     rows: rows, total: total, summary: summary,
                     daily: daily, yesterdaySameTimeTokens: yesterdayTokens,
