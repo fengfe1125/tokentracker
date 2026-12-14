@@ -123,7 +123,11 @@ final class AntigravityUITests: XCTestCase {
         state.selection = .settings
         try snap("ag_settings_appearance")
 
-        // 3. 账号页（Antigravity 自动读取本机登录、4 项分组配额圆环、菜单栏绑定）
+        // 3. 概览页（Antigravity 双池配额：同时展示 Gemini 与 Claude / GPT，包括后者 100% 场景）
+        state.selection = .overview
+        try snap("ag_overview")
+
+        // 3a. 账号页（Antigravity 自动读取本机登录、4 项分组配额圆环、菜单栏绑定）
         state.selection = .accounts
         state.accountFocus = state.subscriptionCards.first { $0.account.provider == .antigravity }?.id
         try snap("ag_accounts")

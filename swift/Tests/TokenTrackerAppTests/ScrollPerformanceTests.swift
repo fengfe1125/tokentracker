@@ -291,6 +291,10 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: Array(repeating: false, count: 10), wide: false), 8)
         // 宽卡片模式上限 12 行
         XCTAssertEqual(OverviewQuotaBudget.visibleCount(hasWindowFlags: Array(repeating: true, count: 15), wide: true), 12)
+        // 多池账号（如 Antigravity 双池）按 3 单位计：Codex(2) + AG(3) + DeepSeek×2(1+1) + WorkBuddy(2) = 9 <= 10，全部展示
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(barCounts: [1, 2, 0, 0, 1], wide: false), 5)
+        // 4 个单池 + 1 个双池（2+2+3+2=9，第 5 个超 10）截断为 4 个账号
+        XCTAssertEqual(OverviewQuotaBudget.visibleCount(barCounts: [1, 1, 2, 1, 1], wide: false), 4)
     }
 
     func testLiveSessionPresentationDeduplicatesProjectAndRendersCard() {

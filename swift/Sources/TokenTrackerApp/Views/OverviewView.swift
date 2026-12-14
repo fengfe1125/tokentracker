@@ -159,10 +159,14 @@ struct OverviewView: View {
     private func quotaCard(wide: Bool) -> some View {
         let groups = quotaGroups
         let disambiguated = QuotaPresentation.disambiguatedProviders(in: groups)
-        let hasWindowFlags = groups.map {
-            QuotaPresentation.tightestWindow(in: $0.primary.snapshot.windows) != nil
+        let barCounts = groups.map { group -> Int in
+            let card = group.primary
+            let pools = QuotaPresentation.overviewPools(from: card.snapshot.windows,
+                                                        provider: card.account.provider)
+            if !pools.isEmpty { return pools.count }
+            return QuotaPresentation.tightestWindow(in: card.snapshot.windows) != nil ? 1 : 0
         }
-        let limit = OverviewQuotaBudget.visibleCount(hasWindowFlags: hasWindowFlags, wide: wide)
+        let limit = OverviewQuotaBudget.visibleCount(barCounts: barCounts, wide: wide)
         let shown = Array(groups.prefix(limit))
         return VStack(alignment: .leading, spacing: 4) {
             CardHeader(title: L10n.text("配额")) {
@@ -185,7 +189,7 @@ struct OverviewView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if wide {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: Metrics.gridSpacing)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: Metrics.gridSpacing, alignment: .topLeading)],
                           alignment: .leading, spacing: 4) {
                     ForEach(shown) { group in
                         quotaButton(group, showAccountLabel: disambiguated.contains(group.primary.account.provider))
@@ -581,7 +585,8 @@ struct OverviewView: View {
     }
 }
 
-/// 侧栏配额行数预算：含进度条窗口行记 2 单位（~56pt），纯余额行记 1 单位（~32pt），
+/// 侧栏配额行数预算：纯余额行记 1 单位（~32pt），单进度条窗口行记 2 单位（~56pt），
+/// 多模型池行按池数记 `min(4, 1 + 池数)` 单位（2 池记 3 单位，~98pt），
 /// 使侧栏配额卡片自然高度稳定不超过主图卡片（~384pt），避免左右高度失衡。
 enum OverviewQuotaBudget {
     static let sidebarMaxUnits = 10
@@ -589,12 +594,16 @@ enum OverviewQuotaBudget {
     static let wideMaxRows = 12
 
     static func visibleCount(hasWindowFlags: [Bool], wide: Bool) -> Int {
-        guard !hasWindowFlags.isEmpty else { return 0 }
-        if wide { return min(hasWindowFlags.count, wideMaxRows) }
+        visibleCount(barCounts: hasWindowFlags.map { $0 ? 1 : 0 }, wide: wide)
+    }
+
+    static func visibleCount(barCounts: [Int], wide: Bool) -> Int {
+        guard !barCounts.isEmpty else { return 0 }
+        if wide { return min(barCounts.count, wideMaxRows) }
         var units = 0
         var count = 0
-        for hasWindow in hasWindowFlags {
-            let cost = hasWindow ? 2 : 1
+        for bars in barCounts {
+            let cost = bars <= 0 ? 1 : min(4, 1 + bars)
             if count > 0 && (count >= sidebarMaxRows || units + cost > sidebarMaxUnits) {
                 break
             }
@@ -631,11 +640,16 @@ enum OverviewQuotaPosition: String, CaseIterable, Identifiable {
     }
 }
 
-/// 概览配额列表里的一个账号：名称 + 最紧窗口的占用条与重置时间，或同行右对齐余额。
+/// 概览配额列表里的一个账号：单池显示最紧窗口的占用条与重置时间；
+/// 多模型池（如 Antigravity 的 Gemini 与 Claude / GPT）逐池显示各自最紧窗口；余额账号同行右对齐。
 private struct QuotaRow: View {
     let group: SubscriptionCardGroup
     let showAccountLabel: Bool
     private var card: SubscriptionCard { group.primary }
+
+    private var pools: [OverviewQuotaPool] {
+        QuotaPresentation.overviewPools(from: card.snapshot.windows, provider: card.account.provider)
+    }
 
     private var tightest: SubscriptionWindow? {
         QuotaPresentation.tightestWindow(in: card.snapshot.windows)
@@ -643,6 +657,7 @@ private struct QuotaRow: View {
 
     var body: some View {
         let stale = card.snapshot.status == .stale
+        let pools = pools
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(providerColor(card.account.provider)).frame(width: 7, height: 7)
@@ -664,19 +679,29 @@ private struct QuotaRow: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 6)
-                if let tightest {
-                    Text(SubscriptionText.percent(tightest.usedPercent ?? 0))
-                        .font(.callout.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(quotaColor(tightest.usedPercent))
-                        .layoutPriority(1)
-                } else if let balance = card.snapshot.balances.first {
-                    Text(SubscriptionText.money(balance.total, currency: balance.currency))
-                        .font(.callout.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(stale ? .secondary : .primary)
-                        .layoutPriority(1)
+                if pools.isEmpty {
+                    if let tightest {
+                        Text(SubscriptionText.percent(tightest.usedPercent ?? 0))
+                            .font(.callout.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(quotaColor(tightest.usedPercent))
+                            .layoutPriority(1)
+                    } else if let balance = card.snapshot.balances.first {
+                        Text(SubscriptionText.money(balance.total, currency: balance.currency))
+                            .font(.callout.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(stale ? .secondary : .primary)
+                            .layoutPriority(1)
+                    }
                 }
             }
-            if let tightest {
+            if !pools.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(pools) { pool in
+                        poolRow(pool, stale: stale)
+                    }
+                }
+                .padding(.leading, 13)
+                .padding(.top, 1)
+            } else if let tightest {
                 MeterBar(fraction: (tightest.usedPercent ?? 0) / 100,
                          tint: quotaColor(tightest.usedPercent).opacity(stale ? 0.5 : 1), height: 4)
                 Text(SubscriptionText.window(tightest)
@@ -688,6 +713,32 @@ private struct QuotaRow: View {
         // 账号标识、余额明细与刷新失败原因统一收进悬停提示，单账号保持清爽。
         .help(QuotaPresentation.accountTooltip(for: group))
         .accessibilityElement(children: .combine)
+    }
+
+    private func poolRow(_ pool: OverviewQuotaPool, stale: Bool) -> some View {
+        let pct = pool.window.usedPercent ?? 0
+        let tint = quotaColor(pool.window.usedPercent)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(pool.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 6)
+                Text(SubscriptionText.percent(pct))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(tint)
+                    .layoutPriority(1)
+            }
+            MeterBar(fraction: pct / 100, tint: tint.opacity(stale ? 0.5 : 1), height: 4)
+            if let subtitle = QuotaPresentation.overviewPoolSubtitle(for: pool.window) {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
     }
 }
 

@@ -234,6 +234,14 @@ struct SubscriptionWindowGroup: Identifiable, Equatable {
     }
 }
 
+/// 概览页单账号下要展示的独立额度池（例如 Antigravity 的 Gemini 与 Claude / GPT）。
+/// 每个池仅保留该池最紧的窗口，避免单账号把 4 条进度条全部铺开占满侧栏。
+struct OverviewQuotaPool: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let window: SubscriptionWindow
+}
+
 /// 速览面板、概览页与账号列表共用的配额排序、最紧窗口选取、重置说明与多账号区分逻辑。
 enum QuotaPresentation {
     /// 周期从短到长稳定排序（5 小时 → 每日 → 周 → 月度；无周期置后，同周期保留输入顺序）。
@@ -297,6 +305,49 @@ enum QuotaPresentation {
             .filter { $0.element.usedPercent != nil }
             .min { isTighter($0.element, indexA: $0.offset, than: $1.element, indexB: $1.offset) }?
             .element
+    }
+
+    /// 概览页多模型池账号的逐池代表窗口（如 Antigravity 的 Gemini 与 Claude / GPT 各取最紧窗口）。
+    /// 非多池账号（如 Codex / Claude / Kimi / 单窗口账号）返回空数组，沿用单条最紧窗口展示。
+    static func overviewPools(from windows: [SubscriptionWindow],
+                              provider: SubscriptionProvider? = nil) -> [OverviewQuotaPool] {
+        let valid = windows.filter { $0.usedPercent != nil }
+        if let groups = SubscriptionWindowGroup.groups(from: valid), groups.count >= 2 {
+            return groups.compactMap { group in
+                guard let chosen = tightestWindow(in: group.windows) else { return nil }
+                return OverviewQuotaPool(id: group.id, title: group.title, window: chosen)
+            }
+        }
+        // 兼容无多周期分组的独立池快照（例如 Antigravity 回退接口返回的 Gemini + Claude / GPT 两项池，
+        // 或每个池仅返回一个周期桶的双池快照）。
+        let named = valid.filter { $0.name?.isEmpty == false }
+        if named.count == valid.count, (2...3).contains(valid.count) {
+            let distinctNames = Set(named.compactMap(\.name))
+            let isAntigravity = provider == .antigravity
+            let allUndatedPools = valid.allSatisfy { $0.duration == nil }
+            if distinctNames.count >= 2 && (isAntigravity || allUndatedPools) {
+                return valid.map { window in
+                    OverviewQuotaPool(
+                        id: window.id,
+                        title: SubscriptionText.localizedWindowName(window.name ?? ""),
+                        window: window
+                    )
+                }
+            }
+        }
+        return []
+    }
+
+    /// 概览页多池子行底部说明：展示该池最紧窗口的周期与重置时间，省略与池标题重复的名称。
+    static func overviewPoolSubtitle(for window: SubscriptionWindow, now: Date = Date()) -> String? {
+        var parts: [String] = []
+        if let duration = window.duration {
+            parts.append(SubscriptionText.windowDuration(duration))
+        }
+        if let reset = window.resetsAt {
+            parts.append(L10n.text("\(L10n.Template(verbatim: SubscriptionText.time(reset, relative: true, now: now))) 重置"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// 单个区块（单个模型池或非分组账号）底部的重置说明：取本区块有重置时间的最紧窗口，多窗口时标明周期。

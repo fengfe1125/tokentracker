@@ -236,4 +236,72 @@ final class QuotaRefreshTests: XCTestCase {
         XCTAssertTrue(balanceTip.contains("总余额 · CNY"))
         XCTAssertTrue(balanceTip.contains("15.33"))
     }
+
+    func testOverviewPoolsPreservesBothAntigravityPoolsEvenWhenOneIsExhausted() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let inThreeHours = now.addingTimeInterval(3 * 3600)
+        let inFiveDays = now.addingTimeInterval(5 * 86_400)
+
+        // 1. Antigravity 四窗口：即使 Claude / GPT 已 100%，概览仍同时保留 Gemini 与 Claude / GPT 两个独立额度池。
+        let agFour = [
+            SubscriptionWindow(id: "gemini-5h", name: "Gemini", duration: 18_000, usedPercent: 24, resetsAt: inThreeHours),
+            SubscriptionWindow(id: "gemini-weekly", name: "Gemini", duration: 604_800, usedPercent: 12, resetsAt: inFiveDays),
+            SubscriptionWindow(id: "3p-5h", name: "Claude / GPT", duration: 18_000, usedPercent: 80, resetsAt: inThreeHours),
+            SubscriptionWindow(id: "3p-weekly", name: "Claude / GPT", duration: 604_800, usedPercent: 100, resetsAt: inFiveDays),
+        ]
+        let pools = QuotaPresentation.overviewPools(from: agFour, provider: .antigravity)
+        XCTAssertEqual(pools.map(\.title), ["Gemini", "Claude / GPT"])
+        XCTAssertEqual(pools.map(\.window.id), ["gemini-5h", "3p-weekly"])
+        XCTAssertEqual(pools.map(\.window.usedPercent), [24, 100])
+
+        // 2. Antigravity 回退两项池（无 duration）与双池各单桶快照也保留双池。
+        let agFallback = [
+            SubscriptionWindow(id: "gemini", name: "Gemini", duration: nil, usedPercent: 18, resetsAt: inThreeHours),
+            SubscriptionWindow(id: "claude-gpt", name: "Claude / GPT", duration: nil, usedPercent: 100, resetsAt: inFiveDays),
+        ]
+        let fallbackPools = QuotaPresentation.overviewPools(from: agFallback, provider: .antigravity)
+        XCTAssertEqual(fallbackPools.map(\.title), ["Gemini", "Claude / GPT"])
+        XCTAssertEqual(fallbackPools.map(\.window.id), ["gemini", "claude-gpt"])
+
+        let agSinglePerPool = [
+            SubscriptionWindow(id: "gemini-5h", name: "Gemini", duration: 18_000, usedPercent: 10),
+            SubscriptionWindow(id: "3p-weekly", name: "Claude / GPT", duration: 604_800, usedPercent: 100),
+        ]
+        XCTAssertEqual(QuotaPresentation.overviewPools(from: agSinglePerPool, provider: .antigravity).map(\.title),
+                       ["Gemini", "Claude / GPT"])
+
+        // 3. 单池账号保持空数组（走原单条最紧窗口样式）。
+        XCTAssertTrue(QuotaPresentation.overviewPools(from: windows, provider: .codex).isEmpty)
+        let claudeWindows = [
+            SubscriptionWindow(id: "five_hour", duration: 18_000, usedPercent: 42),
+            SubscriptionWindow(id: "seven_day", duration: 604_800, usedPercent: 18),
+            SubscriptionWindow(id: "seven_day_opus", name: "Opus", duration: 604_800, usedPercent: 0),
+        ]
+        XCTAssertTrue(QuotaPresentation.overviewPools(from: claudeWindows, provider: .claude).isEmpty)
+        let geminiCLI = [
+            SubscriptionWindow(id: "gemini-2.5-pro", name: "gemini-2.5-pro", duration: 86_400, usedPercent: 12),
+            SubscriptionWindow(id: "gemini-2.5-flash", name: "gemini-2.5-flash", duration: 86_400, usedPercent: 4),
+        ]
+        XCTAssertTrue(QuotaPresentation.overviewPools(from: geminiCLI, provider: .gemini).isEmpty)
+        let singlePool = [
+            SubscriptionWindow(id: "gemini-5h", name: "Gemini", duration: 18_000, usedPercent: 24),
+            SubscriptionWindow(id: "gemini-weekly", name: "Gemini", duration: 604_800, usedPercent: 12),
+        ]
+        XCTAssertTrue(QuotaPresentation.overviewPools(from: singlePool, provider: .antigravity).isEmpty)
+
+        // 4. 子行说明文案：中英文均包含周期与重置时间，缺失字段优雅省略。
+        let previous = L10n.language
+        defer { L10n.setLanguage(previous) }
+        L10n.setLanguage("zh-Hans")
+        let zhSub = try XCTUnwrap(QuotaPresentation.overviewPoolSubtitle(for: agFour[0], now: now))
+        XCTAssertTrue(zhSub.hasPrefix("5 小时 · "), "unexpected zh subtitle: \(zhSub)")
+        XCTAssertTrue(zhSub.hasSuffix(" 重置"), "unexpected zh subtitle: \(zhSub)")
+        XCTAssertEqual(QuotaPresentation.overviewPoolSubtitle(for: agSinglePerPool[0], now: now), "5 小时")
+        XCTAssertNil(QuotaPresentation.overviewPoolSubtitle(
+            for: SubscriptionWindow(id: "g", name: "Gemini", duration: nil, usedPercent: 0), now: now))
+
+        L10n.setLanguage("en")
+        let enSub = try XCTUnwrap(QuotaPresentation.overviewPoolSubtitle(for: agFour[3], now: now))
+        XCTAssertTrue(enSub.hasPrefix("Week (7 days) · Resets "), "unexpected en subtitle: \(enSub)")
+    }
 }
