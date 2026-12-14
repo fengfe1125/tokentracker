@@ -1,3 +1,9 @@
+# schema v10
+
+v10 升级前照常创建仅限本人访问的一致性备份。升级事务清除 Claude、Codex、Kimi、Pi 和 Antigravity 在 `session_meta` 中由用户消息生成的旧标题，保留 OpenCode 与 Hermes 提供的独立标题。旧备份可能含原始标题，按现有轮换规则保留。v9 客户端不能打开 v10 库。
+
+活动解析器 v4 按工具、会话和调用 ID 配对结果。各数据源下次扫描时按既有机制重建活动记录。Claude 和 Antigravity 全扫时按原日志的字节位置转换缺少 ID 的旧行号键，并同步项目映射。旧键与字节键并存时只合并会话、模型和四类 Token 一致的记录。日志已丢失或记录冲突时保留历史，不凭相似用量推断重复。
+
 # schema v9
 
 v9 为 `usage_events` 新增三列可空/默认空计时字段：`duration_ms`（输出生成耗时，毫秒；有首帧时间时为首字至结束，否则为端到端总耗时）、`ttft_ms`（首帧/首字延迟，毫秒）与 `timing_quality`（`""` 不可用 / `exact` / `derived`），不改动既有 Token、费用与时间质量口径。升级前先做一致性备份并在单事务内补列；`UsageTotals` 的 JSON 解码对历史周报快照保持向后兼容。各扫描器通过游标 `timing_parser_version` 在下次扫描时为支持的日志自动补填计时，缺失字段不显示为零。v8 二进制拒绝打开 v9 库。

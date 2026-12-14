@@ -52,12 +52,7 @@ public struct PiScanner: ScannerAdapter {
                 var sessionID = ""
                 var project = ((path as NSString).deletingLastPathComponent as NSString)
                     .lastPathComponent
-                var title: String?
                 for (lineno, obj) in iterJSONL(path) {
-                    if title == nil {
-                        let text = userText(obj)
-                        if !text.isEmpty { title = text }
-                    }
                     let type = obj["type"] as? String
                     if type == "session" {
                         sessionID = obj["id"] as? String ?? ""
@@ -74,7 +69,7 @@ public struct PiScanner: ScannerAdapter {
                             ? "error" : ActivityNormalizer.status(msg["status"])
                         if status == "unknown" { status = "success" }
                         outcome.activityUpdated += try store.completeActivity(
-                            agent: name, callID: callID, status: status,
+                            agent: name, sessionID: sessionID, callID: callID, status: status,
                             endedAt: ts == 0 ? nil : ts)
                     }
                     for (index, value) in (msg["content"] as? [Any] ?? []).enumerated() {
@@ -95,7 +90,7 @@ public struct PiScanner: ScannerAdapter {
                                 ? "error" : ActivityNormalizer.status(part["status"])
                             if status == "unknown" { status = "success" }
                             outcome.activityUpdated += try store.completeActivity(
-                                agent: name, callID: jsonOrString(part["toolCallId"], part["id"]),
+                                agent: name, sessionID: sessionID, callID: jsonOrString(part["toolCallId"], part["id"]),
                                 status: status, endedAt: ts == 0 ? nil : ts)
                         }
                     }
@@ -144,9 +139,6 @@ public struct PiScanner: ScannerAdapter {
                         durationMs: durationMs, ttftMs: nil, timingQuality: timingQuality)
                 }
                 cursor[path] = statKey.asDict
-                if let title {
-                    try store.setSessionTitle(tool: name, sessionID: sessionID, title: title)
-                }
             }
         }
         markActivityCurrent(&cursor)

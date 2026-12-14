@@ -6,6 +6,21 @@ import XCTest
 
 @MainActor
 final class RefactorUITests: XCTestCase {
+    func testConfirmationExpiresWhenListenerChanges() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = PortsModel(path: root.appendingPathComponent("usage.db").path,
+                               settings: SettingsStore(path: root.appendingPathComponent("settings.json").path))
+        var listener = ListeningPort(port: 3000, pids: [110], process: "node", uid: 501, user: "test")
+        model.loadPreviewSnapshot(ports: [listener], projects: [])
+        model.pending = .closePort(3000)
+        listener.uptime = 12
+        model.loadPreviewSnapshot(ports: [listener], projects: [])
+        XCTAssertEqual(model.pending, .closePort(3000))
+        listener.pids = [220]
+        model.loadPreviewSnapshot(ports: [listener], projects: [])
+        XCTAssertNil(model.pending)
+    }
+
     func testRefactoredViewsRenderCleanly() throws {
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("tt_refactor_ui_\(UUID().uuidString)")
@@ -182,18 +197,7 @@ final class RefactorUITests: XCTestCase {
 
         // 3. 端口页（含选中详情、框架名、状态栏固定图标、开发项目）
         state.selection = .ports
-        // onAppear 会触发一次真实后台扫描，立即重新注入虚拟快照保证截图稳定
         pump(0.25)
-        state.ports.loadPreviewSnapshot(
-            ports: [p3, p1, p2],
-            projects: [
-                PortsModel.Project(id: "directory:\(repoB)", name: "WebDashboard", root: repoB,
-                                   detected: StartCommand(command: "npm run dev", file: "package.json", target: "dev"),
-                                   manual: nil, ports: [p1]),
-                PortsModel.Project(id: "directory:\(repoA)", name: "TokenTracker", root: repoA,
-                                   detected: nil, manual: "uv run uvicorn api.main:app", ports: [p2]),
-            ])
-        state.ports.selectedPort = 5173
         try snap("03_ports")
 
         // 4. 设置页 5 个分类

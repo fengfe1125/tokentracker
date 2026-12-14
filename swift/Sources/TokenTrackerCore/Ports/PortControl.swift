@@ -11,13 +11,16 @@ import Foundation
 public struct PortControl: Sendable {
     /// 发信号（默认 Darwin.kill；测试注入）
     public var signal: @Sendable (Int32, Int32) -> Int32
+    private let rescan: @Sendable () -> [ListeningPort]
     public var currentUID: Int
     public var ownPID: Int32
 
     public init(signal: (@Sendable (Int32, Int32) -> Int32)? = nil,
+                rescan: @escaping @Sendable () -> [ListeningPort] = { PortScanner().scan() },
                 currentUID: Int = Int(getuid()),
                 ownPID: Int32 = ProcessInfo.processInfo.processIdentifier) {
         self.signal = signal ?? { pid, sig in kill(pid, sig) }
+        self.rescan = rescan
         self.currentUID = currentUID
         self.ownPID = ownPID
     }
@@ -53,7 +56,8 @@ public struct PortControl: Sendable {
     }
 
     public func canTerminate(_ port: ListeningPort) -> Bool {
-        !port.pids.isEmpty && port.uid == currentUID && !Self.isSystem(port)
+        // A merged listener has only the first process's ownership metadata.
+        port.pids.count == 1 && port.uid == currentUID && !Self.isSystem(port)
             && port.pids.allSatisfy { $0 > 1 && $0 != ownPID }
     }
 
@@ -62,8 +66,10 @@ public struct PortControl: Sendable {
     public func terminate(_ ports: [ListeningPort], force: Bool = false) -> [Int32] {
         var failed: [Int32] = []
         var seen: Set<Int32> = []
+        let current = rescan()
         for port in ports {
-            guard canTerminate(port) else {
+            let verified = current.contains { $0.hasSameListener(as: port) }
+            guard verified && canTerminate(port) else {
                 failed.append(contentsOf: port.pids.filter { seen.insert($0).inserted })
                 continue
             }
@@ -85,5 +91,13 @@ public struct PortControl: Sendable {
     public static func startLine(directory: String, command: String) -> String? {
         guard directory.hasPrefix("/"), !directory.contains("\0"), isValidCommand(command) else { return nil }
         return "cd \(Resume.shlexQuote(directory)) && \(command.trimmingCharacters(in: .whitespaces))"
+    }
+}
+
+extension ListeningPort {
+    public func hasSameListener(as other: ListeningPort) -> Bool {
+        port == other.port && pids == other.pids && uid == other.uid &&
+        process == other.process && executable == other.executable &&
+        addresses == other.addresses && cwd == other.cwd && commandLine == other.commandLine
     }
 }

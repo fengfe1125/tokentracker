@@ -2,17 +2,17 @@ import XCTest
 @testable import TokenTrackerCore
 
 final class ActivityTests: XCTestCase {
-    func testCompletionStillTargetsNewestMatchingCallAcrossAgents() throws {
+    func testCompletionTargetsOnlyMatchingAgentAndSession() throws {
         let temp = try TempDir()
         let store = try temp.store()
         try store.recordActivity(agent: "codex", srcKey: "older", rawName: "shell", sessionID: "older", callID: "reused", startedAt: 10)
         try store.recordActivity(agent: "codex", srcKey: "newer", rawName: "shell", sessionID: "newer", callID: "reused", startedAt: 20)
         try store.recordActivity(agent: "claude", srcKey: "other", rawName: "shell", sessionID: "other", callID: "reused", startedAt: 30)
-        XCTAssertEqual(try store.completeActivity(agent: "codex", callID: "reused", endedAt: 45), 1)
-        XCTAssertEqual(try store.activityTimeline(sessionID: "newer").first?.durationMs, 25)
-        XCTAssertNil(try store.activityTimeline(sessionID: "older").first?.endedAt)
+        XCTAssertEqual(try store.completeActivity(agent: "codex", sessionID: "older", callID: "reused", endedAt: 45), 1)
+        XCTAssertEqual(try store.activityTimeline(sessionID: "older").first?.durationMs, 35)
+        XCTAssertNil(try store.activityTimeline(sessionID: "newer").first?.endedAt)
         XCTAssertNil(try store.activityTimeline(sessionID: "other").first?.endedAt)
-        XCTAssertEqual(try store.completeActivity(agent: "codex", callID: "missing", endedAt: 50), 0)
+        XCTAssertEqual(try store.completeActivity(agent: "codex", sessionID: "older", callID: "missing", endedAt: 50), 0)
     }
 
     func testRecordActivityIsIdempotentAndResultEnrichesCall() throws {
@@ -28,7 +28,7 @@ final class ActivityTests: XCTestCase {
             sessionID: "session-1", callID: "call-1", startedAt: 100,
             sourceKind: "tool_use", arguments: ["skill": "research"])
         let updated = try store.completeActivity(
-            agent: "claude", callID: "call-1", status: "success", endedAt: 145)
+            agent: "claude", sessionID: "session-1", callID: "call-1", status: "success", endedAt: 145)
 
         XCTAssertEqual(first.added, 1)
         XCTAssertEqual(duplicate.added, 0)

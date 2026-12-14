@@ -11,10 +11,10 @@ import Foundation
 
 /// API rate in USD per million tokens. The four counters are disjoint.
 public struct PriceRate: Codable, Equatable, Sendable {
-    public var input: Double
-    public var output: Double
-    public var cacheRead: Double
-    public var cacheWrite: Double
+    public var input: Double?
+    public var output: Double?
+    public var cacheRead: Double?
+    public var cacheWrite: Double?
 
     enum CodingKeys: String, CodingKey {
         case input, output
@@ -22,20 +22,12 @@ public struct PriceRate: Codable, Equatable, Sendable {
         case cacheWrite = "cache_write"
     }
 
-    public init(input: Double = 0, output: Double = 0,
-                cacheRead: Double = 0, cacheWrite: Double = 0) {
+    public init(input: Double? = nil, output: Double? = nil,
+                cacheRead: Double? = nil, cacheWrite: Double? = nil) {
         self.input = input
         self.output = output
         self.cacheRead = cacheRead
         self.cacheWrite = cacheWrite
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(input: try c.decodeIfPresent(Double.self, forKey: .input) ?? 0,
-                  output: try c.decodeIfPresent(Double.self, forKey: .output) ?? 0,
-                  cacheRead: try c.decodeIfPresent(Double.self, forKey: .cacheRead) ?? 0,
-                  cacheWrite: try c.decodeIfPresent(Double.self, forKey: .cacheWrite) ?? 0)
     }
 }
 
@@ -107,8 +99,10 @@ public struct PriceTable: Sendable {
         let versions = effectiveModels.compactMap { model, raw -> PriceVersion? in
             guard let values = raw as? [String: Any],
                   let provider = legacyProvider(for: model) else { return nil }
-            func number(_ key: String) -> Double {
-                (values[key] as? NSNumber)?.doubleValue ?? 0
+            func number(_ key: String) -> Double? {
+                guard let number = values[key] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+                return number.doubleValue
             }
             return PriceVersion(id: "legacy:\(provider):\(model)", provider: provider,
                 model: model, aliases: [], effectiveAtMs: 0, fetchedAtMs: 0,
@@ -200,11 +194,15 @@ public struct PriceTable: Sendable {
            }) {
             return nil
         }
-        let inputCost = Double(input) * selected.rates.input
-        let outputCost = Double(output) * selected.rates.output
-        let cacheReadCost = Double(cacheRead) * selected.rates.cacheRead
-        let cacheWriteCost = Double(cacheWrite) * selected.rates.cacheWrite
-        let rawCost = (inputCost + outputCost + cacheReadCost + cacheWriteCost) / 1_000_000
+        // Missing rates are harmless only for unused counters. Explicit zero is valid.
+        let rates = selected.rates
+        var subtotal = 0.0
+        for (tokens, rate) in [(input, rates.input), (output, rates.output),
+                               (cacheRead, rates.cacheRead), (cacheWrite, rates.cacheWrite)] where tokens != 0 {
+            guard let rate, rate.isFinite, rate >= 0 else { return nil }
+            subtotal += Double(tokens) * rate
+        }
+        let rawCost = subtotal / 1_000_000
         // Match Python's round(..., 8), which uses half-even rounding.
         let cost = (rawCost * 1e8).rounded(.toNearestOrEven) / 1e8
         return PriceQuote(cost: cost, provider: Self.normalizeProvider(selected.provider),

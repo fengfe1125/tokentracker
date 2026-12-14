@@ -123,7 +123,7 @@ final class AntigravityScannerTests: XCTestCase {
         let sessions = try store.sessions(rangeKey: "all", tool: "antigravity")
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(sessions[0].sessionID, "conv-stream")
-        XCTAssertEqual(sessions[0].title, "首个问题标题")
+        XCTAssertNil(sessions[0].title)
         XCTAssertEqual(sessions[0].stats.output, 300) // 220 + 80
         XCTAssertEqual(sessions[0].stats.input, 1300)
         XCTAssertEqual(sessions[0].stats.cacheRead, 1220)

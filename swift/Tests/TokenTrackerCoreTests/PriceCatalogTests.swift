@@ -34,6 +34,8 @@ final class PriceCatalogTests: XCTestCase {
         XCTAssertEqual(table.quote(provider: "moonshot", model: "kimi-k2.7-code",
             input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000,
             eventAtMs: 1_000)?.cost, 5.14)
+        XCTAssertNil(table.quote(provider: "moonshot", model: "kimi-k2.7-code",
+                                 input: 0, output: 0, cacheWrite: 1, eventAtMs: 1_000))
         XCTAssertEqual(table.quote(provider: "deepseek", model: "deepseek-flash",
                                    input: 1_000_000, output: 1_000_000,
                                    cacheRead: 1_000_000, cacheWrite: 1_000_000,

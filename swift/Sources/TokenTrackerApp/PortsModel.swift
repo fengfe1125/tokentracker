@@ -147,7 +147,10 @@ final class PortsModel: ObservableObject {
         }
     }
 
+    private var usesPreviewSnapshot = false
+
     func refresh(quiet: Bool = false) {
+        guard !usesPreviewSnapshot else { return }
         if !quiet && !scanning { scanning = true }
         generation += 1
         let token = generation
@@ -168,6 +171,21 @@ final class PortsModel: ObservableObject {
     private func apply(_ snapshot: Snapshot) {
         for project in snapshot.projects where colorIndex[project.id] == nil {
             colorIndex[project.id] = colorIndex.count
+        }
+        // A confirmation only covers the listeners shown when it was requested.
+        switch pending {
+        case .closePort(let number), .forceClosePort(let number):
+            if let old = ports.first(where: { $0.port == number }),
+               !snapshot.ports.contains(where: { $0.hasSameListener(as: old) }) {
+                pending = nil
+            }
+        case .stopProject(let id), .restartProject(let id):
+            let old = projects.first { $0.id == id }?.ports ?? []
+            let new = snapshot.projects.first { $0.id == id }?.ports ?? []
+            if old.count != new.count || !zip(old, new).allSatisfy({ $0.hasSameListener(as: $1) }) {
+                pending = nil
+            }
+        case nil: break
         }
         if ports != snapshot.ports {
             let animate = loaded && snapshot.ports.map(\.port) != ports.map(\.port)
@@ -338,42 +356,57 @@ final class PortsModel: ObservableObject {
 
     /// 用户已确认：结束占用这个端口的进程。
     func closePort(_ port: Int, force: Bool = false) {
+        guard pending == (force ? .forceClosePort(port) : .closePort(port)) else { return }
         pending = nil
         guard let target = ports.first(where: { $0.port == port }) else { return }
-        let failed = control.terminate([target], force: force)
-        noticeTemplate = failed.isEmpty ? L10n.message("已请求结束进程，正在确认端口是否释放…")
-            : L10n.message("没能结束进程，可能没有权限")
-        if failed.isEmpty {
-            scheduleReleaseWatch(ports: [port], restartProjectID: nil)
+        Task { [control] in
+            let failed = await Task.detached(priority: .userInitiated) {
+                control.terminate([target], force: force)
+            }.value
+            noticeTemplate = failed.isEmpty ? L10n.message("已请求结束进程，正在确认端口是否释放…")
+                : L10n.message("没能结束进程，可能没有权限")
+            if failed.isEmpty {
+                scheduleReleaseWatch(ports: [port], restartProjectID: nil)
+            }
         }
     }
 
     /// 用户已确认：结束这个项目的开发进程。Agent 自己的端口不在 project.ports 里，不会被结束。
     func stopProject(_ id: String) {
+        guard pending == (.stopProject(id)) else { return }
         pending = nil
         guard let project = projects.first(where: { $0.id == id }) else { return }
-        let failed = control.terminate(project.ports)
-        noticeTemplate = failed.isEmpty ? L10n.message("已请求停止，正在确认端口是否释放…")
-            : L10n.message("部分进程没能结束，可能没有权限")
-        scheduleReleaseWatch(ports: Set(project.ports.map(\.port)), restartProjectID: nil)
+        Task { [control] in
+            let failed = await Task.detached(priority: .userInitiated) {
+                control.terminate(project.ports)
+            }.value
+            noticeTemplate = failed.isEmpty ? L10n.message("已请求停止，正在确认端口是否释放…")
+                : L10n.message("部分进程没能结束，可能没有权限")
+            scheduleReleaseWatch(ports: Set(project.ports.map(\.port)), restartProjectID: nil)
+        }
     }
 
     /// 用户已确认：停止项目开发进程，待端口释放后自动重新启动。
     func restartProject(_ id: String) {
+        guard pending == (.restartProject(id)) else { return }
         pending = nil
         guard let project = projects.first(where: { $0.id == id }),
               project.root != nil, project.command != nil else {
             noticeTemplate = L10n.message("先填写启动命令")
             return
         }
-        let failed = control.terminate(project.ports)
-        guard failed.isEmpty else {
-            noticeTemplate = L10n.message("部分进程没能结束，无法自动重启")
-            scheduleReleaseWatch(ports: Set(project.ports.map(\.port)), restartProjectID: nil)
-            return
+        Task { [control] in
+            let failed = await Task.detached(priority: .userInitiated) {
+                control.terminate(project.ports)
+            }.value
+            guard failed.isEmpty else {
+                noticeTemplate = L10n.message("部分进程没能结束，无法自动重启")
+                scheduleReleaseWatch(ports: Set(project.ports.map(\.port)), restartProjectID: nil)
+                return
+            }
+            noticeTemplate = L10n.message("正在重启项目，等待原端口释放…")
+            scheduleReleaseWatch(ports: Set(project.ports.map(\.port)), restartProjectID: id)
         }
-        noticeTemplate = L10n.message("正在重启项目，等待原端口释放…")
-        scheduleReleaseWatch(ports: Set(project.ports.map(\.port)), restartProjectID: id)
     }
 
     private func scheduleReleaseWatch(ports watched: Set<Int>, restartProjectID: String?) {
@@ -442,6 +475,8 @@ final class PortsModel: ObservableObject {
 
     /// 供测试与 UI 预览注入虚拟端口快照，不触发系统扫描。
     func loadPreviewSnapshot(ports: [ListeningPort], projects: [Project]) {
+        usesPreviewSnapshot = true
+        generation += 1  // 丢弃注入快照前已启动的后台扫描结果
         loaded = true
         scanning = false
         apply(Snapshot(ports: ports, projects: projects))

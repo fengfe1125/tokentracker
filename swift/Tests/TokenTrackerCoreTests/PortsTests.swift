@@ -285,10 +285,12 @@ final class PortControlTests: XCTestCase {
 
     func testTerminateSignalsEachProcessOnceAndReportsFailures() {
         let sent = StateBox<[(Int32, Int32)]>([])
+        var second = port([4100]); second.port = 3001
+        var third = port([9]); third.port = 3002
+        let current = [port([4100]), second, third, port([5], uid: 0)]
         let control = PortControl(signal: { pid, sig in sent.value.append((pid, sig)); return pid == 9 ? -1 : 0 },
-                                  currentUID: 501, ownPID: 77)
-        var second = port([4100, 9]); second.port = 3001
-        let failed = control.terminate([port([4100]), second, port([5], uid: 0)])
+                                  rescan: { current }, currentUID: 501, ownPID: 77)
+        let failed = control.terminate([port([4100]), second, third, port([5], uid: 0)])
         XCTAssertEqual(sent.value.map(\.0), [4100, 9])
         XCTAssertTrue(sent.value.allSatisfy { $0.1 == SIGTERM })
         XCTAssertEqual(failed, [9, 5])

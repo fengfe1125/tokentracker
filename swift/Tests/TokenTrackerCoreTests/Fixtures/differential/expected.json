@@ -594,16 +594,6 @@
   ],
   "session_meta": [
     {
-      "tool": "antigravity",
-      "session_id": "ag-sess-1",
-      "title": "检查 Antigravity 扫描器"
-    },
-    {
-      "tool": "claude",
-      "session_id": "s-claude-1",
-      "title": "帮我修一下登录页样式"
-    },
-    {
       "tool": "hermes",
       "session_id": "hermes-sess-1",
       "title": "每日巡检"
@@ -614,11 +604,6 @@
       "title": "临时任务"
     },
     {
-      "tool": "kimi",
-      "session_id": "kimi-1",
-      "title": "把导出按钮挪到右上角"
-    },
-    {
       "tool": "opencode",
       "session_id": "oc-sess-1",
       "title": "重构侧边栏"
@@ -627,11 +612,6 @@
       "tool": "opencode",
       "session_id": "oc-sess-2",
       "title": "修测试"
-    },
-    {
-      "tool": "pi",
-      "session_id": "pi-sess-1",
-      "title": "帮我加一个深色模式"
     }
   ],
   "scan_results": {

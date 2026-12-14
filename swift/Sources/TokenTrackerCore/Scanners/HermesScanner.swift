@@ -92,7 +92,7 @@ public struct HermesScanner: ScannerAdapter {
             } else if row.string("role") == "tool", let callID = row.stringOrNil("tool_call_id") {
                 var status = ActivityNormalizer.status(row["effect_disposition"])
                 if status == "unknown" { status = "success" }
-                updated += try store.completeActivity(agent: name, callID: callID,
+                updated += try store.completeActivity(agent: name, sessionID: row.string("session_id"), callID: callID,
                     status: status, endedAt: ts == 0 ? nil : ts)
             }
         }

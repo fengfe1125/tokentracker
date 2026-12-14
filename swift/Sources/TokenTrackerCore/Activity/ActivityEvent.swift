@@ -42,7 +42,7 @@ public struct ActivityEvent: Equatable, Sendable {
 }
 
 public enum ActivityNormalizer {
-    public static let parserVersion = 3
+    public static let parserVersion = 4
 
     public static func eventKind(for rawName: String) -> ActivityKind {
         ["skill", "skill_view"].contains(rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())

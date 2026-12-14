@@ -16,7 +16,7 @@ import Darwin
 #endif
 
 public final class UsageStore {
-    public static let schemaVersion: Int32 = 9
+    public static let schemaVersion: Int32 = Int32(TokenTrackerCore.schemaVersion)
     public static let migrationBackupsKept = 2
     /// Completion lookups otherwise scan an agent's whole history (or the whole
     /// table) for every tool result during a backfill.
@@ -94,7 +94,7 @@ public final class UsageStore {
             }
         }
         conn = try SQLiteConnection(path: path)
-        // 库里有项目路径与会话标题（取自首条提问），只允许本人读写。
+        // 库里有项目路径与来源提供的会话标题，只允许本人读写。
         // SQLite 的日志文件沿用库文件权限。
         // 首次收紧（旧版本建的 0644 库）时，一并收紧同目录的迁移备份。
         if path != ":memory:", Self.restrictToOwner(path) { restrictMigrationBackups() }
@@ -206,6 +206,13 @@ public final class UsageStore {
             }
             if !eventColumns.contains("timing_quality") {
                 _ = try conn.execute("ALTER TABLE usage_events ADD COLUMN timing_quality TEXT NOT NULL DEFAULT ''")
+            }
+            if legacy && version < 10 {
+                // These scanners previously used the first message as the title.
+                _ = try conn.execute("""
+                    DELETE FROM session_meta
+                    WHERE tool IN ('claude','codex','pi','kimi','antigravity')
+                    """)
             }
             if legacy && version < 6 {
                 _ = try conn.execute("UPDATE usage_events SET provider='anthropic' WHERE tool='claude' AND provider=''")
@@ -553,12 +560,12 @@ public final class UsageStore {
     }
 
     @discardableResult
-    public func completeActivity(agent: String, callID: String, status: String = "success",
+    public func completeActivity(agent: String, sessionID: String, callID: String, status: String = "success",
                                  endedAt: Int64? = nil, durationMs inputDuration: Int64? = nil) throws -> Int {
         guard !callID.isEmpty, ["success", "error", "denied", "unknown"].contains(status),
               let row = try conn.queryOne(
                 "SELECT id,started_at,status,ended_at,duration_ms FROM agent_activity_events "
-                    + "WHERE agent=? AND call_id=? ORDER BY id DESC LIMIT 1", [agent, callID]) else { return 0 }
+                    + "WHERE agent=? AND session_id=? AND call_id=? ORDER BY id DESC LIMIT 1", [agent, sessionID, callID]) else { return 0 }
         return try applyActivityCompletion(row: row, status: status, endedAt: endedAt, inputDuration: inputDuration)
     }
 
@@ -602,7 +609,7 @@ public final class UsageStore {
         return dict
     }
 
-    /// 会话标题（首个 user 消息等）。只在内容变化时更新，幂等。
+    /// 仅用于来源提供的独立会话标题，禁止传入用户消息。只在内容变化时更新，幂等。
     /// onlyIfMissing：增量扫描只看到会话的后半段，不能用后面的消息顶掉首条消息的标题。
     public func setSessionTitle(tool: String, sessionID: String, title: String,
                                 onlyIfMissing: Bool = false) throws {

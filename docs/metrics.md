@@ -4,6 +4,8 @@
 
 每条事件使用四个互不重叠的字段：`input`（非缓存输入）、`output`、`cache_read`、`cache_write`。所有统计 API 的行新增 `tokens`，等于四项之和；保留原字段。推理 Token 已包含于输出时不额外累加。
 
+费率缺失与显式零费率分开处理。任何有用量的类别缺少费率时，整条事件保留为未计价，后续可在目录补齐后重新计价。零用量类别无需费率。旧版已按零费率入账的历史费用无法仅靠账本区分免费与缺失，升级不自动重写。
+
 估算费用按四项分别乘以共享本地价格目录 `~/.tokentracker/prices.json` 中供应商、模型和事件时间对应的费率，再除以一百万。App 与 CLI 使用同一目录。App 每 24 小时检查一次公开供应商价格页，保存来源、获取时间、生效时间和历史版本。缺少精确供应商／模型匹配或观察区间跨越费率版本时保留 Token、费用未计价；不使用通用默认价或子串匹配。原名无匹配时，依次把以下形式当作新的精确名再查一次：去掉最后一个 `/` 及之前的转发前缀（`workbuddy/deepseek-v4.1-flash`、`codex/gpt-6.1-sol`）；已知的来源别名（`deepseek-v4.1-flash` → DeepSeek API 名 `deepseek-flash`，见 `PriceTable.knownModelAliases`）；去掉一个推理强度后缀 `-minimal/-low/-medium/-high/-xhigh`（Antigravity 的 `gemini-4-neon-xhigh`、`claude-opus-5-5-medium`）。来源记录的供应商通常是客户端而非模型所属方，此时若该供应商下无此模型，则仅在目录中唯一一家供应商有该模型时计价，并以该供应商入库。其他后缀（`grok-4.7@500k`、`-tiered-high`、`-free`）和私有模型（Qoder `qmodel_*`、`codex-auto-review`）仍未计价；经转发的费用按官方费率估算，可能与转发服务的实际计费不同。
 
 价格源：Anthropic、DeepSeek、Moonshot、xAI、OpenAI、Google Gemini（`ai.google.dev/gemini-api/docs/pricing`，取 Standard 付费列）与 MiniMax（`platform.minimax.io/docs/guides/pricing`，取 Standard 表、512k 以内档位与永久折扣后价格）。OpenAI 旗舰表分短/长上下文时取短上下文列与最短缓存写入档。

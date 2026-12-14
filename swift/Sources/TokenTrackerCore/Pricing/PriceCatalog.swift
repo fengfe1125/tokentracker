@@ -573,7 +573,7 @@ private enum OfficialPriceParser {
                       row.indices.contains(inputIndex), row.indices.contains(outputIndex),
                       let input = money(row[inputIndex]).first,
                       let output = money(row[outputIndex]).first else { continue }
-                let cacheRead = cacheReadIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil } ?? 0
+                let cacheRead = cacheReadIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
                 let cacheWrite = writeIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
                     ?? input * 1.25
                 let conditions = ["Standard API rates; uses the 5 minute cache-write tier when listed, otherwise applies the documented 1.25x input rate.",
@@ -608,12 +608,11 @@ private enum OfficialPriceParser {
                     ?? inputIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
                 let output = row.indices.contains(outputIndex) ? money(row[outputIndex]).first : nil
                 guard let inputMiss, let output else { continue }
-                let cacheRead = value("cache hit") ?? value("cached input") ?? 0
+                let cacheRead = value("cache hit") ?? value("cached input")
                 let cacheWriteIndex = header.indices.first(where: {
                     header[$0].contains("write") && isFiveMinuteTier(header[$0])
                 })
                 let cacheWrite5m = cacheWriteIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
-                    ?? 0
                 let conditions = cacheWriteIndex == nil
                     ? ["The published model row has no separate cache-write rate.",
                        "A log without cache TTL or service tier is an estimate."]
@@ -639,7 +638,7 @@ private enum OfficialPriceParser {
                         rates: k3
                             ? PriceRate(input: values[3], output: values[4], cacheRead: values[2], cacheWrite: values[0])
                             : PriceRate(input: values.count > 1 ? values[1] : values[0], output: values.last ?? 0,
-                                        cacheRead: values.count > 1 ? values[0] : 0),
+                                        cacheRead: values.count > 1 ? values[0] : nil),
                         sourceURL: url,
                         conditions: ["Official tier or cache TTL is not fully identified in source logs; estimate uses the standard row."]))
                 }
@@ -684,7 +683,7 @@ private enum OfficialPriceParser {
             let aliases = model == "deepseek-flash" ? deepSeekFlashAliases : []
             return PriceCandidate(provider: "deepseek", model: model, aliases: aliases,
                 rates: PriceRate(input: input, output: output,
-                                 cacheRead: rates["cache_read"] ?? 0, cacheWrite: input),
+                                 cacheRead: rates["cache_read"], cacheWrite: input),
                 sourceURL: url,
                 conditions: ["Estimate uses the documented off-peak API tier.",
                              "Cache-write tokens use the documented cache-miss input rate.",
@@ -763,8 +762,8 @@ private enum OfficialPriceParser {
                                         options: .regularExpression) != nil,
                           let input = money(row[inputIndex]).first,
                           let output = money(row[outputIndex]).first else { continue }
-                    let cached = cacheReadIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil } ?? 0
-                    let cacheWrite = cacheWriteIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil } ?? 0
+                    let cached = cacheReadIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
+                    let cacheWrite = cacheWriteIndex.flatMap { row.indices.contains($0) ? money(row[$0]).first : nil }
                     let conditions = shortContext
                         ? ["Estimate uses the standard short-context API rate and the shortest cache-write TTL tier.",
                            "Long-context, batch, fast-mode, and regional modifiers are not inferred without request details."]
@@ -832,7 +831,7 @@ private enum OfficialPriceParser {
             let expiry = [input.throughMs, output.throughMs, cache?.throughMs].compactMap { $0 }.min()
             result.append(PriceCandidate(provider: "google", model: heading.1, aliases: [],
                 rates: PriceRate(input: input.current, output: output.current,
-                                 cacheRead: cache?.current ?? 0, cacheWrite: input.current),
+                                 cacheRead: cache?.current, cacheWrite: input.current),
                 sourceURL: url, conditions: conditions, effectiveAtMs: nil, expiresAtMs: expiry))
             let dates = Set([input.starting, output.starting, cache?.starting].compactMap { $0?.atMs })
             for date in dates.sorted() {
@@ -842,8 +841,8 @@ private enum OfficialPriceParser {
                     return rate.current
                 }
                 result.append(PriceCandidate(provider: "google", model: heading.1, aliases: [],
-                    rates: PriceRate(input: value(input) ?? 0, output: value(output) ?? 0,
-                                     cacheRead: value(cache) ?? 0, cacheWrite: value(input) ?? 0),
+                    rates: PriceRate(input: value(input), output: value(output),
+                                     cacheRead: value(cache), cacheWrite: value(input)),
                     sourceURL: url, conditions: conditions + ["Effective date as published on the official page (00:00 US Pacific)."],
                     effectiveAtMs: date))
             }
@@ -925,7 +924,7 @@ private enum OfficialPriceParser {
                 if discounted { conditions.append("Uses the published discounted price.") }
                 result.append(PriceCandidate(provider: "minimax", model: match[1], aliases: [],
                     rates: PriceRate(input: input, output: output,
-                                     cacheRead: price(cacheIndex) ?? 0, cacheWrite: input),
+                                     cacheRead: price(cacheIndex), cacheWrite: input),
                     sourceURL: url, conditions: conditions))
             }
         }

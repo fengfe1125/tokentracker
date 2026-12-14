@@ -482,7 +482,7 @@ public struct CodexScanner: ScannerAdapter {
     }
 
     struct RolloutEvent {
-        var key: String?
+        var key: String
         var sid = ""
         var turn = ""
         var model = ""
@@ -493,7 +493,6 @@ public struct CodexScanner: ScannerAdapter {
         var durationMs: Int64?
         var ttftMs: Int64?
         var timingQuality = ""
-        var title: String?
     }
 
     private func readRolloutEntries(_ path: String) -> [(Int, [String: Any])] {
@@ -527,7 +526,6 @@ public struct CodexScanner: ScannerAdapter {
         }
         var fallbackSeen = Set<FallbackKey>()
         var seenResponseIDs = Set<String>()
-        var title: String?
 
         // 新版 Codex 同时输出 token_usage_record 与 event_msg/token_count；
         // 只要 rollout 中存在有效的 token_count，就沿用它以免重复计数，仅在缺失时回退 token_usage_record。
@@ -541,10 +539,6 @@ public struct CodexScanner: ScannerAdapter {
         }
 
         for (lineno, obj) in entries {
-            if title == nil {
-                let text = userText(obj)
-                if !text.isEmpty { title = text }
-            }
             let payload = obj["payload"] as? [String: Any] ?? [:]
             let kind = obj["type"] as? String
             let lineTs = timestamp(obj["timestamp"])
@@ -698,9 +692,6 @@ public struct CodexScanner: ScannerAdapter {
                                        counts: finalCounts, project: project, quality: quality,
                                        durationMs: durationMs, ttftMs: ttftMs, timingQuality: timingQuality))
         }
-        if let title {
-            events.append(RolloutEvent(key: nil, sid: sid, project: project, title: title))
-        }
         return events
     }
 
@@ -853,7 +844,7 @@ public struct CodexScanner: ScannerAdapter {
                 added += change.added; updated += change.updated
             } else if CodexScanner.toolOutputTypes.contains(itemType) {
                 guard !callID.isEmpty, !pairedCallIDs.contains(callID) else { continue }
-                updated += try store.completeActivity(agent: name, callID: callID,
+                updated += try store.completeActivity(agent: name, sessionID: sid, callID: callID,
                                                        status: responseOutputStatus(payload),
                                                        endedAt: ts)
             }
@@ -984,12 +975,7 @@ public struct CodexScanner: ScannerAdapter {
             }
             for event in rolloutEvents(canonicalPath: effectiveCanonical, entries: entries,
                                        streamStartsByThread: streamStartsByThread) {
-                guard let key = event.key else {   // 会话标题事件：首个真实用户消息
-                    if let title = event.title {
-                        try store.setSessionTitle(tool: name, sessionID: event.sid, title: title)
-                    }
-                    continue
-                }
+                let key = event.key
                 // 只有经过校验的非空 payload 才有权替换。
                 let previousJSONL = try jsonlCounts(store, sid: event.sid, turn: event.turn)
                 let (a, u) = try put(store, prices, key: key, sid: event.sid, turn: event.turn,

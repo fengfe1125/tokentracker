@@ -48,7 +48,8 @@ final class AntigravityUITests: XCTestCase {
         XCTAssertEqual(rows.count, 1)
         let rowModel = SessionRowModel(row: rows[0])
         XCTAssertEqual(rowModel.toolName, "Antigravity")
-        XCTAssertEqual(rowModel.title, "实现 Antigravity 用量与会话记录")
+        XCTAssertNil(rows[0].title)
+        XCTAssertEqual(rowModel.title, "DemoProject")
         XCTAssertEqual(rowModel.folderShort, "DemoProject")
         XCTAssertTrue(rowModel.isUnpriced)
         XCTAssertEqual(rowModel.costLabel, L10n.text("未计价"))
@@ -58,6 +59,7 @@ final class AntigravityUITests: XCTestCase {
         guard let outDir = ProcessInfo.processInfo.environment["TT_VERIFY_ANTIGRAVITY_UI_DIR"],
               !outDir.isEmpty else { return }
 
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         _ = NSApplication.shared
         let state = AppState(dbPath: dbPath)
         state.range = "all"

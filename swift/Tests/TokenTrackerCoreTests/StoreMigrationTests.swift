@@ -10,6 +10,29 @@ import XCTest
 @testable import TokenTrackerCore
 
 final class StoreMigrationTests: XCTestCase {
+    func testV10RemovesMessageTitlesOnlyAfterBackup() throws {
+        let tmp = try TempDir()
+        do {
+            let old = try tmp.store()
+            for tool in ["claude", "codex", "antigravity", "pi", "kimi", "opencode", "hermes"] {
+                try old.setSessionTitle(tool: tool, sessionID: "test", title: "fixture")
+            }
+            try old.putEvent(tool: "claude", srcKey: "test", input: 42)
+            _ = try old.conn.execute("PRAGMA user_version=9")
+            try old.conn.commit()
+        }
+        let upgraded = try tmp.store()
+        XCTAssertEqual(try upgraded.conn.scalarInt("PRAGMA user_version"), 10)
+        XCTAssertEqual(try upgraded.stats().total.tokens, 42)
+        XCTAssertEqual(try upgraded.conn.query("SELECT tool FROM session_meta ORDER BY tool").map { $0.string("tool") },
+                       ["hermes", "opencode"])
+        let backup = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: tmp.url.path)
+            .first { $0.hasPrefix("usage.db.v9.backup-") && $0.hasSuffix(".db") })
+        let original = try SQLiteConnection(path: tmp.path(backup))
+        XCTAssertEqual(try original.scalarInt("SELECT COUNT(*) FROM session_meta"), 7)
+        XCTAssertEqual(try original.scalarInt("PRAGMA user_version"), 9)
+    }
+
     private let oldSchema = """
     CREATE TABLE usage_events (
      id INTEGER PRIMARY KEY, tool TEXT NOT NULL, session_id TEXT DEFAULT '',

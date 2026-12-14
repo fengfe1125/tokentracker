@@ -140,6 +140,45 @@ final class ByteLineReader {
     }
 }
 
+/// 全扫和增量扫描使用相同的原始字节位置。行号仅用于识别旧账本的兜底键。
+func scanJSONLWithOffsets(_ path: String, visit: (Int, Int64, [String: Any]) throws -> Void) throws -> Int64 {
+    guard let reader = ByteLineReader(path: path, offset: 0) else {
+        throw CocoaError(.fileReadUnknown)
+    }
+    var number = 0
+    var end: Int64 = 0
+    while let line = reader.readLine() {
+        number += 1
+        end = line.offset + Int64(line.data.count)
+        if line.data.allSatisfy({ $0 == 10 || $0 == 13 || $0 == 32 || $0 == 9 }) { continue }
+        if let obj = parseJSONLine(line.data) {
+            try visit(number, line.offset, obj)
+        } else if !line.terminated {
+            return line.offset
+        }
+    }
+    return end
+}
+
+extension UsageStore {
+    /// 只在原始行仍可定位时转换旧键。两个旧键并存时，仅合并计数和模型一致的记录。
+    func migrateFallbackKey(tool: String, prefix: String, line: Int, offset: Int64) throws {
+        let old = "\(prefix)\(line)"
+        let new = "\(prefix)b\(offset)"
+        guard let original = try conn.queryOne("SELECT * FROM usage_events WHERE tool=? AND src_key=?", [tool, old]) else { return }
+        if let existing = try conn.queryOne("SELECT * FROM usage_events WHERE tool=? AND src_key=?", [tool, new]) {
+            guard original.string("session_id") == existing.string("session_id"),
+                  original.string("model") == existing.string("model"),
+                  Self.tokenColumns.allSatisfy({ original.int($0) == existing.int($0) }) else { return }
+            _ = try conn.execute("DELETE FROM usage_events WHERE id=?", [original.int("id")])
+        } else {
+            _ = try conn.execute("UPDATE usage_events SET src_key=? WHERE id=?", [new, original.int("id")])
+        }
+        _ = try conn.execute("UPDATE OR IGNORE project_sources SET src_key=? WHERE tool=? AND src_key=?", [new, tool, old])
+        _ = try conn.execute("DELETE FROM project_sources WHERE tool=? AND src_key=?", [tool, old])
+    }
+}
+
 /// read_jsonl_delta：从字节偏移（必须是行边界）增量读，只解析新增完整行。
 /// 返回 (items, newOffset)；items 为 (行起始偏移, dict)。
 /// 偏移失效（截断/轮转/不在行边界）返回 ([], -1)。

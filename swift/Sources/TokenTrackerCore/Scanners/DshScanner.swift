@@ -112,6 +112,7 @@ public struct DshScanner: ScannerAdapter {
                         outcome.activityUpdated += change.updated
                     }
                 } else if type == "tool/result" {
+                    let sid = sessionID.isEmpty ? fallbackID : sessionID
                     let data = obj["data"] as? [String: Any] ?? [:]
                     let ended = jsonOrInt(obj["time"], data["time"])
                     let durationMs = (data["durationMs"] as? NSNumber)?.int64Value
@@ -130,7 +131,7 @@ public struct DshScanner: ScannerAdapter {
                                 status = ((part["isError"] as? Bool) == true || data["error"] != nil) ? "error" : "success"
                             }
                             outcome.activityUpdated += try store.completeActivity(
-                                agent: name, callID: callID, status: status,
+                                agent: name, sessionID: sid, callID: callID, status: status,
                                 endedAt: ended == 0 ? nil : ended, durationMs: durationMs)
                         }
                     } else {
@@ -138,7 +139,7 @@ public struct DshScanner: ScannerAdapter {
                         var status = ActivityNormalizer.status(jsonOrAny(data["status"], data["error"]))
                         if status == "unknown" { status = data["error"] == nil ? "success" : "error" }
                         outcome.activityUpdated += try store.completeActivity(
-                            agent: name, callID: callID, status: status,
+                            agent: name, sessionID: sid, callID: callID, status: status,
                             endedAt: ended == 0 ? nil : ended, durationMs: durationMs)
                     }
                 } else if type == "assistant/chunk" || type == "assistant/message" {

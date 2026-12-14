@@ -75,7 +75,6 @@ public struct KimiScanner: ScannerAdapter {
             let sessionID = String(filename.dropFirst("session_".count).dropLast(".jsonl".count))
             var project = ""
             var modelHint = ""
-            var title: String?
             var lastStepStartTs: Int64?
             for (_, obj) in iterJSONL(path) {
                 let kind = obj["kind"] as? String
@@ -131,17 +130,13 @@ public struct KimiScanner: ScannerAdapter {
                     var status = ActivityNormalizer.status(jsonOrAny(payload["status"], payload["error"]))
                     if status == "unknown" { status = payload["error"] == nil ? "success" : "error" }
                     outcome.activityUpdated += try store.completeActivity(
-                        agent: name, callID: callID, status: status,
+                        agent: name, sessionID: sessionID, callID: callID, status: status,
                         endedAt: activityTS == 0 ? nil : activityTS,
                         durationMs: (payload["durationMs"] as? NSNumber)?.int64Value)
                     if activityTS > 0 { lastStepStartTs = activityTS }
                 }
                 if kind == "event" && envelope["type"] as? String == "turn.started" {
                     if activityTS > 0 { lastStepStartTs = activityTS }
-                    if title == nil, let prompt = payload["prompt"] as? String,
-                       !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        title = cleanSessionTitle(prompt)
-                    }
                 }
                 if kind == "event" && envelope["type"] as? String == "event.session.created" {
                     let session = payload["session"] as? [String: Any] ?? [:]
@@ -176,9 +171,6 @@ public struct KimiScanner: ScannerAdapter {
                     durationMs: durationMs, ttftMs: nil, timingQuality: durationMs != nil ? "derived" : "")
             }
             cursor[path] = statKey.asDict
-            if let title {
-                try store.setSessionTitle(tool: name, sessionID: sessionID, title: title)
-            }
         }
         return outcome
     }

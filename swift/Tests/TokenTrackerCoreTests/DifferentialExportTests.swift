@@ -21,7 +21,7 @@ final class DifferentialExportTests: XCTestCase {
         XCTAssertEqual(Set(export.scanResults.keys),
                        ["claude", "codex", "opencode", "dsh", "hermes", "kimi", "pi", "antigravity"])
         XCTAssertEqual(export.events.count, 21)
-        XCTAssertEqual(export.sessionMeta.count, 8)
+        XCTAssertEqual(export.sessionMeta.map(\.tool), ["hermes", "hermes", "opencode", "opencode"])
         XCTAssertEqual(export.snapshots.count, 4)
     }
 
