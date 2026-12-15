@@ -88,6 +88,11 @@ struct IntegrationsSettingsSection: View {
                 .background(Color.sunkSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            SettingsSection("Claude Code") {
+                SettingsToggle(L10n.text("显示 Claude Code 本机额度"),
+                               detail: L10n.text("只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。关闭后立即停止显示本机快照。"),
+                               isOn: $state.claudeLocalQuotaEnabled)
+            }
             reminderSection
             hooksSection
             notesDisclosure

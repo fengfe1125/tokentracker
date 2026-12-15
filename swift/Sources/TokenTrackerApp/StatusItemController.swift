@@ -19,10 +19,6 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     private static let healDelay = 10.0      // 图标不可见多久后触发自愈
     private static let healBackoff = 30.0    // 自愈失败后的重试退避
     private static let nudgeInterval = 60.0  // 无条件重排轻推间隔
-    private static let accent = NSColor(calibratedRed: Double(0xD9) / 255,
-                                        green: Double(0x77) / 255,
-                                        blue: Double(0x57) / 255, alpha: 1)
-
     private unowned let appState: AppState
     private var cancellables: [AnyCancellable] = []
 
@@ -64,7 +60,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
         appState.$today
             .combineLatest(appState.$quotaEntries, appState.$scanning, appState.$settings)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _, _, _ in self?.render() }
+            .sink { [weak self] _, _, _, _ in self?.animTick() }
             .store(in: &cancellables)
         appState.onTokensChanged = { [weak self] in self?.flashStart = Date() }
     }
@@ -76,11 +72,11 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     }
     private var compact: Bool { appState.prefs.menubarCompact }
     private var style: MenuBarStyle { appState.prefs.menubarStyle }
-    private var yi: Bool { appState.prefs.unitYi }
+    private var yi: Bool { !L10n.isEnglish }
 
     private var currentDisplay: MenuBarDisplay {
         MenuBarFmt.display(today: appState.today, entries: appState.quotaEntries,
-                           provider: provider, yi: yi && !L10n.isEnglish)
+                           provider: provider, yi: yi)
     }
 
     static var labels: MenuBarLabels {
@@ -99,11 +95,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 
     private func color(for role: String) -> NSColor {
         switch role {
-        case "bolt", "tokens": return Self.accent
-        case "ink": return .labelColor
+        case "bolt", "tokens", "quota_ok", "ink": return .labelColor
         case "dim", "glyph", "cost": return .secondaryLabelColor
         case "marker": return .tertiaryLabelColor
-        case "quota_ok": return .systemGreen
         case "quota_warn": return .systemOrange
         case "quota_crit": return .systemRed
         case "quota_none": return .tertiaryLabelColor
@@ -331,12 +325,6 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
-    private var pulseActive: Bool {
-        guard let best = MenuBarFmt.bestWindow(
-            appState.quotaEntries.first { $0.id == provider }) else { return false }
-        return (best.pct ?? 0) >= MenuBarFmt.critPct
-    }
-
     /// 闪光进度 0..1；已结束返回 nil 并清状态。
     private var flashProgress: Double? {
         guard let flashStart else { return nil }
@@ -349,19 +337,18 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     }
 
     /// 按需启停动画计时器（空闲零开销）。
-    func syncAnim() {
+    private func syncAnim(active: Bool) {
         if statusItem == nil || reduceMotion {
             stopAnim()
             return
         }
-        let want = appState.scanning || flashStart != nil || pulseActive
-        if want && animTimer == nil {
+        if active && animTimer == nil {
             animTimer = Timer.scheduledTimer(withTimeInterval: Self.animInterval,
                                              repeats: true) { _ in
                 // Timer 在主 runloop 上触发（调度时处于主线程）
                 MainActor.assumeIsolated { [weak self] in self?.animTick() }
             }
-        } else if !want {
+        } else if !active {
             stopAnim()
         }
     }
@@ -372,17 +359,19 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     }
 
     private func animTick() {
-        var spin: Int?
-        if appState.scanning {
-            let origin = scanStarted ?? Date()
-            spin = Int(Date().timeIntervalSince(origin) / Self.animInterval)
-        }
+        let now = Date()
+        let scanning = appState.scanning && currentDisplay.quota != nil
+        scanStarted = scanning ? (scanStarted ?? now) : nil
+        let spin = scanStarted.map { Int(now.timeIntervalSince($0) / Self.animInterval) }
         let flash = flashProgress
-        let pulse = pulseActive ? MenuBarFmt.pulseAlpha(Date().timeIntervalSince1970) : nil
-        if !(appState.scanning || flash != nil || pulse != nil) {
-            stopAnim()
+        let pulse = !scanning && currentDisplay.quota?.urgency == .crit
+            ? MenuBarFmt.pulseAlpha(now.timeIntervalSince1970) : nil
+        syncAnim(active: scanning || flash != nil || pulse != nil)
+        if reduceMotion {
+            render()
+        } else {
+            render(spin: spin, flash: flash, pulse: pulse)
         }
-        render(spin: spin, flash: flash, pulse: pulse)
     }
 
     // ------------------------------------------------------------ 自愈 ----
@@ -443,8 +432,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 
     /// 每 5s 一件事：渲染 / 动画启停 / 自愈检查 / 周期轻推。
     func tickMain() {
-        if animTimer == nil { render() }   // 动画运行中由计时器负责渲染
-        syncAnim()
+        if animTimer == nil || reduceMotion { animTick() }
         checkVisibility()
         if Date().timeIntervalSince(lastNudge) >= Self.nudgeInterval {
             lastNudge = Date()
@@ -478,7 +466,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
         riskItem?.isHidden = risks.isEmpty
         if let todayItem {
             todayItem.attributedTitle = attributed(
-                MenuBarFmt.todayLineSegments(appState.today, yi: (yi && !L10n.isEnglish)).map { MenuBarSegment(L10n.label($0.text), $0.role) })
+                MenuBarFmt.todayLineSegments(appState.today, yi: yi).map { MenuBarSegment(L10n.label($0.text), $0.role) })
         }
         let entries = Array(appState.quotaEntries.prefix(Self.maxQuotaLines))
         for (index, item) in quotaItems.enumerated() {
@@ -510,8 +498,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
             item.indentationLevel = 1
             item.image = MenuBarStyleRenderer.image(
                 display: MenuBarStylePreview.sample(provider: provider, entries: appState.quotaEntries,
-                                                    yi: yi && !L10n.isEnglish),
-                style: option, compact: false, anim: MenuBarAnimation(), labels: Self.labels)
+                                                    yi: yi),
+                style: option, compact: compact, anim: MenuBarAnimation(), labels: Self.labels)
             sub.addItem(item)
         }
         sub.addItem(.separator())
@@ -575,10 +563,5 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
         guard let pid = sender.representedObject as? String, pid != provider else { return }
         appState.updateSetting(key: "menubar_provider", value: pid)
         render()
-    }
-
-    /// 扫描状态变化时记住起点（旋转指示计帧）。
-    func noteScanningStarted() {
-        scanStarted = Date()
     }
 }

@@ -261,6 +261,21 @@ final class MenuBarStyleTests: XCTestCase {
                           windows: [MenuBarQuotaWindow(pct: pct, source: source, stale: false, label: "5h")])
     }
 
+    func testStatusCountUsesUnroundedUnitBoundaries() {
+        let cases: [(Int64, String)] = [
+            (9_999, "9,999"), (10_000, "1.0万"), (999_999, "100.0万"),
+            (1_005_000, "101万"), (44_120_000, "4412万"), (99_999_999, "10000万"),
+            (100_000_000, "1.00亿"), (1_000_000_000, "10.0亿")
+        ]
+        for (tokens, expected) in cases {
+            let today = MenuBarToday(tokens: tokens, cost: 0)
+            XCTAssertEqual(MenuBarFmt.display(today: today, entries: [], provider: "tokens", yi: true).tokensText,
+                           expected)
+            XCTAssertEqual(MenuBarFmt.todayLineSegments(today, yi: true)[1].text, expected)
+        }
+        XCTAssertEqual(MenuBarFmt.statusTokens(44_120_000, yi: false), "44.12M")
+    }
+
     func testStyleSettingFallsBackToNative() {
         XCTAssertEqual(MenuBarStyle.default, .native)
         XCTAssertEqual(MenuBarStyle(setting: nil), .native)

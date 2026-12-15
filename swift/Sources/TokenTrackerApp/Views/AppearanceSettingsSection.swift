@@ -95,8 +95,13 @@ struct AppearanceSettingsSection: View {
             }
             SettingsDivider()
             MenuBarStylePicker(state: state)
-                .disabled(provider == "tokens")
-                .opacity(provider == "tokens" ? 0.5 : 1)
+            if provider == "tokens" {
+                Text(L10n.text("仅显示数字时不应用样式。选择平台后即可看到配额图形。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+            }
             SettingsDivider()
             SettingsToggle(L10n.text("紧凑标题"), isOn: binding("menubar_compact"))
             SettingsDivider()

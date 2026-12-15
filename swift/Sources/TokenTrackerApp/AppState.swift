@@ -157,6 +157,17 @@ final class AppState: ObservableObject {
     private var cachedScopeHour: Date?
     private var cachedScopes: [OverviewQueryLoader.ScopeKey: OverviewQueryLoader.ScopeSnapshot] = [:]
     private var sessionsGeneration = 0
+    private static let localQuotaKey = "tt.claudeLocalQuota"
+    private var serviceCards: [SubscriptionCard] = []
+    private var localQuota: SubscriptionCard?
+    private var localRead: Task<Void, Never>?
+    @Published var claudeLocalQuotaEnabled = false {
+        didSet {
+            guard oldValue != claudeLocalQuotaEnabled else { return }
+            if !isPreview { UserDefaults.standard.set(claudeLocalQuotaEnabled, forKey: Self.localQuotaKey) }
+            refreshLocalQuota()
+        }
+    }
     private var quotaBusy = false
     private var quotaPending = false
     /// 订阅查询（预览模式为 nil，改用虚构卡片）
@@ -292,6 +303,7 @@ final class AppState: ObservableObject {
         if !preview, let data = UserDefaults.standard.data(forKey: Self.removedKey) {
             removedSessionIDs = (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
         }
+        claudeLocalQuotaEnabled = !preview && UserDefaults.standard.bool(forKey: Self.localQuotaKey)
         let previewHome = (path as NSString).deletingLastPathComponent
         // A development run can isolate preferences (e.g. disable publishing)
         // while still using the real usage database and normal official login.
@@ -311,7 +323,8 @@ final class AppState: ObservableObject {
             : CodexAccountSwitcher())
         subscriptionService = preview ? nil : SubscriptionService()
         if preview {
-            subscriptionCards = SubscriptionCard.previewCards()
+            serviceCards = SubscriptionCard.previewCards()
+            subscriptionCards = serviceCards
             quotaEntries = QuotaRefresh.menuEntries(subscriptionCards)
         }
         settings = settingsStore.effective()
@@ -976,9 +989,29 @@ final class AppState: ObservableObject {
         return hours
     }
 
+    // 本机额度仅参与展示。关闭时立即撤下快照，异步读取完成后也不能恢复。
+    private func refreshLocalQuota() {
+        localRead?.cancel()
+        guard claudeLocalQuotaEnabled else {
+            localQuota = nil
+            publishSubscriptions(serviceCards)
+            return
+        }
+        let home = isPreview ? (readStore.path as NSString).deletingLastPathComponent : NSHomeDirectory()
+        let env = isPreview ? [:] : ProcessInfo.processInfo.environment
+        localRead = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let card = await Task.detached { ClaudeLocalQuota.read(home: home, env: env) }.value
+            guard let self, !Task.isCancelled, self.claudeLocalQuotaEnabled else { return }
+            self.localQuota = card
+            self.publishSubscriptions(self.serviceCards)
+        }
+    }
+
     /// 订阅配额与余额：每分钟重新发现来源，到期账号才查询（成功缓存 5 分钟）。
     /// force = 设置页「重新发现」或账号切换后，跳过 5 分钟缓存（仍遵守 Retry-After）。
     func refreshQuotas(force: Bool = false) {
+        if claudeLocalQuotaEnabled { refreshLocalQuota() }
         guard let service = subscriptionService else { return }
         guard !quotaBusy else { quotaPending = quotaPending || force; return }
         quotaBusy = true
@@ -1007,7 +1040,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func publishSubscriptions(_ cards: [SubscriptionCard]) {
+    private func publishSubscriptions(_ official: [SubscriptionCard]) {
+        serviceCards = official
+        let cards = ClaudeLocalQuota.adding(localQuota, to: official)
         if subscriptionCards != cards { subscriptionCards = cards }
         let entries = QuotaRefresh.menuEntries(cards)
         if quotaEntries != entries { quotaEntries = entries }
