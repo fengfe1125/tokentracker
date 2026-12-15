@@ -10,12 +10,12 @@
   - 按事件明细扫描：`ClaudeScanner`（`~/.claude/projects/**/*.jsonl`）、`CodexScanner`（`~/.codex/sessions/**/*.jsonl` 与 `logs_*.sqlite`，同 turn 优先 JSONL）、`KimiScanner`（`~/.kimi-code/server/events/session_*.jsonl`）、`DshScanner`（`~/.dsh/sessions/**/session.jsonl.zstd`，需系统 `zstd`）、`PiScanner`（`~/.pi/agent/sessions/**/*.jsonl`）、`AntigravityScanner`（`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`，另含 T3 Code 以 ACP 模式启动的隔离目录 `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`，工作区由 `AntigravityWorkspaceMap` 合并 Antigravity 自带 `conversation_summaries.db`（只读 `conversation_id` / `workspace_uris`）与可选 Hook 映射，Hook 优先）。
   - 按累计快照差量扫描：`OpencodeScanner`（`~/.local/share/opencode/opencode.db`）、`HermesScanner`（`~/.hermes/**/*.db`）。
 - **桌面 App 架构与界面（`TokenTrackerApp/`）**：
-  - **顶栏导航主窗口（`RootView` / `TopTabBar`）**：无侧栏，适配 macOS 26 统一无分隔线标题栏；顶栏居中 6 个主视图（`概览`、`项目`、`端口`、`活动`、`报告`、`账号`，快捷键 `⌘1`–`⌘6`）与右侧扫描按钮（`⌘R`），外加 `设置`。顶栏下方为固定高度页面栏，`概览 / 项目 / 活动` 共用全局时间范围（今天 / 近 7 天 / 本月 / 全部）与 Agent 筛选胶囊栏（`ScopeToolbar`）。会话详情与活动明细均在主窗口内下钻。
+  - **顶栏导航主窗口（`RootView` / `TopTabBar`）**：无侧栏，适配 macOS 26 统一无分隔线标题栏；顶栏居中 7 个主视图（`概览`、`项目`、`端口`、`活动`、`报告`、`账号`、`会话`，快捷键 `⌘1`–`⌘7`）与右侧扫描按钮（`⌘R`），外加 `设置`。顶栏下方为固定高度页面栏，`概览 / 项目 / 活动 / 会话` 共用全局时间范围（今天 / 近 7 天 / 本月 / 全部）与 Agent 筛选胶囊栏（`ScopeToolbar`）。会话详情与活动明细均在主窗口内下钻。
   - **概览（`OverviewView`）**：主指标大数字 + 趋势区（今天活跃小时 ≤ 2 时自动展示 `TodayPulseView` 实时脉冲面板，含较昨日同刻对比、24 小时迷你节奏条与主要会话，可一键切换 24 小时固定槽 `TrendChart`；活跃小时 ≥ 3 时展示柱图；非今天按自然日补齐槽位，仅 1 个活跃日时展示 `SingleBucketTrendView` 双栏单日快照，无数据时展示 `EmptyTrendPanel`）+ 账号配额卡片（位置可在卡片右上角或设置中切换为主图右侧 / 左侧 / 页面顶部 / 底部 / 隐藏，`overview_quota_position`）+ Token 热力图（`UsageHeatmapView`：今天/近 7 天为 24 小时网格，本月为周一至周日自然周月历网格附各周汇总，全部为按年自然周网格；单条 SQL 小时聚合与首屏预热缓存）。
-  - **项目（`UsageView` / `UsageChartsView`）**：含 `用量`、`模型`、`会话` 三个子视图，均配齐原生 Swift Charts 可视化。
+  - **项目（`UsageView` / `UsageChartsView`）**：含 `用量`、`模型` 两个子视图，均配齐原生 Swift Charts 可视化。
     - `用量`（`ProjectsView`）：汇总指标下方置顶「项目占比」环形图（Tokens / 费用切换、联动高亮与点击下钻）与「项目 Token 构成」四类堆叠横条图，列表下方为 Agent 分布与模型分布；单项目下钻提供四类堆叠柱图 + 成本折线趋势（单日活跃切至 `SingleBucketTrendView`、无数据切至 `EmptyTrendPanel`）及手动归属调整。
     - `模型`：4 项顶部指标块（活跃模型 / 主力模型 / 费用合计 / 缓存命中率）、模型占比环形图、Token 构成堆叠图与缓存命中率对比图。
-    - `会话`（`SessionsView` / `SessionDetailView` / `SessionMetadataView`）：未选中会话时底部展示可收起的「会话分布」面板（Agent 占比条 + 高消耗会话对比）；选中或下钻展示完整元数据（时间、工作目录、会话 ID、多模型构成、四类 Token 与成本）、「对话」预览（`SessionTranscriptView`：按需读取本机原始记录还原用户/助手/思考/工具调用，支持筛选、搜索与导出/复制 Markdown，解析在 `Transcript/SessionTranscriptReader`、`TranscriptMarkdown`）、执行时间线（`SessionTimelineView`）、源日志文件路径与 Finder 一键定位（`SessionSourceResolver`），并支持在 Terminal / iTerm2 / WezTerm / Ghostty 中恢复会话（`Resume`）。
+  - **会话**（`SessionsView` / `SessionDetailView` / `SessionMetadataView`）：支持速度曲线、可恢复的列表移除与跨 Agent 交接。详情翻页沿用当前列表排序与分组。未选中会话时底部展示可收起的「会话分布」面板（Agent 占比条 + 高消耗会话对比）；选中或下钻展示完整元数据（时间、工作目录、会话 ID、多模型构成、四类 Token 与成本）、「对话」预览（`SessionTranscriptView`：按需读取本机原始记录还原用户/助手/思考/工具调用，支持筛选、搜索与导出/复制 Markdown，解析在 `Transcript/SessionTranscriptReader`、`TranscriptMarkdown`）、执行时间线（`SessionTimelineView`）、源日志文件路径与 Finder 一键定位（`SessionSourceResolver`），并支持在 Terminal / iTerm2 / WezTerm / Ghostty 中恢复会话（`Resume`）。
   - **端口（`PortsView` / `PortsModel`）**：扫描本机 TCP 监听端口，解析绑定地址（区分仅本机与局域网可达）、RSS 内存占用、命令行与常见开发框架（Vite / Next.js / Wrangler / Uvicorn / FastAPI / Rails 等），按进程工作目录或命令行路径归属到项目并识别启动命令；支持搜索、默认过滤系统常驻进程、固定到状态栏、一键浏览器打开、终端内启停/重启项目及确认后关闭端口进程。
   - **活动（`ActivityView` / `ActivityDetailView`）**：活动解析 `v4`（Codex 已收到输出的 `response_item` 晋升为已确认执行，配对 DSH `tool/result`、Pi `toolResult` 与 Antigravity 后继 `GENERIC` 步骤的结果状态与耗时）；默认展示已确认执行事实、4 项核心指标、工具/Skill 榜单与 Agent × 工具矩阵，点击直达明细，底部折叠能力覆盖说明。
   - **报告与洞察（`ReportsView` / `InsightsStore`）**：按规范自然周主键（`week:yyyy-MM-dd`）生成与管理本地周报快照（ISO 周次标牌、生成区间预览、删除周报），提供预算/配额风险提醒、过去 14 天同刻异常检测、数据健康面板与脱敏 CSV/JSON 导出（`ReportsExport`）。
@@ -52,7 +52,7 @@ node tests/test_web.js                # Web 载荷校验器
 
 ## 数据边界
 
-- 扫描与 Activity 持久化保持本地、只记元数据，不存 prompt、工具调用参数或文件内容。会话「对话」预览只在用户打开时从原始日志只读解析到内存，不写入用量库或缓存；Markdown 仅在用户主动导出/复制时落到其选择的位置。`exact`、`derived`、`unknown`、`unavailable` 保持区分，缺失数据不显示为零。
+- 扫描与 Activity 持久化保持本地、只记元数据，不存 prompt、工具调用参数或文件内容。会话「对话」和交接预览只在用户打开时从原始日志只读解析到内存，不写入用量库或缓存；交接文本仅在用户确认后复制到剪贴板，不传入命令行。Markdown 仅在用户主动导出/复制时落到其选择的位置。`exact`、`derived`、`unknown`、`unavailable` 保持区分，缺失数据不显示为零。
 - 计价只用 `~/.tokentracker/prices.json` 中供应商、模型、事件时间精确匹配的费率；无匹配则保留 Token、费用未计价，不用默认价或子串匹配；放宽仅限把转发前缀（`relay/model`）、已知来源别名和推理强度后缀去掉后再精确匹配，早于模型首个价格版本的事件按首个版本回溯估算。细节见 `docs/metrics.md`。
 - 端口信息（含完整命令行）只在内存中，不写入用量库，也不进入公开统计。结束进程前须确认，不对系统进程或其他用户的进程提供关闭。
 - 订阅查询使用 TokenTracker 自己的账号库 `~/.tokentracker/subscription_accounts.json`，不读取其他软件的配置或登录态；唯一例外是 Antigravity 只读自动识别本机钥匙串（`service=gemini, account=antigravity`）与 Antigravity IDE `state.vscdb`，凭据仅留内存、不落盘且不改写原工具登录态（见 `docs/subscriptions.md`）。

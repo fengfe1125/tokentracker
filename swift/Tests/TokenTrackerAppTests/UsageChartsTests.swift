@@ -225,21 +225,22 @@ final class UsageChartsTests: XCTestCase {
         pump(0.6)
         try snap("02_usage_models_light")
 
-        // 3. 用量 → 会话（浅色，未选中行时底部显示分布可视化）
+        // 3. 顶栏 → 会话（浅色，未选中行时底部显示分布可视化）
         window.setContentSize(NSSize(width: 1120, height: 740))
-        state.usageTab = .sessions
+        state.selection = .sessions
         state.selectedSessionID = nil
         state.refreshVisibleData()
         pump(0.6)
         try snap("03_usage_sessions_light")
 
-        // 4. 用量 → 会话（深色）
+        // 4. 顶栏 → 会话（深色）
         window.appearance = NSAppearance(named: .darkAqua)
         pump(0.4)
         try snap("04_usage_sessions_dark")
 
         // 5. 用量 → 项目（深色）
         window.setContentSize(NSSize(width: 1120, height: 1020))
+        state.selection = .usage
         state.usageTab = .projects
         state.refreshVisibleData()
         pump(0.5)

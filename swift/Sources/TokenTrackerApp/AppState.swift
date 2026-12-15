@@ -14,7 +14,7 @@ import TokenTrackerCore
 
 /// 主窗口导航
 enum NavSelection: Hashable {
-    case overview, usage, ports, activity, reports, accounts, settings
+    case overview, usage, ports, activity, reports, accounts, sessions, settings
 }
 
 /// 主窗口里的下钻页（代替原来的独立详情窗口）
@@ -25,9 +25,9 @@ enum DetailRoute: Equatable {
     case activity(kind: ActivityKind? = nil, query: String? = nil)
 }
 
-/// 「用量」页的三个标签
+/// 「项目」页的两个标签
 enum UsageTab: String, CaseIterable, Identifiable {
-    case projects, sessions, models
+    case projects, models
     var id: String { rawValue }
 }
 
@@ -191,9 +191,28 @@ final class AppState: ObservableObject {
 
     /// 数值刷新闪光（状态栏动画）；由 StatusItemController 消费。
     var onTokensChanged: (() -> Void)?
+    @Published var sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
+    @Published var showingRemovedSessions = false
+    @Published private(set) var removedSessionIDs: Set<String> = []
+    private static let removedKey = "tt.sessions.removed"
+    private var detailSessionOrder: [String]?
+
+    func setSessionRemoved(_ id: String, _ removed: Bool) {
+        if removed { removedSessionIDs.insert(id) } else { removedSessionIDs.remove(id) }
+        if !isPreview, let data = try? JSONEncoder().encode(removedSessionIDs) {
+            UserDefaults.standard.set(data, forKey: Self.removedKey)
+        }
+        selectedSessionID = nil
+    }
+
+    func visibleSessions(_ sorted: [SessionRowModel]) -> [SessionRowModel] {
+        sorted.filter { removedSessionIDs.contains($0.id) == showingRemovedSessions }
+    }
+
     /// 双击 / 回车 / ⌘I / 右键「查看详情」：在主窗口里下钻到会话详情
-    func showSessionDetail(tab: String = "overview") {
+    func showSessionDetail(tab: String = "overview", visibleIDs: [String]? = nil) {
         guard selectedSessionID != nil else { return }
+        detailSessionOrder = visibleIDs
         sessionDetailTab = tab
         detail = .session
     }
@@ -203,16 +222,24 @@ final class AppState: ObservableObject {
     func showPublishHistory() { showingPublishHistory = true }
     func closeDetail() { detail = nil }
 
+    // 从列表进入时沿用当时的排序和分组，刷新后跳过不再存在的行。
+    private var navigableSessionIDs: [String] {
+        let ids = sessionRows.map { "\($0.tool)|\($0.sessionID)" }
+        guard let order = detailSessionOrder else { return ids.filter { !removedSessionIDs.contains($0) } }
+        let available = Set(ids)
+        return order.filter { available.contains($0) && removedSessionIDs.contains($0) == showingRemovedSessions }
+    }
+
     /// 详情页里的「上一个 / 下一个」：按当前会话列表的顺序移动选中
     func stepSession(by offset: Int) {
-        let ids = sessionRows.map { SessionRowModel(row: $0).id }
+        let ids = navigableSessionIDs
         guard let current = selectedSessionID, let index = ids.firstIndex(of: current),
               ids.indices.contains(index + offset) else { return }
         selectedSessionID = ids[index + offset]
     }
 
     func canStepSession(by offset: Int) -> Bool {
-        let ids = sessionRows.map { SessionRowModel(row: $0).id }
+        let ids = navigableSessionIDs
         guard let current = selectedSessionID, let index = ids.firstIndex(of: current) else { return false }
         return ids.indices.contains(index + offset)
     }
@@ -262,6 +289,9 @@ final class AppState: ObservableObject {
         heatmap = UsageHeatmapModel(path: path)
         priceCatalogPath = env["TOKENTRACKER_PRICES"] ?? PriceCatalogStore.sharedPath
         let preview = env["TT_UI_PREVIEW"] == "1"
+        if !preview, let data = UserDefaults.standard.data(forKey: Self.removedKey) {
+            removedSessionIDs = (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
+        }
         let previewHome = (path as NSString).deletingLastPathComponent
         // A development run can isolate preferences (e.g. disable publishing)
         // while still using the real usage database and normal official login.
@@ -837,7 +867,7 @@ final class AppState: ObservableObject {
         let search = sessionSearch
         let roots = scanRoots
         let toolFilter = agentFilter
-        let fullSessions = selection == .usage && usageTab == .sessions
+        let fullSessions = selection == .sessions
         let nextHeatmap = HeatmapRequest(range: range, tool: toolFilter)
         if heatmap.request != nextHeatmap { heatmap.request = nextHeatmap }
         var warmHit = false
@@ -1101,10 +1131,10 @@ final class AppState: ObservableObject {
         detailQueue.async { [weak self] in
             do {
                 let rows = try UsageStore(path: path).sessions(rangeKey: range, tool: tool,
-                    limit: Self.sessionLimit, query: search.isEmpty ? nil : search, roots: roots)
+                    limit: Self.sessionLimit, query: search.isEmpty ? nil : search, roots: roots, includeSpeedSamples: true)
                 DispatchQueue.main.async {
                     guard let self, generation == self.sessionsGeneration,
-                          search == self.sessionSearch, range == self.range else { return }
+                          search == self.sessionSearch, range == self.range, tool == self.agentFilter else { return }
                     self.sessionRows = rows
                 }
             } catch { }
@@ -1235,7 +1265,7 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if !self.sessionRows.contains(where:{$0.tool==tool && $0.sessionID==sessionID}) { self.sessionRows.insert(row,at:0) }
-                self.selection = .usage;self.usageTab = .sessions
+                self.selection = .sessions
                 self.selectedSessionID=SessionRowModel(row:row).id
                 self.showSessionDetail(tab:tab)
             }
@@ -1358,7 +1388,7 @@ private final class OverviewQueryLoader: @unchecked Sendable {
                     limit: AppState.sessionLimit,
                     query: search.isEmpty ? nil : search,
                     roots: fullSessions ? roots : nil,
-                    includeMetadata: fullSessions)
+                    includeMetadata: fullSessions, includeSpeedSamples: fullSessions)
                 scopeSnapshot = ScopeSnapshot(
                     rows: rows, total: total, summary: summary,
                     daily: daily, yesterdaySameTimeTokens: yesterdayTokens,

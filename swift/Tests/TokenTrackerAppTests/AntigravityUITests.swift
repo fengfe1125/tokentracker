@@ -152,9 +152,8 @@ final class AntigravityUITests: XCTestCase {
         }
         popoverWin.orderOut(nil)
 
-        // 4. 用量 -> 会话记录（显示 Antigravity 会话、项目目录、未计价、记录文件按钮）
-        state.selection = .usage
-        state.usageTab = .sessions
+        // 4. 顶栏 -> 会话记录（显示 Antigravity 会话、项目目录、未计价、记录文件按钮）
+        state.selection = .sessions
         state.agentFilter = "antigravity"
         state.sessionRows = rows
         try snap("ag_sessions")

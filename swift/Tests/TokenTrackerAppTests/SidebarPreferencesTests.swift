@@ -33,9 +33,9 @@ final class SidebarPreferencesTests: XCTestCase {
         let prefs = SidebarPreferences(defaults: defaults)
         prefs.setVisible("usage", in: .navigation, visible: false)
         prefs.move(in: .navigation, from: IndexSet(integer: 0), to: 4)
-        XCTAssertEqual(prefs.order(.navigation), ["usage", "ports", "activity", "overview", "reports", "accounts"])
+        XCTAssertEqual(prefs.order(.navigation), ["usage", "ports", "activity", "overview", "reports", "accounts", "sessions"])
         prefs.move(in: .navigation, from: IndexSet(integer: 4), to: 0)
-        XCTAssertEqual(prefs.order(.navigation), ["reports", "usage", "ports", "activity", "overview", "accounts"])
+        XCTAssertEqual(prefs.order(.navigation), ["reports", "usage", "ports", "activity", "overview", "accounts", "sessions"])
         let before = prefs.layout
         prefs.move(in: .navigation, from: IndexSet(integer: 99), to: 0)
         prefs.move(in: .navigation, from: [], to: 0)
@@ -64,7 +64,7 @@ final class SidebarPreferencesTests: XCTestCase {
         layout.hiddenNavigation = ["projects", "reports"]
         let normalized = layout.normalized()
         // 之后新增的「端口」补在最后，不打乱用户已有的顺序
-        XCTAssertEqual(normalized.navigation, ["reports", "usage", "accounts", "overview", "activity", "ports"])
+        XCTAssertEqual(normalized.navigation, ["reports", "usage", "accounts", "overview", "activity", "ports", "sessions"])
         XCTAssertEqual(normalized.hiddenNavigation, ["reports"])
     }
 }

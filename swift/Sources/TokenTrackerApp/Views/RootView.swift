@@ -3,7 +3,7 @@
 //  TokenTrackerApp
 //
 //  主面板骨架：窗口工具栏中间是导航标签（TopTabBar），右侧是扫描状态与扫描，切页时不变；
-//  工具栏下是高度固定的页面栏（范围 / 标题 + 页面操作），再下面是页面。快捷键 ⌘1–⌘6 切视图、⌘R 扫描。
+//  工具栏下是高度固定的页面栏（范围 / 标题 + 页面操作），再下面是页面。快捷键 ⌘1–⌘7 切视图、⌘R 扫描。
 //
 
 import SwiftUI
@@ -18,9 +18,9 @@ struct RootView: View {
 
     private var yi: Bool { state.prefs.unitYi }
 
-    /// 时间范围和 Agent 筛选只对这三页有意义。
+    /// 时间范围和 Agent 筛选只对这四页有意义。
     private var scoped: Bool {
-        state.detail == nil && [.overview, .usage, .activity].contains(state.selection)
+        state.detail == nil && [.overview, .usage, .sessions, .activity].contains(state.selection)
     }
 
     var body: some View {
@@ -54,7 +54,7 @@ struct RootView: View {
         .background { HealthSheetHost(model: state.insights, yi: yi) }
         .frame(minWidth: 820, minHeight: 520)
         .environment(\.unitYi, yi)
-        // 快捷键：⌘1–⌘6 按导航顺序切页 · ⌘R 扫描（⌘, 设置走系统 Settings 场景，⌘W 关闭面板）
+        // 快捷键：⌘1–⌘7 按导航顺序切页 · ⌘R 扫描（⌘, 设置走系统 Settings 场景，⌘W 关闭面板）
         .background {
             VStack {
                 ForEach(Array(TopTabBar.items(sidebar).prefix(9).enumerated()), id: \.element.id) { index, item in
@@ -82,6 +82,8 @@ struct RootView: View {
                 OverviewView(state: state)
             case .usage:
                 UsageView(state: state)
+            case .sessions:
+                SessionsView(state: state)
             case .ports:
                 PortsView(model: state.ports, state: state)
             case .activity:
@@ -173,14 +175,13 @@ struct RootView: View {
                 // 时间范围与 Agent 在概览、用量、活动三页的同一位置，切页不挪
                 ScopeBar(state: state)
                 if state.selection == .usage {
-                    // 固定在范围栏右侧：切 项目 / 会话 / 模型 时不会随右侧搜索框增减而左右乱跳
+                    // 固定在范围栏右侧：切 项目 / 模型 时不会随右侧搜索框增减而左右乱跳
                     PageActionDivider()
                     SegmentedPillPicker(
                         accessibilityTitle: L10n.text("项目"),
                         selection: $state.usageTab,
                         options: [
                             SegmentedOption(value: UsageTab.projects, title: L10n.text("用量")),
-                            SegmentedOption(value: UsageTab.sessions, title: L10n.text("会话")),
                             SegmentedOption(value: UsageTab.models, title: L10n.text("模型")),
                         ]
                     )
