@@ -18,7 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var taskWindows: TaskReminderWindowController?
     private var mainWindow: MainWindowController?
     private var tickTimer: Timer?
-    private var wasScanning = false
     private var languageObserver: NSObjectProtocol?
     private var windowObserver: NSObjectProtocol?
     private var menuObserver: NSObjectProtocol?
@@ -130,10 +129,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.appState.scanning && !self.wasScanning {
-                    self.statusItem?.noteScanningStarted()
-                }
-                self.wasScanning = self.appState.scanning
                 self.statusItem?.tickMain()
                 TaskReminderModel.shared.maintainHistory()
             }

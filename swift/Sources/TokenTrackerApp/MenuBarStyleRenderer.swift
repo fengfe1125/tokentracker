@@ -119,6 +119,13 @@ private struct Palette {
 
 // ------------------------------------------------------------ 排版 ----
 
+private extension MenuBarDisplay.Quota {
+    var percentLabel: String {
+        guard let pct else { return "—" }
+        return (approximate ? "≈" : "") + String(format: "%.0f%%", pct)
+    }
+}
+
 private struct Layout {
     let width: CGFloat
     let draw: (Palette, MenuBarAnimation) -> Void
@@ -234,24 +241,16 @@ private struct Layout {
         let bottomBold = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
         let quota = display.quota
 
-        // 下行：平台名 + 百分比；扫描中 / 仅今日用量换成提示文字
-        let name: String
-        let pctText: String
-        if quota == nil {
-            name = labels.today; pctText = ""
-        } else if anim.scanning {
-            name = labels.scanning; pctText = ""
-        } else if let quota {
-            name = quota.name + " "
-            pctText = quota.pct.map { (quota.approximate ? "≈" : "") + String(format: "%.0f%%", $0) } ?? "—"
-        } else {
-            name = ""; pctText = ""
-        }
+        // 同时为正常与扫描文案留位，开始和结束扫描时不挤动相邻图标。
+        let name = quota.map { $0.name + " " } ?? labels.today
+        let pctText = quota?.percentLabel ?? ""
+        let scanning = quota != nil && anim.scanning
         let alert = quota.map { $0.urgency == .warn || $0.urgency == .crit } ?? false
         let pctFont = alert ? bottomBold : bottomFont
         let nameW = textWidth(name, bottomFont)
         let bottomW = nameW + textWidth(pctText, pctFont)
-        let textW = max(textWidth(display.tokensText, topFont), bottomW)
+        let textW = max(textWidth(display.tokensText, topFont), bottomW,
+                        quota == nil ? 0 : textWidth(labels.scanning, bottomFont))
         let gap: CGFloat = compact ? 3 : 5
         let barW: CGFloat = 3.5
         let width = ceil(textW + (quota == nil ? 0 : gap + barW))
@@ -259,8 +258,8 @@ private struct Layout {
         return Layout(width: width) { palette, anim in
             drawText(display.tokensText, font: topFont, color: palette.number(display, flash: anim.flash),
                      x: 0, baseline: 10)
-            drawText(name, font: bottomFont, color: palette.dim, x: 0, baseline: 19.5)
-            if let quota, !pctText.isEmpty {
+            drawText(scanning ? labels.scanning : name, font: bottomFont, color: palette.dim, x: 0, baseline: 19.5)
+            if let quota, !scanning {
                 let color = alert ? palette.urgency(quota.urgency) : palette.dim
                 drawText(pctText, font: pctFont, color: color, x: nameW, baseline: 19.5)
             }
@@ -297,14 +296,13 @@ private struct Layout {
         guard let quota = display.quota else { return number(display) }
         let font = numberFont
         let pctFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        let pctText: String = anim.scanning
-            ? "···"
-            : quota.pct.map { (quota.approximate ? "≈" : "") + String(format: "%.0f%%", $0) } ?? "—"
+        let pctText = anim.scanning ? "···" : quota.percentLabel
+        let labelWidth = max(textWidth(quota.percentLabel, pctFont), textWidth("···", pctFont))
         let numW = textWidth(display.tokensText, font)
         let gap: CGFloat = compact ? 4 : 6
         let avatar: CGFloat = 12
         let pillH: CGFloat = 17
-        let pillW = ceil(2.5 + avatar + 3.5 + textWidth(pctText, pctFont) + 6)
+        let pillW = ceil(2.5 + avatar + 3.5 + labelWidth + 6)
         let pillX = ceil(numW + gap)
         let width = pillX + pillW
 
@@ -353,7 +351,8 @@ private struct Layout {
             else if quota.urgency == .crit { pctColor = .systemRed }
             else { pctColor = palette.ink }
             drawText(pctText, font: pctFont, color: pctColor,
-                     x: disc.maxX + 3.5, baseline: pill.midY + pctFont.capHeight / 2)
+                     x: disc.maxX + 3.5 + (labelWidth - textWidth(pctText, pctFont)) / 2,
+                     baseline: pill.midY + pctFont.capHeight / 2)
         }
     }
 
