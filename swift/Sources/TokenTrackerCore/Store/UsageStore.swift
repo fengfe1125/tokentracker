@@ -51,6 +51,11 @@ public final class UsageStore {
         version INTEGER NOT NULL, migrated_at INTEGER NOT NULL, event_id INTEGER,
         original_json TEXT NOT NULL, note TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS codex_replay_duplicates (
+        src_key TEXT PRIMARY KEY, retained_key TEXT NOT NULL, ts INTEGER NOT NULL,
+        session_id TEXT NOT NULL, source_scope TEXT NOT NULL, model TEXT NOT NULL,
+        input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS session_meta (
         tool TEXT NOT NULL, session_id TEXT NOT NULL, title TEXT NOT NULL,
         updated_at INTEGER NOT NULL, PRIMARY KEY(tool, session_id)
@@ -249,6 +254,9 @@ public final class UsageStore {
                             [row.int("id")])
                     }
                 }
+            }
+            if legacy && version < 11 {
+                try reconcileCodexHistory()
             }
             _ = try conn.execute("PRAGMA user_version=\(UsageStore.schemaVersion)")
             try conn.commit()
