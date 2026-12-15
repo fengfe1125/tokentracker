@@ -40,6 +40,9 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
     public var avgTtftMs: Double?
     public var timedSamples: Int
     public var ttftSamples: Int
+    /// 最近有效步骤的输出速度，按日志顺序，每步一个样本。
+    public var speedHistory: [Double]
+    public var isTtftEstimated: Bool
 
     public var isInProgress: Bool { phase.isInProgress }
 
@@ -48,7 +51,8 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
                 lastActivityAtMs: Int64, recentTokens: Int64 = 0, recentOutputTokens: Int64 = 0,
                 lastSpeedTokPerSec: Double? = nil, lastTtftMs: Double? = nil,
                 avgSpeedTokPerSec: Double? = nil, avgTtftMs: Double? = nil,
-                timedSamples: Int = 0, ttftSamples: Int = 0) {
+                timedSamples: Int = 0, ttftSamples: Int = 0,
+                speedHistory: [Double] = [], isTtftEstimated: Bool = false) {
         self.tool = tool
         self.sessionID = sessionID
         self.title = title
@@ -65,6 +69,8 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
         self.avgTtftMs = avgTtftMs
         self.timedSamples = timedSamples
         self.ttftSamples = ttftSamples
+        self.speedHistory = Array(speedHistory.suffix(24))
+        self.isTtftEstimated = isTtftEstimated
     }
 }
 
@@ -413,7 +419,7 @@ public enum LiveSessionProbe {
 
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
             var ttftSum: Int64 = 0, ttftCount = 0
-            var lastSpeed: Double?
+            var speeds: [Double] = []
             var lastTtft: Double?
             var totalRecentTokens: Int64 = 0
             var lastOut: Int64 = 0
@@ -437,8 +443,9 @@ public enum LiveSessionProbe {
                     timedOut += st.output
                     timedDur += d
                     timedCount += 1
-                    lastSpeed = Double(st.output) * 1000.0 / Double(d)
+                    speeds.append(Double(st.output) * 1000.0 / Double(d))
                 }
+                lastTtft = nil
                 if let t = sanitized.ttftMs {
                     ttftSum += t
                     ttftCount += 1
@@ -457,9 +464,10 @@ public enum LiveSessionProbe {
                 stepStartedAtMs: activePhase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalRecentTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: lastSpeed, lastTtftMs: lastTtft,
+                lastSpeedTokPerSec: speeds.last, lastTtftMs: lastTtft,
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: avgTtft,
-                timedSamples: timedCount, ttftSamples: ttftCount))
+                timedSamples: timedCount, ttftSamples: ttftCount,
+                speedHistory: speeds, isTtftEstimated: lastTtft != nil))
         }
         return out
     }
@@ -572,6 +580,25 @@ public enum LiveSessionProbe {
         return out
     }
 
+    private struct LiveSpeedSeries {
+        private var output: Int64 = 0
+        private var duration: Int64 = 0
+        private(set) var samples: [Double] = []
+
+        var average: Double? {
+            duration > 0 ? Double(output) * 1000 / Double(duration) : nil
+        }
+
+        mutating func record(output tokens: Int64, duration ms: Int64) {
+            guard tokens > 0, let d = UsageTiming.sanitize(
+                durationMs: ms, ttftMs: nil, outputTokens: tokens, quality: "derived"
+            ).durationMs else { return }
+            output += tokens
+            duration += d
+            samples.append(Double(tokens) * 1000 / Double(d))
+        }
+    }
+
     private static func probeCodex(sessionsDir: String, nowMs: Int64,
                                    maxAgeMs: Int64, recentAgeMs: Int64) -> [LiveSessionSnapshot] {
         let files = recentFiles(under: sessionsDir, suffix: ".jsonl", nowMs: nowMs, maxAgeMs: maxAgeMs)
@@ -593,6 +620,8 @@ public enum LiveSessionProbe {
             var avgTtftMs: Double?
             var timedSamples: Int
             var ttftSamples: Int
+            var speedHistory: [Double]
+            var isTtftEstimated: Bool
         }
 
         var pending: [PendingCodexSnapshot] = []
@@ -638,21 +667,68 @@ public enum LiveSessionProbe {
             var lastEventTs = mtimeMs
 
             var totalSessionTokens: Int64 = 0
-            // 分别累计 token_count 与 token_usage_record 样本，避免双写时重复计速
-            var sawTokenCount = false
-            var prevOutTotal: Int64?
-            var tcLastOut: Int64 = 0
-            var tcTimedOut: Int64 = 0, tcTimedDur: Int64 = 0, tcTimedCount = 0
-            var tcLastSpeed: Double?
-
-            var prevUrOutTotal: Int64?
-            var urLastOut: Int64 = 0
-            var urTimedOut: Int64 = 0, urTimedDur: Int64 = 0, urTimedCount = 0
-            var urLastSpeed: Double?
-
-            var ttftSum: Int64 = 0, ttftCount = 0
+            var previousOutput: Int64?
+            var previousTurnOutput: Int64?
+            var lastOut: Int64 = 0
+            var series = LiveSpeedSeries()
+            var turnStart: Int64?
+            var firstResponseSeen = false
             var lastTtft: Double?
-            var taskCompleteFallbackSpeed: (out: Int64, dur: Int64, speed: Double)?
+            var estimated = false
+            var ttftSum: Int64 = 0, ttftCount = 0
+            var turnSampleStart = 0
+            var turnOutput: Int64 = 0
+
+            func beginTurn(_ ts: Int64) {
+                turnOpen = true
+                sawTurnBoundary = true
+                phase = .waitingFirstToken
+                turnStart = ts > 0 ? ts : nil
+                stepStartTs = turnStart
+                pendingNextStartTs = nil
+                lastAssistantEndTs = nil
+                firstResponseSeen = false
+                lastTtft = nil
+                estimated = false
+                turnSampleStart = series.samples.count
+                turnOutput = 0
+                previousTurnOutput = 0 // 只有看到轮次起点，首个累计值才代表本轮输出
+                lastOut = 0
+            }
+
+            // 两种用量事件通常双写，按线程累计输出去重。重复快照不能移动下一步起点。
+            func consumeUsage(total: [String: Any]?, step: [String: Any]?, ts: Int64) {
+                var output = jsonInt(step?["output_tokens"])
+                if let total, total["output_tokens"] != nil {
+                    let cumulative = jsonInt(total["output_tokens"])
+                    totalSessionTokens = max(totalSessionTokens, jsonInt(total["input_tokens"]) + cumulative)
+                    if let previousOutput {
+                        guard cumulative > previousOutput else { return }
+                        if step?["output_tokens"] == nil { output = cumulative - previousOutput }
+                    }
+                    previousOutput = cumulative
+                } else if let step {
+                    totalSessionTokens = max(totalSessionTokens, jsonInt(step["input_tokens"]) + output)
+                }
+                guard output > 0 else { return }
+                lastOut = output
+                turnOutput += output
+                firstResponseSeen = true
+                let end = lastAssistantEndTs ?? ts
+                if let start = stepStartTs, end > start {
+                    series.record(output: output, duration: end - start)
+                }
+                stepStartTs = pendingNextStartTs ?? (ts > 0 ? ts : nil)
+                pendingNextStartTs = nil
+                lastAssistantEndTs = nil
+            }
+
+            // 工具结果可能先于该步的用量落盘，保留原生成区间直至结算。
+            func toolFinished(_ ts: Int64) {
+                guard ts > 0 else { return }
+                if lastAssistantEndTs != nil { pendingNextStartTs = ts }
+                else { stepStartTs = ts }
+            }
 
             for obj in tail {
                 let kind = obj["type"] as? String ?? ""
@@ -678,54 +754,33 @@ public enum LiveSessionProbe {
                 if kind == "turn_context" {
                     if let m = payload["model"] as? String, !m.isEmpty { model = m }
                     if let cwd = payload["cwd"] as? String, !cwd.isEmpty { project = shortProjectName(cwd) }
-                    sawTurnBoundary = true
-                    turnOpen = true
-                    phase = .waitingFirstToken
-                    if ts > 0 { stepStartTs = ts; pendingNextStartTs = nil; lastAssistantEndTs = nil }
+                    if !turnOpen || turnStart == nil { beginTurn(ts) }
                 } else if kind == "token_usage_record" {
                     if !sawTurnBoundary { turnOpen = true }
                     if !sidFromMeta, let id = jsonOrString(payload["thread_id"], payload["session_id"]) as String?, !id.isEmpty {
                         sid = id
                     }
-                    let threadUsage = payload["thread_token_usage"] as? [String: Any]
-                    let turnUsage = payload["turn_token_usage"] as? [String: Any]
-                    let stepUsage = payload["usage"] as? [String: Any]
-                    if let tot = threadUsage ?? turnUsage {
-                        let inp = jsonInt(tot["input_tokens"])
-                        let outp = jsonInt(tot["output_tokens"])
-                        totalSessionTokens = max(totalSessionTokens, inp + outp)
-                        if let step = stepUsage {
-                            urLastOut = jsonInt(step["output_tokens"])
-                        } else if let prev = prevUrOutTotal, outp >= prev {
-                            urLastOut = outp - prev
-                        } else {
-                            urLastOut = outp
-                        }
-                        prevUrOutTotal = outp
-                    } else if let step = stepUsage {
-                        let inp = jsonInt(step["input_tokens"])
-                        let outp = jsonInt(step["output_tokens"])
-                        totalSessionTokens = max(totalSessionTokens, inp + outp)
-                        urLastOut = outp
-                    }
-                    let endTs = lastAssistantEndTs ?? ts
-                    if let start = stepStartTs, endTs > start, urLastOut > 0 {
-                        let sanitized = UsageTiming.sanitize(durationMs: endTs - start, ttftMs: nil,
-                                                             outputTokens: urLastOut, quality: "derived")
-                        if let d = sanitized.durationMs {
-                            urTimedOut += urLastOut
-                            urTimedDur += d
-                            urTimedCount += 1
-                            urLastSpeed = Double(urLastOut) * 1000.0 / Double(d)
+                    var step = payload["usage"] as? [String: Any]
+                    if let turn = payload["turn_token_usage"] as? [String: Any] {
+                        let cumulative = jsonInt(turn["output_tokens"])
+                        totalSessionTokens = max(totalSessionTokens, jsonInt(turn["input_tokens"]) + cumulative)
+                        if turn["output_tokens"] != nil {
+                            // 中间可能已有 token_count 结算过部分输出，不能重复计入。
+                            if let previousTurnOutput {
+                                let baseline = max(previousTurnOutput, turnOutput)
+                                guard cumulative > baseline else { continue }
+                                if step?["output_tokens"] == nil {
+                                    step = ["output_tokens": cumulative - baseline]
+                                }
+                            }
+                            previousTurnOutput = cumulative
                         }
                     }
+                    consumeUsage(total: payload["thread_token_usage"] as? [String: Any], step: step, ts: ts)
                 } else if kind == "event_msg" {
                     let evType = payload["type"] as? String ?? ""
                     if evType == "task_started" {
-                        sawTurnBoundary = true
-                        turnOpen = true
-                        phase = .waitingFirstToken
-                        if ts > 0 && stepStartTs == nil { stepStartTs = ts }
+                        beginTurn(ts)
                     } else if evType == "task_complete" || evType == "turn_aborted" {
                         sawTurnBoundary = true
                         turnOpen = false
@@ -740,28 +795,14 @@ public enum LiveSessionProbe {
                             }
                             let sanitizedTtft = UsageTiming.sanitize(durationMs: nil, ttftMs: rawTtft,
                                                                      outputTokens: 0, quality: "exact")
-                            if let t = sanitizedTtft.ttftMs {
+                            if let t = sanitizedTtft.ttftMs, rawDur.map({ t <= $0 }) ?? true {
                                 ttftSum += t
                                 ttftCount += 1
                                 lastTtft = Double(t)
+                                estimated = false
                             }
-                            let effectiveOut = sawTokenCount ? tcLastOut : urLastOut
-                            if let d = rawDur, effectiveOut > 0 {
-                                let decodeDur: Int64 = {
-                                    if let t = sanitizedTtft.ttftMs, d - t >= UsageTiming.minDurationMs {
-                                        return d - t
-                                    }
-                                    return d
-                                }()
-                                let sanitizedDur = UsageTiming.sanitize(durationMs: decodeDur, ttftMs: nil,
-                                                                        outputTokens: effectiveOut, quality: "exact")
-                                if let validDur = sanitizedDur.durationMs {
-                                    taskCompleteFallbackSpeed = (
-                                        out: effectiveOut,
-                                        dur: validDur,
-                                        speed: Double(effectiveOut) * 1000.0 / Double(validDur)
-                                    )
-                                }
+                            if series.samples.count == turnSampleStart, let d = rawDur, d > 0 {
+                                series.record(output: turnOutput, duration: d - Int64(lastTtft ?? 0))
                             }
                         }
                     } else if evType == "item_completed", let item = payload["item"] as? [String: Any] {
@@ -772,48 +813,26 @@ public enum LiveSessionProbe {
                                 phase = .waitingFirstToken
                                 let completedMs = parseAnyTS(payload["completed_at_ms"] ?? item["completed_at_ms"])
                                 let doneTs = completedMs > 0 ? completedMs : ts
-                                if doneTs > 0 {
-                                    pendingNextStartTs = doneTs
-                                    stepStartTs = doneTs
-                                }
+                                toolFinished(doneTs)
                             }
                         } else if codexCompletedActiveNonToolTypes.contains(itemType) {
                             if !sawTurnBoundary { turnOpen = true }
+                            // 仅首个输出项的开始时间可作为估计，完成时间包含生成耗时。
+                            if turnOpen, !firstResponseSeen, let start = turnStart {
+                                let first = parseAnyTS(payload["started_at_ms"] ?? item["started_at_ms"])
+                                if first > start, first <= ts, first - start <= UsageTiming.maxTtftMs {
+                                    lastTtft = Double(first - start)
+                                    estimated = true
+                                }
+                            }
+                            firstResponseSeen = true
                             if turnOpen { phase = .generating }
                             if ts > 0 { lastAssistantEndTs = ts }
                         }
                     } else if evType == "token_count", let info = payload["info"] as? [String: Any] {
                         if !sawTurnBoundary { turnOpen = true }
-                        sawTokenCount = true
-                        let totalUsage = info["total_token_usage"] as? [String: Any]
-                        let lastUsage = info["last_token_usage"] as? [String: Any]
-                        if let tot = totalUsage {
-                            let inp = jsonInt(tot["input_tokens"])
-                            let outp = jsonInt(tot["output_tokens"])
-                            totalSessionTokens = max(totalSessionTokens, inp + outp)
-                            if let prev = prevOutTotal, outp >= prev {
-                                tcLastOut = outp - prev
-                            } else if let l = lastUsage {
-                                tcLastOut = jsonInt(l["output_tokens"])
-                            }
-                            prevOutTotal = outp
-                        } else if let l = lastUsage {
-                            tcLastOut = jsonInt(l["output_tokens"])
-                        }
-                        let endTs = lastAssistantEndTs ?? ts
-                        if let start = stepStartTs, endTs > start, tcLastOut > 0 {
-                            let sanitized = UsageTiming.sanitize(durationMs: endTs - start, ttftMs: nil,
-                                                                 outputTokens: tcLastOut, quality: "derived")
-                            if let d = sanitized.durationMs {
-                                tcTimedOut += tcLastOut
-                                tcTimedDur += d
-                                tcTimedCount += 1
-                                tcLastSpeed = Double(tcLastOut) * 1000.0 / Double(d)
-                            }
-                        }
-                        if ts > 0 { stepStartTs = pendingNextStartTs ?? ts }
-                        pendingNextStartTs = nil
-                        lastAssistantEndTs = nil
+                        consumeUsage(total: info["total_token_usage"] as? [String: Any],
+                                     step: info["last_token_usage"] as? [String: Any], ts: ts)
                     }
                 } else if kind == "response_item" {
                     let itemType = payload["type"] as? String ?? ""
@@ -822,21 +841,17 @@ public enum LiveSessionProbe {
                         if !sawTurnBoundary { turnOpen = true }
                         let toolName = codexToolCallDisplayName(itemType: itemType, payload: payload)
                         phase = .runningTool(toolName)
+                        firstResponseSeen = true
                         if ts > 0 { lastAssistantEndTs = ts }
                     } else if CodexScanner.toolOutputTypes.contains(itemType) {
                         if !sawTurnBoundary { turnOpen = true }
                         phase = turnOpen ? .waitingFirstToken : .recentlyActive
-                        if ts > 0 {
-                            pendingNextStartTs = ts
-                            if stepStartTs == nil { stepStartTs = ts }
-                        }
+                        toolFinished(ts)
                     } else if role == "user" {
-                        sawTurnBoundary = true
-                        turnOpen = true
-                        phase = .waitingFirstToken
-                        if ts > 0 { stepStartTs = ts; pendingNextStartTs = nil; lastAssistantEndTs = nil }
+                        if !turnOpen || turnStart == nil || firstResponseSeen { beginTurn(ts) }
                     } else if itemType == "reasoning" || (itemType == "message" && role == "assistant") {
                         if !sawTurnBoundary { turnOpen = true }
+                        firstResponseSeen = true
                         if turnOpen { phase = .generating }
                         if ts > 0 { lastAssistantEndTs = ts }
                     }
@@ -847,30 +862,19 @@ public enum LiveSessionProbe {
             if !phase.isInProgress && ageMs > recentAgeMs { continue }
             if phase.isInProgress && ageMs > maxAgeMs { continue }
 
-            var timedOut = sawTokenCount ? tcTimedOut : urTimedOut
-            var timedDur = sawTokenCount ? tcTimedDur : urTimedDur
-            var timedCount = sawTokenCount ? tcTimedCount : urTimedCount
-            var lastSpeed = sawTokenCount ? tcLastSpeed : urLastSpeed
-            let lastOut = sawTokenCount ? tcLastOut : urLastOut
-
-            if timedCount == 0, let fallback = taskCompleteFallbackSpeed {
-                timedOut = fallback.out
-                timedDur = fallback.dur
-                timedCount = 1
-                lastSpeed = fallback.speed
-            }
-
-            let avgSpeed: Double? = timedDur > 0 ? Double(timedOut) * 1000.0 / Double(timedDur) : nil
+            let timedCount = series.samples.count
+            let avgSpeed = series.average
             let avgTtft: Double? = ttftCount > 0 ? Double(ttftSum) / Double(ttftCount) : nil
 
             pending.append(PendingCodexSnapshot(
                 sid: sid, fallbackTitle: title, project: project, model: model, phase: phase,
-                stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
+                stepStartedAtMs: phase.isInProgress ? (pendingNextStartTs ?? stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalSessionTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: lastSpeed, lastTtftMs: lastTtft,
+                lastSpeedTokPerSec: series.samples.last, lastTtftMs: lastTtft,
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: avgTtft,
-                timedSamples: timedCount, ttftSamples: ttftCount))
+                timedSamples: timedCount, ttftSamples: ttftCount,
+                speedHistory: series.samples, isTtftEstimated: estimated))
         }
         guard !pending.isEmpty else { return [] }
 
@@ -890,7 +894,8 @@ public enum LiveSessionProbe {
                 recentTokens: item.recentTokens, recentOutputTokens: item.recentOutputTokens,
                 lastSpeedTokPerSec: item.lastSpeedTokPerSec, lastTtftMs: item.lastTtftMs,
                 avgSpeedTokPerSec: item.avgSpeedTokPerSec, avgTtftMs: item.avgTtftMs,
-                timedSamples: item.timedSamples, ttftSamples: item.ttftSamples)
+                timedSamples: item.timedSamples, ttftSamples: item.ttftSamples,
+                speedHistory: item.speedHistory, isTtftEstimated: item.isTtftEstimated)
         }
     }
 
@@ -1010,7 +1015,7 @@ public enum LiveSessionProbe {
             var lastToolName = ""
             var turnEndedByParkingTool = false
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
-            var lastSpeed: Double?
+            var speeds: [Double] = []
 
             for obj in tail {
                 let kind = obj["type"] as? String ?? ""
@@ -1099,7 +1104,7 @@ public enum LiveSessionProbe {
                                 timedOut += planner.out
                                 timedDur += d
                                 timedCount += 1
-                                lastSpeed = Double(planner.out) * 1000.0 / Double(d)
+                                speeds.append(Double(planner.out) * 1000.0 / Double(d))
                             }
                         }
                     }
@@ -1183,9 +1188,9 @@ public enum LiveSessionProbe {
                 stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: lastSpeed, lastTtftMs: nil,
+                lastSpeedTokPerSec: speeds.last, lastTtftMs: nil,
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: nil,
-                timedSamples: timedCount, ttftSamples: 0))
+                timedSamples: timedCount, ttftSamples: 0, speedHistory: speeds))
         }
         return out
     }
@@ -1229,7 +1234,7 @@ public enum LiveSessionProbe {
                 var totalTokens: Int64 = 0
                 var lastOut: Int64 = 0
                 var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
-                var lastSpeed: Double?
+                var speeds: [Double] = []
 
                 for obj in tail {
                     let ts = parseAnyTS(obj["timestamp"])
@@ -1267,7 +1272,7 @@ public enum LiveSessionProbe {
                                 timedOut += outp
                                 timedDur += d
                                 timedCount += 1
-                                lastSpeed = Double(outp) * 1000.0 / Double(d)
+                                speeds.append(Double(outp) * 1000.0 / Double(d))
                             }
                         }
                         let stopReason = (msg["stopReason"] as? String ?? "").lowercased()
@@ -1292,9 +1297,9 @@ public enum LiveSessionProbe {
                     stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                     lastActivityAtMs: lastEventTs,
                     recentTokens: totalTokens, recentOutputTokens: lastOut,
-                    lastSpeedTokPerSec: lastSpeed, lastTtftMs: nil,
+                    lastSpeedTokPerSec: speeds.last, lastTtftMs: nil,
                     avgSpeedTokPerSec: avgSpeed, avgTtftMs: nil,
-                    timedSamples: timedCount, ttftSamples: 0))
+                    timedSamples: timedCount, ttftSamples: 0, speedHistory: speeds))
             }
         }
         return out
