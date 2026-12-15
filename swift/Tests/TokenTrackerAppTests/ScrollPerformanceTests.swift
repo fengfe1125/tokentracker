@@ -297,6 +297,21 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertEqual(OverviewQuotaBudget.visibleCount(barCounts: [1, 1, 2, 1, 1], wide: false), 4)
     }
 
+    func testLiveMetricsDistinguishEstimatedMissingAndReportedTTFT() {
+        var session = LiveSessionSnapshot(
+            tool: "codex", sessionID: "s", title: "Test", project: "", model: "",
+            phase: .waitingFirstToken, lastActivityAtMs: 0, avgTtftMs: 850,
+            speedHistory: (1...30).map(Double.init)
+        )
+        XCTAssertEqual(session.speedHistory, (7...30).map(Double.init))
+        XCTAssertEqual(LiveSessionPresentation.ttftText(for: session), "—")
+        session.lastTtftMs = 920
+        session.isTtftEstimated = true
+        XCTAssertEqual(LiveSessionPresentation.ttftText(for: session), "≈920ms")
+        session.isTtftEstimated = false
+        XCTAssertEqual(LiveSessionPresentation.ttftText(for: session), "920ms")
+    }
+
     func testLiveSessionPresentationDeduplicatesProjectAndRendersCard() {
         let now = Date(timeIntervalSince1970: 1_700_000_120)
         let startMs = Int64((now.timeIntervalSince1970 - 15) * 1000)

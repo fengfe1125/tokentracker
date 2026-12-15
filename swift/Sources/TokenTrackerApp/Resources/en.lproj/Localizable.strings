@@ -1239,3 +1239,10 @@
 "终端打开失败，交接内容已复制。" = "Terminal failed to open. Handoff copied.";
 "排序" = "Sort";
 "反转排序" = "Reverse order";
+"最近速度" = "Latest speed";
+"曲线按有效输出步骤绘制，≈ 表示估算首帧" = "One point per timed output step. ≈ indicates estimated TTFT.";
+"暂无速度样本" = "No speed samples yet";
+"最近 {0} 步" = "Last {0} steps";
+"最近输出" = "Latest output";
+"加权均速" = "Weighted avg.";
+"曲线峰值" = "Peak speed";

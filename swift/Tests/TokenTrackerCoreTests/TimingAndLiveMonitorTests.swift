@@ -200,6 +200,58 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         XCTAssertTrue(expired.isEmpty)
     }
 
+    func testLiveCodexTurnIsolationAndInterleavedToolTiming() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:])
+        roots.codexSessions = tmp.path("codex/sessions")
+        roots.claude = tmp.path("empty")
+        roots.piRoots = []
+        roots.antigravityRoots = []
+        try FileManager.default.createDirectory(atPath: roots.codexSessions, withIntermediateDirectories: true)
+        let file = roots.codexSessions + "/rollout-live.jsonl"
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let start = now - 20_000
+        var lines: [String] = []
+        func add(_ offset: Int64, _ payload: String, kind: String = "event_msg") {
+            lines.append(#"{"timestamp":\#(start + offset),"type":"\#(kind)","payload":\#(payload)}"#)
+        }
+        func read() throws -> LiveSessionSnapshot {
+            try lines.joined(separator: "\n").write(toFile: file, atomically: true, encoding: .utf8)
+            return try XCTUnwrap(LiveSessionProbe.probe(roots: roots, nowMs: now).first)
+        }
+        add(-2000, #"{"id":"live"}"#, kind: "session_meta")
+        add(-1000, #"{"type":"task_complete","time_to_first_token_ms":850}"#)
+        add(0, #"{"type":"task_started"}"#)
+        add(100, #"{"model":"test"}"#, kind: "turn_context")
+        XCTAssertNil(try read().lastTtftMs)
+        add(1800, #"{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\#(start + 1200)}"#)
+        XCTAssertEqual(try read().lastTtftMs, 1200)
+        add(3000, #"{"type":"function_call","name":"exec"}"#, kind: "response_item")
+        add(7500, #"{"type":"item_completed","item":{"type":"CommandExecution"}}"#)
+        add(7600, #"{"usage":{"output_tokens":90},"thread_token_usage":{"output_tokens":90}}"#, kind: "token_usage_record")
+        add(8000, #"{"type":"function_call_output"}"#, kind: "response_item")
+        let count = #"{"type":"token_count","info":{"total_token_usage":{"output_tokens":90},"last_token_usage":{"output_tokens":90}}}"#
+        add(8100, count)
+        add(8500, count)
+        XCTAssertEqual(try read().lastSpeedTokPerSec, 30)
+        add(10000, #"{"type":"token_count","info":{"total_token_usage":{"output_tokens":190}}}"#)
+        let live = try read()
+        XCTAssertEqual(live.timedSamples, 2)
+        XCTAssertEqual(live.lastSpeedTokPerSec, 50)
+        XCTAssertEqual(live.speedHistory, [30, 50])
+        XCTAssertEqual(live.avgSpeedTokPerSec, 38)
+        XCTAssertTrue(live.isTtftEstimated)
+        XCTAssertEqual(live.lastTtftMs, 1200)
+        add(10100, #"{"type":"task_complete","time_to_first_token_ms":1090}"#)
+        let done = try read()
+        XCTAssertEqual(done.lastTtftMs, 1090)
+        XCTAssertFalse(done.isTtftEstimated)
+        add(11000, #"{"type":"task_started"}"#)
+        add(12500, #"{"type":"item_completed","item":{"type":"AgentMessage"}}"#)
+        add(13000, #"{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\#(start + 12800)}"#)
+        XCTAssertNil(try read().lastTtftMs, "A later output must not stand in for the first token")
+    }
+
     func testCodexLiveProbeLargeHeaderMidTurnAndTaskCompleteTiming() throws {
         let tmp = try TempDir()
         var roots = ScanRoots(environment: [:])

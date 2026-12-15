@@ -516,7 +516,7 @@ private func activitySubtitle(_ row: SessionRowModel) -> String {
     return parts.joined(separator: " · ")
 }
 
-private struct SpeedTrace: View {
+struct SpeedTrace: View {
     let samples: [Double]
 
     var body: some View {

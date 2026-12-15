@@ -5,7 +5,7 @@
 //  首页全宽「实时读取」卡片：展示正在进行或刚刚活跃的会话进度、实时耗时、Token、
 //  最新一步输出速度（tok/s）与首帧延迟（TTFT）。
 //  - 0 个会话：由 OverviewView 隐藏（0pt）；
-//  - 1 个会话：全宽单行条（LiveSessionBannerRow），避免半空或过度拉伸；
+//  - 1 个会话：左侧指标与右侧详细速度曲线；
 //  - 2+ 个会话：单遍自适应多列网格（AdaptiveAutoGridLayout，2–4 列等高），
 //    默认折叠为 1 整行并支持一键「展开全部 / 收起列表」。
 //
@@ -129,11 +129,16 @@ struct LiveActivityCard: View {
         Button {
             onSelect(session)
         } label: {
-            LiveSessionBannerRow(session: session, now: now, yi: yi)
-                .padding(.vertical, 9)
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .liveTileChrome(session: session)
+            HStack(spacing: 18) {
+                LiveSessionTileView(session: session, now: now, yi: yi)
+                Divider()
+                LiveSpeedDetail(session: session, yi: yi)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 9)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .liveTileChrome(session: session)
         }
         .buttonStyle(.plain)
         .help(LiveSessionPresentation.tooltip(for: session, yi: yi, now: now))
@@ -143,11 +148,15 @@ struct LiveActivityCard: View {
         Button {
             onSelect(session)
         } label: {
-            LiveSessionTileView(session: session, now: now, yi: yi)
-                .padding(.vertical, 9)
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .liveTileChrome(session: session)
+            VStack(spacing: 6) {
+                LiveSessionTileView(session: session, now: now, yi: yi)
+                LiveSpeedTrace(samples: session.speedHistory)
+                    .frame(height: 24)
+            }
+            .padding(.vertical, 9)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .liveTileChrome(session: session)
         }
         .buttonStyle(.plain)
         .help(LiveSessionPresentation.tooltip(for: session, yi: yi, now: now))
@@ -200,11 +209,17 @@ enum LiveSessionPresentation {
     }
 
     static func displayedSpeed(for session: LiveSessionSnapshot) -> Double? {
-        session.lastSpeedTokPerSec ?? session.avgSpeedTokPerSec
+        session.lastSpeedTokPerSec
     }
 
     static func displayedTtft(for session: LiveSessionSnapshot) -> Double? {
-        session.lastTtftMs ?? session.avgTtftMs
+        if session.tool == "claude", session.phase == .waitingFirstToken { return nil }
+        return session.lastTtftMs
+    }
+
+    static func ttftText(for session: LiveSessionSnapshot) -> String {
+        guard let ms = displayedTtft(for: session) else { return "—" }
+        return (session.isTtftEstimated ? "≈" : "") + UIFormat.ttft(ms)
     }
 
     static func tokensText(for session: LiveSessionSnapshot, yi: Bool) -> String {
@@ -222,8 +237,8 @@ enum LiveSessionPresentation {
         }
         var statParts = [
             "Tokens \(tokensText(for: session, yi: yi))",
-            "\(L10n.text("速度")) \(UIFormat.tokenSpeed(displayedSpeed(for: session)))",
-            "\(L10n.text("首帧")) \(UIFormat.ttft(displayedTtft(for: session)))",
+            "\(L10n.text("最近速度")) \(UIFormat.tokenSpeed(displayedSpeed(for: session)))",
+            "\(L10n.text("首帧")) \(ttftText(for: session))",
         ]
         if let elapsed = elapsedText(for: session, now: now) {
             statParts.append("\(L10n.text("耗时")) \(elapsed)")
@@ -232,6 +247,7 @@ enum LiveSessionPresentation {
             session.title,
             metaParts.joined(separator: " · "),
             statParts.joined(separator: " · "),
+            L10n.text("曲线按有效输出步骤绘制，≈ 表示估算首帧"),
             L10n.text("点击可看详情"),
         ].joined(separator: "\n")
     }
@@ -354,76 +370,56 @@ private struct LiveExpandTogglePill: View {
     }
 }
 
-// ------------------------------------------------------------------ 单会话全宽条 ----
-
-private struct LiveSessionBannerRow: View {
-    let session: LiveSessionSnapshot
-    let now: Date
-    let yi: Bool
+private struct LiveSpeedTrace: View {
+    let samples: [Double]
 
     var body: some View {
-        let elapsedText = LiveSessionPresentation.elapsedText(for: session, now: now)
-        let speed = LiveSessionPresentation.displayedSpeed(for: session)
-        let ttft = LiveSessionPresentation.displayedTtft(for: session)
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(toolColor(session.tool))
-                        .frame(width: 7, height: 7)
-                    Text(session.title)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(1)
-                    LivePhasePill(phase: session.phase)
-                }
-                Text(LiveSessionPresentation.metaLine(for: session))
+        ZStack {
+            if samples.isEmpty {
+                Text(L10n.text("暂无速度样本"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                SpeedTrace(samples: samples)
+                    .background(alignment: .bottom) { Divider().opacity(0.45) }
             }
-            .layoutPriority(1)
-
-            Spacer(minLength: 10)
-
-            HStack(spacing: 16) {
-                LiveMetricCell(
-                    label: "Tokens",
-                    value: LiveSessionPresentation.tokensText(for: session, yi: yi),
-                    emphasize: false
-                )
-                LiveMetricCell(
-                    label: L10n.text("速度"),
-                    value: UIFormat.tokenSpeed(speed),
-                    emphasize: speed != nil
-                )
-                LiveMetricCell(
-                    label: L10n.text("首帧"),
-                    value: UIFormat.ttft(ttft),
-                    emphasize: ttft != nil
-                )
-                if let elapsedText {
-                    LiveMetricCell(
-                        label: L10n.text("耗时"),
-                        value: elapsedText,
-                        emphasize: false
-                    )
-                }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .fixedSize(horizontal: true, vertical: false)
         }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
     }
 }
 
-// ------------------------------------------------------------------ 多会话网格卡片 ----
+private struct LiveSpeedDetail: View {
+    let session: LiveSessionSnapshot
+    let yi: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L10n.text("输出速度")).font(.caption.weight(.medium))
+                Spacer()
+                if !session.speedHistory.isEmpty {
+                    Text(L10n.text("最近 \(session.speedHistory.count) 步"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            LiveSpeedTrace(samples: session.speedHistory).frame(height: 42)
+            HStack(spacing: 8) {
+                LiveMetricCell(label: L10n.text("最近输出"),
+                               value: session.recentOutputTokens > 0
+                                   ? UIFormat.compact(session.recentOutputTokens, yi: yi) : "—",
+                               emphasize: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                LiveMetricCell(label: L10n.text("加权均速"),
+                               value: UIFormat.tokenSpeed(session.avgSpeedTokPerSec), emphasize: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                LiveMetricCell(label: L10n.text("曲线峰值"),
+                               value: UIFormat.tokenSpeed(session.speedHistory.max()), emphasize: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
 
 private struct LiveSessionTileView: View {
     let session: LiveSessionSnapshot
@@ -475,7 +471,7 @@ private struct LiveSessionTileView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 LiveMetricCell(
-                    label: L10n.text("速度"),
+                    label: L10n.text("最近速度"),
                     value: UIFormat.tokenSpeed(speed),
                     emphasize: speed != nil
                 )
@@ -483,7 +479,7 @@ private struct LiveSessionTileView: View {
 
                 LiveMetricCell(
                     label: L10n.text("首帧"),
-                    value: UIFormat.ttft(ttft),
+                    value: LiveSessionPresentation.ttftText(for: session),
                     emphasize: ttft != nil
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -503,11 +499,12 @@ private struct LiveMetricCell: View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label)
                 .font(.system(size: 9.5))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             Text(value)
                 .font(.caption.monospacedDigit().weight(emphasize ? .semibold : .medium))
                 .foregroundStyle(value == "—" ? .tertiary : .primary)
+                .minimumScaleFactor(0.82)
                 .contentTransition(.numericText())
                 .lineLimit(1)
         }
