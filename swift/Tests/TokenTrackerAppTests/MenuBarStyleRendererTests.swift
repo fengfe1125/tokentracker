@@ -43,8 +43,22 @@ final class MenuBarStyleRendererTests: XCTestCase {
             // 扫描中保留数字，标题宽度不跳到「扫描中…」
             let scanning = MenuBarStyleRenderer.image(display: display(pct: 38), style: style, compact: false,
                                                       anim: MenuBarAnimation(scanning: true, spin: 3), labels: labels)
-            XCTAssertEqual(scanning.size.width, normal.size.width, accuracy: style == .native ? 0.5 : 20,
-                           "\(style)")
+            XCTAssertEqual(scanning.size.width, normal.size.width, "\(style)")
+        }
+    }
+
+    func testScanWidthWithLongNamesAndMissingData() {
+        for style in MenuBarStyle.allCases {
+            for scenario in MenuBarStylePreview.Scenario.allCases {
+                let sample = MenuBarStylePreview.sample(provider: "antigravity", entries: [],
+                                                        yi: false, scenario: scenario)
+                func width(_ scanning: Bool) -> CGFloat {
+                    MenuBarStyleRenderer.image(display: sample, style: style, compact: true,
+                                               anim: .init(scanning: scanning, spin: 7),
+                                               labels: .init(today: "Today", scanning: "Scanning…")).size.width
+                }
+                XCTAssertEqual(width(false), width(true), "\(style) \(scenario)")
+            }
         }
     }
 

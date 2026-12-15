@@ -83,7 +83,7 @@ extension MenuBarFmt {
     /// 状态栏显示模型。provider："off" = 仅今日用量，"tokens" = 仅数字，其余为平台 id。
     public static func display(today: MenuBarToday?, entries: [MenuBarQuotaEntry]?,
                                provider: String?, yi: Bool = false) -> MenuBarDisplay {
-        let tokensText = today.map { fmtTokens(Double($0.tokens), yi: yi) } ?? "—"
+        let tokensText = today.map { statusTokens($0.tokens, yi: yi) } ?? "—"
         let tokensOnly = provider == "tokens"
         guard let provider, provider != "off", !tokensOnly else {
             return MenuBarDisplay(tokensText: tokensText, hasTokens: today != nil,

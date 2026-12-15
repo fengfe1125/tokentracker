@@ -36,16 +36,43 @@ extension MenuBarStyle {
     }
 }
 
-/// 样式预览用的示例数据：今日 4412 万 Token，当前平台配额已用 38%。
+/// 切换示例只影响设置页，实际状态栏继续使用真实数据。
 enum MenuBarStylePreview {
-    static func sample(provider: String, entries: [MenuBarQuotaEntry], yi: Bool) -> MenuBarDisplay {
+    enum Scenario: CaseIterable {
+        case normal, warning, critical, scanning, noQuota, noToday, off
+
+        var title: String {
+            switch self {
+            case .normal: L10n.text("正常 38%")
+            case .warning: L10n.text("预警 65%")
+            case .critical: L10n.text("临界 92%")
+            case .scanning: L10n.text("扫描中…")
+            case .noQuota: L10n.text("暂无配额数据")
+            case .noToday: L10n.text("今日暂无数据")
+            case .off: L10n.text("仅今日用量")
+            }
+        }
+
+        var pct: Double? {
+            switch self {
+            case .warning: 65
+            case .critical: 92
+            case .noQuota: nil
+            default: 38
+            }
+        }
+    }
+
+    static func sample(provider: String, entries: [MenuBarQuotaEntry], yi: Bool,
+                       scenario: Scenario = .normal) -> MenuBarDisplay {
         let pid = (provider == "off" || provider == "tokens") ? (entries.first?.id ?? "claude") : provider
         let name = entries.first { $0.id == pid }?.name ?? MenuBarFmt.providerName[pid] ?? pid
         let entry = MenuBarQuotaEntry(id: pid, name: name, windows: [
-            MenuBarQuotaWindow(pct: 38, source: "official", stale: false, label: "5h"),
+            MenuBarQuotaWindow(pct: scenario.pct, source: "official", stale: false, label: "5h"),
         ])
-        return MenuBarFmt.display(today: MenuBarToday(tokens: 44_120_000, cost: 0),
-                                  entries: [entry], provider: pid, yi: yi)
+        let today = scenario == .noToday ? nil : MenuBarToday(tokens: 44_120_000, cost: 0)
+        return MenuBarFmt.display(today: today, entries: [entry],
+                                  provider: scenario == .off ? "off" : pid, yi: yi)
     }
 }
 
@@ -53,23 +80,43 @@ struct MenuBarStylePicker: View {
     @ObservedObject var state: AppState
     @ObservedObject private var language = LanguageManager.shared
 
+    @State private var scenario = MenuBarStylePreview.Scenario.normal
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var selection: MenuBarStyle { state.prefs.menubarStyle }
     private var sample: MenuBarDisplay {
         MenuBarStylePreview.sample(provider: state.prefs.menubarProvider, entries: state.quotaEntries,
-                                   yi: state.prefs.unitYi && !L10n.isEnglish)
+                                   yi: !L10n.isEnglish, scenario: scenario)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(L10n.text("状态栏样式"))
+                HStack {
+                    Text(L10n.text("状态栏样式"))
+                    Spacer()
+                    Picker(L10n.text("预览状态"), selection: $scenario) {
+                        ForEach(MenuBarStylePreview.Scenario.allCases, id: \.self) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .fixedSize()
+                    .controlSize(.small)
+                }
                 Text(L10n.text("预览为示例数据；右键状态栏图标也可切换。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(MenuBarStyle.allCases) { style in
-                    card(style)
+            let animate = !reduceMotion && (scenario == .scanning || scenario == .critical)
+            TimelineView(.animation(minimumInterval: 0.12, paused: !animate)) { context in
+                let time = context.date.timeIntervalSinceReferenceDate
+                let anim = MenuBarAnimation(scanning: scenario == .scanning,
+                                            spin: animate ? Int(time / 0.12) : 0,
+                                            pulse: animate && scenario == .critical ? MenuBarFmt.pulseAlpha(time) : nil)
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(MenuBarStyle.allCases) { style in
+                        card(style, anim: anim)
+                    }
                 }
             }
         }
@@ -77,7 +124,7 @@ struct MenuBarStylePicker: View {
         .padding(.vertical, 12)
     }
 
-    private func card(_ style: MenuBarStyle) -> some View {
+    private func card(_ style: MenuBarStyle, anim: MenuBarAnimation) -> some View {
         let selected = style == selection
         return Button {
             guard !selected else { return }
@@ -85,8 +132,8 @@ struct MenuBarStylePicker: View {
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 VStack(spacing: 4) {
-                    preview(style, dark: false)
-                    preview(style, dark: true)
+                    preview(style, anim: anim, dark: false)
+                    preview(style, anim: anim, dark: true)
                 }
                 HStack(spacing: 6) {
                     Text(verbatim: style.letter)
@@ -132,9 +179,9 @@ struct MenuBarStylePicker: View {
 
     private static let scale: CGFloat = 1.3
 
-    private func preview(_ style: MenuBarStyle, dark: Bool) -> some View {
+    private func preview(_ style: MenuBarStyle, anim: MenuBarAnimation, dark: Bool) -> some View {
         let image = MenuBarStyleRenderer.image(
-            display: sample, style: style, compact: false, anim: MenuBarAnimation(),
+            display: sample, style: style, compact: state.prefs.menubarCompact, anim: anim,
             labels: StatusItemController.labels,
             appearance: NSAppearance(named: dark ? .darkAqua : .aqua), scale: Self.scale)
         return ZStack {

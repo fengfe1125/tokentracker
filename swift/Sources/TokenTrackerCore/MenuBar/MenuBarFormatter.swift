@@ -150,6 +150,19 @@ extension MenuBarFmt {
         return String(Int(n))
     }
 
+    /// 状态栏空间有限，中文按原始数量选择单位；保留主窗口原有的精度。
+    public static func statusTokens(_ tokens: Int64, yi: Bool) -> String {
+        let n = max(0, tokens)
+        guard yi else { return fmtTokens(Double(n)) }
+        switch n {
+        case 1_000_000_000...: return String(format: "%.1f亿", Double(n) / 1e8)
+        case 100_000_000...: return String(format: "%.2f亿", Double(n) / 1e8)
+        case 1_000_000...: return "\((n + 5_000) / 10_000)万"
+        case 10_000...: return String(format: "%.1f万", Double(n) / 1e4)
+        default: return n.formatted(.number.locale(Locale(identifier: "zh_CN")))
+        }
+    }
+
     /// entry 里 pct 最高的窗口（最紧的那个）。
     public static func bestWindow(_ entry: MenuBarQuotaEntry?) -> MenuBarQuotaWindow? {
         var best: MenuBarQuotaWindow?
@@ -177,14 +190,14 @@ extension MenuBarFmt {
                                    provider: String?, compact: Bool = false,
                                    yi: Bool = false, ring: Bool = false) -> [MenuBarSegment] {
         if provider == "tokens" {
-            return [MenuBarSegment(today.map { fmtTokens(Double($0.tokens), yi: yi) } ?? "—",
+            return [MenuBarSegment(today.map { statusTokens($0.tokens, yi: yi) } ?? "—",
                                    today == nil ? "dim" : "tokens")]
         }
         let sep = compact ? "" : " "
         let lead = ring ? "" : sep     // 圆环模式下图标与标题的间距由 AppKit 排版负责
         var segs: [MenuBarSegment] = ring ? [] : [MenuBarSegment("⚡", "bolt")]
         if let today {
-            segs.append(MenuBarSegment(lead + fmtTokens(Double(today.tokens), yi: yi), "tokens"))
+            segs.append(MenuBarSegment(lead + statusTokens(today.tokens, yi: yi), "tokens"))
         } else {
             segs.append(MenuBarSegment(lead + "—", "dim"))
         }
@@ -242,7 +255,7 @@ extension MenuBarFmt {
             return [MenuBarSegment("今日暂无数据（点「立即扫描」）", "dim")]
         }
         return [MenuBarSegment("今日 ", "dim"),
-                MenuBarSegment(fmtTokens(Double(today.tokens), yi: yi), "tokens"),
+                MenuBarSegment(statusTokens(today.tokens, yi: yi), "tokens"),
                 MenuBarSegment(" tokens", "dim"), MenuBarSegment(" · ", "dim"),
                 MenuBarSegment(today.unpriced ? "未计价" : String(format: "≈$%.2f", today.cost), "cost")]
     }
