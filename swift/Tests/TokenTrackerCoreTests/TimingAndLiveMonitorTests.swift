@@ -200,56 +200,90 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         XCTAssertTrue(expired.isEmpty)
     }
 
-    func testLiveCodexTurnIsolationAndInterleavedToolTiming() throws {
-        let tmp = try TempDir()
-        var roots = ScanRoots(environment: [:])
-        roots.codexSessions = tmp.path("codex/sessions")
-        roots.claude = tmp.path("empty")
-        roots.piRoots = []
-        roots.antigravityRoots = []
-        try FileManager.default.createDirectory(atPath: roots.codexSessions, withIntermediateDirectories: true)
-        let file = roots.codexSessions + "/rollout-live.jsonl"
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let start = now - 20_000
-        var lines: [String] = []
+    private final class LiveCodexLog {
+        private let tmp: TempDir
+        private var roots = ScanRoots(environment: [:])
+        private let now = Int64(Date().timeIntervalSince1970 * 1000)
+        private var lines: [String] = []
+        var start: Int64 { now - 20_000 }
+
+        init() throws {
+            tmp = try TempDir()
+            roots.codexSessions = tmp.path("codex/sessions")
+            roots.claude = tmp.path("empty")
+            roots.piRoots = []
+            roots.antigravityRoots = []
+            try FileManager.default.createDirectory(atPath: roots.codexSessions, withIntermediateDirectories: true)
+            add(-2000, #"{"id":"live"}"#, kind: "session_meta")
+        }
+
         func add(_ offset: Int64, _ payload: String, kind: String = "event_msg") {
             lines.append(#"{"timestamp":\#(start + offset),"type":"\#(kind)","payload":\#(payload)}"#)
         }
         func read() throws -> LiveSessionSnapshot {
+            let file = roots.codexSessions + "/rollout-live.jsonl"
             try lines.joined(separator: "\n").write(toFile: file, atomically: true, encoding: .utf8)
             return try XCTUnwrap(LiveSessionProbe.probe(roots: roots, nowMs: now).first)
         }
-        add(-2000, #"{"id":"live"}"#, kind: "session_meta")
-        add(-1000, #"{"type":"task_complete","time_to_first_token_ms":850}"#)
-        add(0, #"{"type":"task_started"}"#)
-        add(100, #"{"model":"test"}"#, kind: "turn_context")
-        XCTAssertNil(try read().lastTtftMs)
-        add(1800, #"{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\#(start + 1200)}"#)
-        XCTAssertEqual(try read().lastTtftMs, 1200)
-        add(3000, #"{"type":"function_call","name":"exec"}"#, kind: "response_item")
-        add(7500, #"{"type":"item_completed","item":{"type":"CommandExecution"}}"#)
-        add(7600, #"{"usage":{"output_tokens":90},"thread_token_usage":{"output_tokens":90}}"#, kind: "token_usage_record")
-        add(8000, #"{"type":"function_call_output"}"#, kind: "response_item")
+    }
+
+    func testLiveCodexTurnIsolationAndInterleavedToolTiming() throws {
+        let log = try LiveCodexLog()
+        log.add(-1000, #"{"type":"task_complete","time_to_first_token_ms":850}"#)
+        log.add(0, #"{"type":"task_started"}"#)
+        log.add(100, #"{"model":"test"}"#, kind: "turn_context")
+        XCTAssertNil(try log.read().lastTtftMs)
+        log.add(1800, #"{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\#(log.start + 1200)}"#)
+        XCTAssertEqual(try log.read().lastTtftMs, 1200)
+        log.add(3000, #"{"type":"function_call","name":"exec"}"#, kind: "response_item")
+        log.add(7500, #"{"type":"item_completed","item":{"type":"CommandExecution"}}"#)
+        log.add(7600, #"{"usage":{"output_tokens":90},"thread_token_usage":{"output_tokens":90}}"#, kind: "token_usage_record")
+        log.add(8000, #"{"type":"function_call_output"}"#, kind: "response_item")
         let count = #"{"type":"token_count","info":{"total_token_usage":{"output_tokens":90},"last_token_usage":{"output_tokens":90}}}"#
-        add(8100, count)
-        add(8500, count)
-        XCTAssertEqual(try read().lastSpeedTokPerSec, 30)
-        add(10000, #"{"type":"token_count","info":{"total_token_usage":{"output_tokens":190}}}"#)
-        let live = try read()
+        log.add(8100, count)
+        log.add(8500, count)
+        XCTAssertEqual(try log.read().lastSpeedTokPerSec, 30)
+        log.add(10000, #"{"type":"token_count","info":{"total_token_usage":{"output_tokens":190}}}"#)
+        let live = try log.read()
         XCTAssertEqual(live.timedSamples, 2)
         XCTAssertEqual(live.lastSpeedTokPerSec, 50)
         XCTAssertEqual(live.speedHistory, [30, 50])
         XCTAssertEqual(live.avgSpeedTokPerSec, 38)
         XCTAssertTrue(live.isTtftEstimated)
         XCTAssertEqual(live.lastTtftMs, 1200)
-        add(10100, #"{"type":"task_complete","time_to_first_token_ms":1090}"#)
-        let done = try read()
+        log.add(10080, count) // 第一步的旧快照晚于第二步抵达
+        XCTAssertEqual(try log.read().speedHistory, [30, 50])
+        XCTAssertEqual(try log.read().recentOutputTokens, 100)
+        log.add(10100, #"{"type":"task_complete","time_to_first_token_ms":1090}"#)
+        let done = try log.read()
         XCTAssertEqual(done.lastTtftMs, 1090)
         XCTAssertFalse(done.isTtftEstimated)
-        add(11000, #"{"type":"task_started"}"#)
-        add(12500, #"{"type":"item_completed","item":{"type":"AgentMessage"}}"#)
-        add(13000, #"{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\#(start + 12800)}"#)
-        XCTAssertNil(try read().lastTtftMs, "A later output must not stand in for the first token")
+        log.add(11000, #"{"type":"task_started"}"#)
+        log.add(12500, #"{"type":"item_completed","item":{"type":"AgentMessage"}}"#)
+        log.add(13000, #"{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\#(log.start + 12800)}"#)
+        XCTAssertNil(try log.read().lastTtftMs, "A later output must not stand in for the first token")
+    }
+
+    func testLiveCodexTurnTotalsIgnoreLateSnapshotsAndResetEachTurn() throws {
+        let log = try LiveCodexLog()
+        func total(_ offset: Int64, _ output: Int64) {
+            log.add(offset, #"{"turn_token_usage":{"output_tokens":\#(output)}}"#, kind: "token_usage_record")
+        }
+        log.add(0, #"{"type":"task_started"}"#)
+        total(3000, 90)
+        XCTAssertEqual(try log.read().speedHistory, [30])
+        total(5000, 190)
+        total(6000, 90)
+        total(7000, 190)
+        total(8000, 250)
+        XCTAssertEqual(try log.read().speedHistory, [30, 50, 20])
+        log.add(9000, #"{"type":"task_complete"}"#)
+        log.add(10000, #"{"type":"task_started"}"#)
+        total(12000, 40)
+        XCTAssertEqual(try log.read().speedHistory, [30, 50, 20, 20])
+        log.add(13000, #"{"type":"token_count","info":{"last_token_usage":{"output_tokens":10}}}"#)
+        total(14000, 80)
+        XCTAssertEqual(try log.read().speedHistory, [30, 50, 20, 20, 10, 30])
     }
 
     func testCodexLiveProbeLargeHeaderMidTurnAndTaskCompleteTiming() throws {

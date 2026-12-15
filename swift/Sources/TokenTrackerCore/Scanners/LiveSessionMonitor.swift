@@ -692,7 +692,7 @@ public enum LiveSessionProbe {
                 estimated = false
                 turnSampleStart = series.samples.count
                 turnOutput = 0
-                previousTurnOutput = nil
+                previousTurnOutput = 0 // 只有看到轮次起点，首个累计值才代表本轮输出
                 lastOut = 0
             }
 
@@ -703,8 +703,8 @@ public enum LiveSessionProbe {
                     let cumulative = jsonInt(total["output_tokens"])
                     totalSessionTokens = max(totalSessionTokens, jsonInt(total["input_tokens"]) + cumulative)
                     if let previousOutput {
-                        guard cumulative != previousOutput else { return }
-                        if cumulative > previousOutput && step?["output_tokens"] == nil { output = cumulative - previousOutput }
+                        guard cumulative > previousOutput else { return }
+                        if step?["output_tokens"] == nil { output = cumulative - previousOutput }
                     }
                     previousOutput = cumulative
                 } else if let step {
@@ -764,10 +764,17 @@ public enum LiveSessionProbe {
                     if let turn = payload["turn_token_usage"] as? [String: Any] {
                         let cumulative = jsonInt(turn["output_tokens"])
                         totalSessionTokens = max(totalSessionTokens, jsonInt(turn["input_tokens"]) + cumulative)
-                        if step == nil, let previousTurnOutput, cumulative >= previousTurnOutput {
-                            step = ["output_tokens": cumulative - previousTurnOutput]
+                        if turn["output_tokens"] != nil {
+                            // 中间可能已有 token_count 结算过部分输出，不能重复计入。
+                            if let previousTurnOutput {
+                                let baseline = max(previousTurnOutput, turnOutput)
+                                guard cumulative > baseline else { continue }
+                                if step?["output_tokens"] == nil {
+                                    step = ["output_tokens": cumulative - baseline]
+                                }
+                            }
+                            previousTurnOutput = cumulative
                         }
-                        previousTurnOutput = cumulative
                     }
                     consumeUsage(total: payload["thread_token_usage"] as? [String: Any], step: step, ts: ts)
                 } else if kind == "event_msg" {
