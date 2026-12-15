@@ -51,6 +51,11 @@ public final class UsageStore {
         version INTEGER NOT NULL, migrated_at INTEGER NOT NULL, event_id INTEGER,
         original_json TEXT NOT NULL, note TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS codex_replay_duplicates (
+        src_key TEXT PRIMARY KEY, retained_key TEXT NOT NULL, ts INTEGER NOT NULL,
+        session_id TEXT NOT NULL, source_scope TEXT NOT NULL, model TEXT NOT NULL,
+        input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS session_meta (
         tool TEXT NOT NULL, session_id TEXT NOT NULL, title TEXT NOT NULL,
         updated_at INTEGER NOT NULL, PRIMARY KEY(tool, session_id)
@@ -249,6 +254,9 @@ public final class UsageStore {
                             [row.int("id")])
                     }
                 }
+            }
+            if legacy && version < 11 {
+                try reconcileCodexHistory()
             }
             _ = try conn.execute("PRAGMA user_version=\(UsageStore.schemaVersion)")
             try conn.commit()
@@ -1448,6 +1456,7 @@ public final class UsageStore {
     }
 
     public struct SessionRow: Equatable, Sendable {
+        public var speedSamples: [Double] = []
         public var tool: String
         public var sessionID: String
         public var project: String
@@ -1486,7 +1495,7 @@ public final class UsageStore {
     public func sessions(rangeKey: String = "all", tool: String? = nil,
                          limit: Int = 300, query: String? = nil,
                          roots: ScanRoots? = nil,
-                         includeMetadata: Bool = true) throws -> [SessionRow] {
+                         includeMetadata: Bool = true, includeSpeedSamples: Bool = false) throws -> [SessionRow] {
         let (whereSQL, filterArgs) = filter(rangeKey, tool: tool)
         let base = """
             SELECT tool,session_id,MAX(project) AS project,
@@ -1555,6 +1564,23 @@ public final class UsageStore {
         for mRow in modelRows {
             let key = "\(mRow.string("tool"))\u{0}\(mRow.string("session_id"))"
             modelsByKey[key, default: []].append(mRow.string("model"))
+        }
+        // 仅会话管理请求曲线，按时间取最近 32 条有计时的输出，缺失不补零。
+        if includeSpeedSamples, rows.contains(where: { $0.stats.timedEvents > 0 }) {
+            let samples = try conn.query("""
+                SELECT tool, session_id, speed FROM (
+                    SELECT tool, session_id, output * 1000.0 / duration_ms AS speed,
+                           ROW_NUMBER() OVER (PARTITION BY tool, session_id ORDER BY ts DESC, id DESC) AS n
+                    FROM usage_events WHERE \(whereSQL) AND duration_ms > 0 AND output > 0
+                ) WHERE n <= 32 ORDER BY n DESC
+                """, filterArgs)
+            let indices = Dictionary(uniqueKeysWithValues: rows.indices.map {
+                ("\(rows[$0].tool)\u{0}\(rows[$0].sessionID)", $0)
+            })
+            for sample in samples {
+                let key = "\(sample.string("tool"))\u{0}\(sample.string("session_id"))"
+                if let index = indices[key] { rows[index].speedSamples.append(sample.double("speed")) }
+            }
         }
         let cursor = SessionSourceResolver.CursorIndex.load(
             from: self, tools: Set(rows.map(\.tool)), roots: roots)

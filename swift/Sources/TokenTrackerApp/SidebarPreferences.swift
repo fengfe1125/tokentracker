@@ -3,7 +3,7 @@ import Foundation
 import TokenTrackerCore
 
 enum SidebarNavigationItem: String, CaseIterable, Identifiable {
-    case overview, usage, ports, activity, reports, accounts
+    case overview, usage, ports, activity, reports, accounts, sessions
     var id: String { rawValue }
     var selection: NavSelection {
         switch self {
@@ -13,6 +13,7 @@ enum SidebarNavigationItem: String, CaseIterable, Identifiable {
         case .activity: .activity
         case .reports: .reports
         case .accounts: .accounts
+        case .sessions: .sessions
         }
     }
     var title: String {
@@ -22,6 +23,7 @@ enum SidebarNavigationItem: String, CaseIterable, Identifiable {
         case .ports: L10n.text("端口")
         case .activity: L10n.text("活动")
         case .reports: L10n.text("报告")
+        case .sessions: L10n.text("会话")
         case .accounts: L10n.text("账号")
         }
     }
@@ -33,6 +35,7 @@ enum SidebarNavigationItem: String, CaseIterable, Identifiable {
         case .activity: "point.3.connected.trianglepath.dotted"
         case .reports: "doc.text"
         case .accounts: "creditcard"
+        case .sessions: "bubble.left.and.bubble.right"
         }
     }
 }
@@ -52,7 +55,8 @@ struct SidebarLayout: Codable, Equatable {
             return (saved + defaults).filter { defaults.contains($0) && seen.insert($0).inserted }
         }
         // v0.5.9 及更早保存的入口：项目 / 会话并入「用量」，订阅并入「账号」，位置沿用原来的
-        let merged = ["projects": "usage", "sessions": "usage", "subscriptions": "accounts"]
+        var merged = ["projects": "usage", "subscriptions": "accounts"]
+        if navigation.contains("projects") { merged["sessions"] = "usage" }
         result.navigation = complete(navigation.map { merged[$0] ?? $0 }, defaults: Self().navigation)
         result.agents = complete(agents, defaults: Self().agents)
         result.hiddenNavigation.formIntersection(result.navigation)

@@ -22,7 +22,7 @@ final class StoreMigrationTests: XCTestCase {
             try old.conn.commit()
         }
         let upgraded = try tmp.store()
-        XCTAssertEqual(try upgraded.conn.scalarInt("PRAGMA user_version"), 10)
+        XCTAssertEqual(try upgraded.conn.scalarInt("PRAGMA user_version"), Int64(UsageStore.schemaVersion))
         XCTAssertEqual(try upgraded.stats().total.tokens, 42)
         XCTAssertEqual(try upgraded.conn.query("SELECT tool FROM session_meta ORDER BY tool").map { $0.string("tool") },
                        ["hermes", "opencode"])
@@ -31,6 +31,43 @@ final class StoreMigrationTests: XCTestCase {
         let original = try SQLiteConnection(path: tmp.path(backup))
         XCTAssertEqual(try original.scalarInt("SELECT COUNT(*) FROM session_meta"), 7)
         XCTAssertEqual(try original.scalarInt("PRAGMA user_version"), 9)
+    }
+
+    func testV11BackupAndRollbackOnReconciliationFailure() throws {
+        let tmp = try TempDir()
+        do {
+            let old = try tmp.store()
+            try old.putEvent(tool: "codex", srcKey: "logs2|9", sessionID: "a", ts: 1001, model: "m",
+                             input: 42, cost: 2, timeQuality: "unallocated", costSource: "recomputed")
+            try old.putEvent(tool: "codex", srcKey: "legacy|a|3", sessionID: "a", ts: 1000, model: "m",
+                             input: 42, sourceKind: "codex_jsonl", sourceScope: "turn")
+            _ = try old.conn.execute("DROP TABLE codex_replay_duplicates")
+            _ = try old.conn.execute("PRAGMA user_version=10")
+            _ = try old.conn.execute("""
+                CREATE TRIGGER fail_v11 BEFORE DELETE ON usage_events
+                BEGIN SELECT RAISE(ABORT,'simulated failure'); END
+                """)
+            try old.conn.commit()
+        }
+        XCTAssertThrowsError(try tmp.store())
+        do {
+            let raw = try SQLiteConnection(path: tmp.path("usage.db"))
+            XCTAssertEqual(try raw.scalarInt("PRAGMA user_version"), 10)
+            XCTAssertEqual(try raw.scalarInt("SELECT COUNT(*) FROM usage_events"), 2)
+            XCTAssertEqual(try raw.scalarInt("SELECT COUNT(cost) FROM usage_events"), 1)
+            XCTAssertEqual(try raw.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE name='codex_replay_duplicates'"), 0)
+            _ = try raw.execute("DROP TRIGGER fail_v11")
+            try raw.commit()
+        }
+        let db = try tmp.store()
+        XCTAssertEqual(try db.conn.scalarInt("PRAGMA user_version"), 11)
+        XCTAssertEqual(try db.stats().total.tokens, 42)
+        XCTAssertEqual(try db.stats().total.cost, 2)
+        let backup = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: tmp.url.path)
+            .first { $0.hasPrefix("usage.db.v10.backup-") && $0.hasSuffix(".db") })
+        let original = try SQLiteConnection(path: tmp.path(backup))
+        XCTAssertEqual(try original.scalarInt("PRAGMA user_version"), 10)
+        XCTAssertEqual(try original.scalarInt("SELECT SUM(input) FROM usage_events"), 84)
     }
 
     private let oldSchema = """

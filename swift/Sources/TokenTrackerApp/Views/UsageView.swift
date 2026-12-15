@@ -2,7 +2,7 @@
 //  UsageView.swift
 //  TokenTrackerApp
 //
-//  用量：同一份范围下按 项目 / 会话 / 模型 三个角度看，标签在范围栏最前面切换（RootView）。
+//  用量：同一份范围下按 项目 / 模型 两个角度看，标签在范围栏最前面切换（RootView）。
 //
 
 import SwiftUI
@@ -17,8 +17,6 @@ struct UsageView: View {
             switch state.usageTab {
             case .projects:
                 ProjectsView(model: state.insights, resetRange: { state.refreshVisibleData() })
-            case .sessions:
-                SessionsView(state: state)
             case .models:
                 ModelsView(state: state)
             }

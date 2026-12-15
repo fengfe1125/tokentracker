@@ -267,17 +267,27 @@ public struct CodexScanner: ScannerAdapter {
         let n = normalized(counts)
         let quote = prices.quote(provider: "openai", model: model, input: n.0, output: n.1,
                                  cacheRead: n.2, cacheWrite: n.3, eventAtMs: ts)
-        let exists = try store.conn.queryOne(
-            "SELECT 1 FROM usage_events WHERE tool=? AND src_key=?", [name, key]) != nil
+        let existing = try store.conn.queryOne(
+            "SELECT * FROM usage_events WHERE tool=? AND src_key=?", [name, key])
+        // Don't erase a migrated historical price when the original catalog is
+        // unavailable, or reprice just one part of a carried turn on a rescan.
+        let preserve = existing.map { row in
+            kind == Self.kindJSONL && row.string("source_kind") == kind &&
+            row.string("session_id") == sid && row.string("source_scope") == turn &&
+            row.string("model") == model && row.int("ts") == ts &&
+            row.doubleOrNil("cost") != nil && (quote == nil || row.string("cost_source") == "recomputed") &&
+            (row.int("input"), row.int("output"), row.int("cache_read"), row.int("cache_write")) == n
+        } ?? false
         try store.putEvent(tool: name, srcKey: key, sessionID: sid, project: project,
                            ts: ts > 0 ? ts : 1, model: model,
                            input: n.0, output: n.1, cacheRead: n.2, cacheWrite: n.3,
-                           cost: quote?.cost, replace: true,
+                           cost: preserve ? existing?.doubleOrNil("cost") : quote?.cost, replace: true,
                            timeQuality: ts > 0 ? quality : "unallocated",
-                           costSource: "estimate", sourceKind: kind, sourceScope: turn,
-                           provider: quote?.provider ?? "openai", priceVersionID: quote?.priceVersionID,
+                           costSource: preserve ? (existing?.string("cost_source") ?? "estimate") : "estimate",
+                           sourceKind: kind, sourceScope: turn, provider: quote?.provider ?? "openai",
+                           priceVersionID: preserve ? existing?.stringOrNil("price_version_id") : quote?.priceVersionID,
                            durationMs: durationMs, ttftMs: ttftMs, timingQuality: timingQuality)
-        return exists ? (0, 1) : (1, 0)
+        return existing != nil ? (0, 1) : (1, 0)
     }
 
     private func coveredByJSONL(_ store: UsageStore, sid: String, turn: String) throws -> Bool {
@@ -955,6 +965,9 @@ public struct CodexScanner: ScannerAdapter {
         var added = 0, updated = 0, files = 0, activityAdded = 0, activityUpdated = 0
         let changedCandidates = allCandidates.filter { full || fingerprintChanged(cursor: cursor, path: $0.path) }
         let streamStartsByThread = changedCandidates.isEmpty ? [:] : loadSQLiteStreamStarts()
+        // Avoid a second SQL lookup for every ordinary event during a full scan.
+        let replayKeys: Set<String> = changedCandidates.isEmpty ? [] : Set(try store.conn
+            .query("SELECT src_key FROM codex_replay_duplicates").map { $0.string("src_key") })
         for candidate in changedCandidates {
             let path = candidate.path
             guard let statKey = StatKey(path: path) else { continue }
@@ -976,6 +989,11 @@ public struct CodexScanner: ScannerAdapter {
             for event in rolloutEvents(canonicalPath: effectiveCanonical, entries: entries,
                                        streamStartsByThread: streamStartsByThread) {
                 let key = event.key
+                if replayKeys.contains(key) {
+                    let n = normalized(event.counts)
+                    if try store.isMigratedCodexReplay(key: key, session: event.sid, turn: event.turn,
+                                                      model: event.model, ts: event.ts, counts: n) { continue }
+                }
                 // 只有经过校验的非空 payload 才有权替换。
                 let previousJSONL = try jsonlCounts(store, sid: event.sid, turn: event.turn)
                 let (a, u) = try put(store, prices, key: key, sid: event.sid, turn: event.turn,

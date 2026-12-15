@@ -1124,7 +1124,7 @@ struct SessionSummaryDock: View {
     let yi: Bool
     let onSelectSession: (String) -> Void
 
-    @AppStorage("tt.sessions.summaryCollapsed") private var collapsed = false
+    @AppStorage("tt.sessions.summaryCollapsed") private var collapsed = true
     @State private var hoveredSessionID: String?
     @State private var hoverToken = HoverTokenBox()
 
