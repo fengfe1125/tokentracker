@@ -117,7 +117,7 @@ struct AccountsView: View {
             .buttonStyle(.plain)
             .help(L10n.text("凭据与隐私"))
             .popover(isPresented: $showPrivacy) {
-                Text(L10n.text("可在「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。"))
+                Text(L10n.text("可在「添加账号」或「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。"))
                     .font(.callout).lineSpacing(4).frame(width: 320).padding()
             }
         }
@@ -140,6 +140,8 @@ struct AccountsView: View {
                     Image(systemName: "plus")
                     Text(L10n.text("添加账号"))
                 } content: {
+                    Toggle(L10n.text("显示 Claude Code 本机额度"), isOn: $state.claudeLocalQuotaEnabled)
+                    Divider()
                     SubscriptionLoginMenu(state: state)
                     Divider()
                     Button(L10n.text("添加 API Key…")) { addingKey = true }
@@ -177,7 +179,8 @@ private extension SubscriptionProvider {
         case .claude: Color(red: 0.83, green: 0.38, blue: 0.23)
         case .deepseek, .codex: .blue
         case .antigravity: .teal
-        case .copilot, .grok: .primary
+        case .copilot: Color(red: 0.36, green: 0.39, blue: 0.94)
+        case .grok: Color(red: 0.93, green: 0.29, blue: 0.46)
         case .zenFree, .go: .secondary
         case .gemini, .kimi: .purple
         default: providerColor(self)
@@ -507,30 +510,48 @@ private struct KimiGlyph: View {
     }
 }
 
-/// Grok：斜穿圆环。
+/// Grok：带有彗尾的开口轨道。
 private struct GrokGlyph: View {
     var body: some View {
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
-            let stroke = StrokeStyle(lineWidth: max(1.6, w * 0.13), lineCap: .round)
-            let inset = w * 0.18
-            ctx.stroke(Path(ellipseIn: CGRect(x: inset, y: inset, width: w - inset * 2, height: h - inset * 2)),
-                       with: .foreground, style: stroke)
-            var slash = Path()
-            slash.move(to: CGPoint(x: w * 0.14, y: h * 0.86))
-            slash.addLine(to: CGPoint(x: w * 0.86, y: h * 0.14))
-            ctx.stroke(slash, with: .foreground, style: stroke)
+        Canvas { context, size in
+            context.scaleBy(x: size.width / 32, y: size.height / 32)
+            var orbit = Path()
+            orbit.addArc(center: CGPoint(x: 15, y: 17), radius: 10.8,
+                         startAngle: .degrees(-20), endAngle: .degrees(295), clockwise: false)
+            let ink = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [.orange, SubscriptionProvider.grok.tileColor]),
+                startPoint: CGPoint(x: 28, y: 2), endPoint: CGPoint(x: 7, y: 29))
+            context.stroke(orbit, with: ink, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+            var tail = Path()
+            tail.move(to: CGPoint(x: 30, y: 2))
+            tail.addLine(to: CGPoint(x: 17, y: 19))
+            tail.addLine(to: CGPoint(x: 11, y: 21))
+            tail.addLine(to: CGPoint(x: 13, y: 15))
+            tail.closeSubpath()
+            context.fill(tail, with: ink)
         }
     }
 }
 
-/// GitHub Copilot：护目镜双瞳。
+/// Copilot：双镜片和耳机。
 private struct CopilotGlyph: View {
     var body: some View {
-        Image(systemName: "eyeglasses")
-            .resizable()
-            .scaledToFit()
+        Canvas { context, size in
+            context.scaleBy(x: size.width / 32, y: size.height / 32)
+            var mask = Path(roundedRect: CGRect(x: 3, y: 4, width: 26, height: 24), cornerRadius: 9)
+            for x in [0, 28] {
+                mask.addRoundedRect(in: CGRect(x: x, y: 14, width: 4, height: 9),
+                                    cornerSize: CGSize(width: 2, height: 2))
+            }
+            context.fill(mask, with: .linearGradient(Gradient(colors: [.cyan, SubscriptionProvider.copilot.tileColor]),
+                                                      startPoint: .zero, endPoint: CGPoint(x: 22, y: 25)))
+            for x in [6, 17] {
+                context.fill(Path(roundedRect: CGRect(x: x, y: 7, width: 9, height: 7), cornerRadius: 3),
+                             with: .color(.white))
+                context.fill(Path(roundedRect: CGRect(x: x + 3, y: 17, width: 3, height: 6), cornerRadius: 1.5),
+                             with: .color(.white))
+            }
+        }
     }
 }
 

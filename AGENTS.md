@@ -2,10 +2,10 @@
 
 本机 AI 编程工具用量追踪器：扫描 Claude Code、Codex、Kimi Code、DSH / OpenCode Go、Pi、opencode、Hermes Agent、Antigravity 八类工具的本地日志，统计 Token、成本、订阅配额与 Agent 活动，并提供本机监听端口管理、刘海配额 HUD 与任务提醒/审批，以 macOS 原生状态栏 App（macOS 14+，Swift 6）和 CLI 呈现。Python 实现已移除，`swift/` 是唯一实现。
 
-## 程序现状（v0.6.17）
+## 程序现状（v0.6.18）
 
 - **版本与协议常量**（`TokenTrackerCore.swift` / `UsageStore.swift`）：
-  - 应用版本：`0.6.17`；数据库：`UsageStore.schemaVersion = 11`（`~/.tokentracker/usage.db`）；活动解析器：`v4`；冻结差分基线：`differentialFormatVersion = 4`；公开统计载荷：`publicStatsFormatVersion = 1`。
+  - 应用版本：`0.6.18`；数据库：`UsageStore.schemaVersion = 11`（`~/.tokentracker/usage.db`）；活动解析器：`v4`；冻结差分基线：`differentialFormatVersion = 4`；公开统计载荷：`publicStatsFormatVersion = 1`。
 - **支持的数据源（8 个，`Scanners/`）**：
   - 按事件明细扫描：`ClaudeScanner`（`~/.claude/projects/**/*.jsonl`）、`CodexScanner`（`~/.codex/sessions/**/*.jsonl` 与 `logs_*.sqlite`，同 turn 优先 JSONL）、`KimiScanner`（`~/.kimi-code/server/events/session_*.jsonl`）、`DshScanner`（`~/.dsh/sessions/**/session.jsonl.zstd`，需系统 `zstd`）、`PiScanner`（`~/.pi/agent/sessions/**/*.jsonl`）、`AntigravityScanner`（`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`，另含 T3 Code 以 ACP 模式启动的隔离目录 `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`，工作区由 `AntigravityWorkspaceMap` 合并 Antigravity 自带 `conversation_summaries.db`（只读 `conversation_id` / `workspace_uris`）与可选 Hook 映射，Hook 优先）。
   - 按累计快照差量扫描：`OpencodeScanner`（`~/.local/share/opencode/opencode.db`）、`HermesScanner`（`~/.hermes/**/*.db`）。
@@ -55,7 +55,7 @@ node tests/test_web.js                # Web 载荷校验器
 - 扫描与 Activity 持久化保持本地、只记元数据，不存 prompt、工具调用参数或文件内容。会话「对话」和交接预览只在用户打开时从原始日志只读解析到内存，不写入用量库或缓存；交接文本仅在用户确认后复制到剪贴板，不传入命令行。Markdown 仅在用户主动导出/复制时落到其选择的位置。`exact`、`derived`、`unknown`、`unavailable` 保持区分，缺失数据不显示为零。
 - 计价只用 `~/.tokentracker/prices.json` 中供应商、模型、事件时间精确匹配的费率；无匹配则保留 Token、费用未计价，不用默认价或子串匹配；放宽仅限把转发前缀（`relay/model`）、已知来源别名和推理强度后缀去掉后再精确匹配，早于模型首个价格版本的事件按首个版本回溯估算。细节见 `docs/metrics.md`。
 - 端口信息（含完整命令行）只在内存中，不写入用量库，也不进入公开统计。结束进程前须确认，不对系统进程或其他用户的进程提供关闭。
-- 订阅查询使用 TokenTracker 自己的账号库 `~/.tokentracker/subscription_accounts.json`，默认不读取其他软件的配置或登录态。用户在「设置 → 提醒与集成」主动开启 Claude Code 本机额度后，桌面端可只读 .claude.json 的 oauthAccount 资料与 cachedUsageUtilization 快照，校验账号一致，仅用于展示，不访问登录令牌，不落库。Antigravity 只读自动识别本机钥匙串（`service=gemini, account=antigravity`）与 Antigravity IDE `state.vscdb`，凭据仅留内存、不落盘且不改写原工具登录态（见 `docs/subscriptions.md`）。
+- 订阅查询使用 TokenTracker 自己的账号库 `~/.tokentracker/subscription_accounts.json`，默认不读取其他软件的配置或登录态。用户在「账号 → 添加账号」或「设置 → 提醒与集成」主动开启 Claude Code 本机额度后，桌面端可只读 .claude.json 的 oauthAccount 资料与 cachedUsageUtilization 快照，校验账号一致，仅用于展示，不访问登录令牌，不落库。Antigravity 只读自动识别本机钥匙串（`service=gemini, account=antigravity`）与 Antigravity IDE `state.vscdb`，凭据仅留内存、不落盘且不改写原工具登录态（见 `docs/subscriptions.md`）。
 - 任务提醒 Hook 通过每用户私有临时目录 Unix Socket（`confstr(_CS_DARWIN_USER_TEMP_DIR)` 下的 `tt-tasks-<uid>-dev|app`，0700/0600，校验 peer UID）通信；审批参数仅在等待期间留存内存，处理或失效后立即清除，不写入 `task-reminders.json` 历史或日志（见 `docs/task-reminders.md`）。
 - 公开统计字段以 `swift/Sources/TokenTrackerCore/Public/PublicStatsPayload.swift` 和 `swift/Tests/TokenTrackerCoreTests/Fixtures/public_stats_v1.json` 为准，服务端校验器拒绝未知字段。新增公开字段须说明内容并取得授权，同时更新客户端白名单测试和 `web/worker` 校验器。
 - `~/.tokentracker/` 下是用户真实数据（`usage.db`、设置、价格目录、凭据备份）。测试、迁移与账号切换使用临时目录、虚构日志和凭据；不以清空真实用量库或替换真实登录态作为调试手段。

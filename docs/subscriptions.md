@@ -6,7 +6,7 @@
 
 ## 账号来源
 
-Claude Code 本机额度默认关闭。用户在「设置 → 提醒与集成」开启后，桌面端立即读取，并在每分钟及手动刷新时，只读 Claude Code 的 `~/.claude.json`（自定义目录为 `$CLAUDE_CONFIG_DIR/.claude.json`）。
+Claude Code 本机额度默认关闭。用户在「账号 → 添加账号」或「设置 → 提醒与集成」开启后，桌面端立即读取，并在每分钟及手动刷新时，只读 Claude Code 的 `~/.claude.json`（自定义目录为 `$CLAUDE_CONFIG_DIR/.claude.json`）。
 仅当 `oauthAccount.accountUuid` 与 `cachedUsageUtilization.accountUuid` 一致时显示订阅快照。
 超过 15 分钟标记为较早快照，已过重置时间的窗口和超过 24 小时的快照不显示。
 不读取 Claude Code 钥匙串或凭据文件，不执行 Claude 命令，不发起登录或续期。

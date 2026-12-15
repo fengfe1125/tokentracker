@@ -1228,7 +1228,7 @@
 "仅读取 Claude Code 保存的订阅额度。刷新会重读本机快照，快照由 Claude Code 更新。" = "仅读取 Claude Code 保存的订阅额度。刷新会重读本机快照，快照由 Claude Code 更新。";
 "显示 Claude Code 本机额度" = "显示 Claude Code 本机额度";
 "只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。关闭后立即停止显示本机快照。" = "只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。关闭后立即停止显示本机快照。";
-"可在「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。" = "可在「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。";
+"可在「添加账号」或「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。" = "可在「添加账号」或「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。";
 "仅显示最近 300 个查询结果中的会话" = "仅显示最近 300 个查询结果中的会话";
 "已移除" = "已移除";
 "返回会话" = "返回会话";
