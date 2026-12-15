@@ -63,17 +63,17 @@ enum SubscriptionText {
     static func problem(_ snapshot: SubscriptionSnapshot, autoDiscovered: Bool = false) -> String? {
         guard let problem = snapshot.problem else {
             return snapshot.status == .signedOut
-                ? L10n.text(autoDiscovered ? "未找到可用登录态，请在来源工具中登录" : "未找到可用凭据，请在设置中重新登录")
+                ? L10n.text(autoDiscovered ? "未找到可用登录态，请在来源工具中登录" : "未找到可用凭据，请重新登录")
                 : nil
         }
         let text: String
         switch problem {
         case .noCredential:
-            text = L10n.text(autoDiscovered ? "未找到可用登录态，请在来源工具中登录" : "未找到可用凭据，请在设置中重新登录")
+            text = L10n.text(autoDiscovered ? "未找到可用登录态，请在来源工具中登录" : "未找到可用凭据，请重新登录")
         case .credentialExpired:
-            text = L10n.text(autoDiscovered ? "登录态已过期，打开来源工具后会自动续期" : "登录已过期且无法自动续期，请在设置中重新登录")
+            text = L10n.text(autoDiscovered ? "登录态已过期，打开来源工具后会自动续期" : "登录已过期且无法自动续期，请重新登录")
         case .unauthorized:
-            text = L10n.text(autoDiscovered ? "凭据失效，请在来源工具中重新登录" : "凭据失效，请在设置中重新登录")
+            text = L10n.text(autoDiscovered ? "凭据失效，请在来源工具中重新登录" : "凭据失效，请重新登录")
         case .forbidden: text = L10n.text("账号没有读取额度的权限")
         case .rateLimited: text = L10n.text("接口限流，稍后自动重试")
         case .timeout: text = L10n.text("请求超时，稍后自动重试")

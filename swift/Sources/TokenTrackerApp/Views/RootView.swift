@@ -152,11 +152,11 @@ struct RootView: View {
         .fixedSize()
     }
 
-    /// 只有带筛选或返回的页面才显示页面栏；端口、账号、设置、报告不显示
+    /// 只有带筛选或返回的页面才显示页面栏；端口、设置、报告不显示
     /// （顶栏标签已经标出当前页，报告和设置的操作在各自左侧列表里），内容直接从顶栏下开始。
     /// 是否显示只看当前页，不等页面上报，切页时同一帧就定下来，不会先空一条再收起。
     private var showsPageBar: Bool {
-        scoped || state.detail != nil || state.selection == .usage
+        scoped || state.detail != nil || state.selection == .usage || state.selection == .accounts
     }
 
     /// 页面栏：左边是返回 / 全局范围（概览、用量、活动）或页面标题，右边是页面自己的操作。
