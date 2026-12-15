@@ -117,7 +117,7 @@ struct AccountsView: View {
             .buttonStyle(.plain)
             .help(L10n.text("凭据与隐私"))
             .popover(isPresented: $showPrivacy) {
-                Text(L10n.text("Claude Code 仅读取与当前账号匹配的额度快照，不读取或续期登录凭据。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。"))
+                Text(L10n.text("可在「设置 → 提醒与集成」开启 Claude Code 本机额度。开启后只读 .claude.json 中的账号信息和额度快照，不使用登录令牌。Antigravity 只读识别本机登录。其他账号由 TokenTracker 独立管理。"))
                     .font(.callout).lineSpacing(4).frame(width: 320).padding()
             }
         }

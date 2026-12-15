@@ -50,4 +50,18 @@ final class ClaudeLocalQuotaTests: XCTestCase {
         XCTAssertEqual(separate.count, 2)
         XCTAssertEqual(SubscriptionService.menuBarCard(separate, provider: .claude)?.id, "stored")
     }
+
+    func testNewerUsableQuotaWinsEvenWhenBothAreStale() throws {
+        var saved = try XCTUnwrap(read(age: 1000, five: "80"))
+        saved.account.id = "stored"
+        saved.account.sources = []
+        let older = try XCTUnwrap(read(age: 3600, five: "40"))
+        XCTAssertEqual(ClaudeLocalQuota.adding(older, to: [saved]), [saved])
+        XCTAssertEqual(ClaudeLocalQuota.adding(try read(age: 1000), to: [saved]), [saved])
+        let newer = try XCTUnwrap(read(age: 920, five: "85"))
+        let merged = ClaudeLocalQuota.adding(newer, to: [saved])
+        XCTAssertEqual(merged.first?.snapshot, newer.snapshot)
+        XCTAssertEqual(merged.first?.id, "stored")
+        XCTAssertEqual(SubscriptionService.menuBarCard(merged, provider: .claude)?.snapshot, newer.snapshot)
+    }
 }

@@ -74,7 +74,8 @@ public enum ClaudeLocalQuota {
             $0.account.provider == .claude && ($0.snapshot.accountKey ?? $0.account.accountKey) == key
         }) {
             let prior = result[index].snapshot
-            if prior.status != .current || (prior.sampledAt ?? .distantPast) < (local.snapshot.sampledAt ?? .distantPast) {
+            let hasQuota = (prior.status == .current || prior.status == .stale) && !prior.windows.isEmpty
+            if !hasQuota || (prior.sampledAt ?? .distantPast) < (local.snapshot.sampledAt ?? .distantPast) {
                 result[index].snapshot = local.snapshot
                 result[index].account.sources += local.account.sources
             }
