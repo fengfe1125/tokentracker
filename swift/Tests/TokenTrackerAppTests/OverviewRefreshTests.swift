@@ -337,6 +337,36 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertEqual(state.selectedSessionID, "codex|oldest")
         XCTAssertFalse(state.canStepSession(by: 1))
 
+        state.closeDetail()
+        state.selection = .sessions
+        state.setSessionRemoved("codex|middle", true)
+        state.sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .forward)]
+        let sorted = state.sessionRows.map(SessionRowModel.init).sorted(using: state.sessionSortOrder)
+        let visible = state.visibleSessions(sorted).map(\.id)
+        XCTAssertEqual(visible, ["codex|oldest", "codex|newest"])
+        state.selectedSessionID = visible.first
+        state.showSessionDetail(tab: "conversation", visibleIDs: visible)
+        state.stepSession(by: 1)
+        XCTAssertEqual(state.selectedSessionID, "codex|newest")
+        XCTAssertFalse(state.canStepSession(by: 1))
+        state.stepSession(by: -1)
+        XCTAssertEqual(state.selectedSessionID, "codex|oldest")
+        state.closeDetail()
+        state.showingRemovedSessions = true
+        let removed = state.visibleSessions(sorted).map(\.id)
+        XCTAssertEqual(removed, ["codex|middle"])
+        state.selectedSessionID = removed.first
+        state.showSessionDetail(visibleIDs: removed)
+        XCTAssertFalse(state.canStepSession(by: -1))
+        XCTAssertFalse(state.canStepSession(by: 1))
+        state.closeDetail()
+        state.setSessionRemoved("codex|middle", false)
+        XCTAssertTrue(state.visibleSessions(sorted).isEmpty)
+        state.showingRemovedSessions = false
+        XCTAssertEqual(state.visibleSessions(sorted).map(\.id), ["codex|oldest", "codex|middle", "codex|newest"])
+        state.selectedSessionID = "codex|middle"
+        state.showSessionDetail()
+
         // 切到别的入口时离开详情；显式返回同理
         state.selection = .reports
         XCTAssertNil(state.detail)

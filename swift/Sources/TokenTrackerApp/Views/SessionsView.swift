@@ -14,15 +14,13 @@ struct SessionsView: View {
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject var state: AppState
 
-    @State private var sortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
     /// nil = 本视图还没发过查询（首次 .task 只记账不重查，避免和 RootView 的刷新撞车）
     @State private var lastQueriedSearch: String?
     @State private var cachedSortedRows: [SessionRowModel]
 
     init(state: AppState) {
         self.state = state
-        let initialOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
-        _sortOrder = State(initialValue: initialOrder)
+        let initialOrder = state.sessionSortOrder
         _cachedSortedRows = State(initialValue: Self.buildSortedRows(state.sessionRows, order: initialOrder))
     }
 
@@ -33,18 +31,13 @@ struct SessionsView: View {
     }
 
     private func rebuildSortedRows() {
-        cachedSortedRows = Self.buildSortedRows(state.sessionRows, order: sortOrder)
+        cachedSortedRows = Self.buildSortedRows(state.sessionRows, order: state.sessionSortOrder)
     }
 
-    @AppStorage("tt.sessions.removed") private var removedData = Data()
-    @State private var removed = false
+    private var removed: Bool { state.showingRemovedSessions }
     @State private var pendingRemoval: SessionRowModel?
     @State private var errorMessage: String?
     @State private var handoff: AgentHandoff?
-    private var removedIDs: Set<String> {
-        (try? JSONDecoder().decode(Set<String>.self, from: removedData)) ?? []
-    }
-
     private var yi: Bool { state.prefs.unitYi }
 
     private var title: String {
@@ -76,21 +69,21 @@ struct SessionsView: View {
         }
         .pageChrome(title: title, subtitle: subtitle) {
             Menu {
-                Button(L10n.text("时间")) { sortOrder = [KeyPathComparator(\.sortTs, order: .reverse)] }
-                Button(L10n.text("成本")) { sortOrder = [KeyPathComparator(\.sortCost, order: .reverse)] }
-                Button(L10n.text("活动")) { sortOrder = [KeyPathComparator(\.activityExact, order: .reverse)] }
-                Button(L10n.text("首帧")) { sortOrder = [KeyPathComparator(\.sortTtft, order: .reverse)] }
-                Button(L10n.text("工具")) { sortOrder = [KeyPathComparator(\.toolName)] }
+                Button(L10n.text("时间")) { state.sessionSortOrder = [KeyPathComparator(\.sortTs, order: .reverse)] }
+                Button(L10n.text("成本")) { state.sessionSortOrder = [KeyPathComparator(\.sortCost, order: .reverse)] }
+                Button(L10n.text("活动")) { state.sessionSortOrder = [KeyPathComparator(\.activityExact, order: .reverse)] }
+                Button(L10n.text("首帧")) { state.sessionSortOrder = [KeyPathComparator(\.sortTtft, order: .reverse)] }
+                Button(L10n.text("工具")) { state.sessionSortOrder = [KeyPathComparator(\.toolName)] }
                 Divider()
                 Button(L10n.text("反转排序")) {
-                    guard var first = sortOrder.first else { return }
+                    guard var first = state.sessionSortOrder.first else { return }
                     first.order = first.order == .forward ? .reverse : .forward
-                    sortOrder = [first]
+                    state.sessionSortOrder = [first]
                 }
             } label: { Image(systemName: "arrow.up.arrow.down") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help(L10n.text("排序"))
-            Button { removed.toggle(); state.selectedSessionID = nil } label: {
+            Button { state.showingRemovedSessions.toggle(); state.selectedSessionID = nil } label: {
                 Label(removed ? L10n.text("返回会话") : L10n.text("已移除"),
                       systemImage: removed ? "arrow.left" : "trash")
             }.buttonStyle(.borderless)
@@ -113,7 +106,7 @@ struct SessionsView: View {
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
         )) { Button(L10n.text("确定")) {} }
         .onChange(of: state.sessionRows) { _, _ in rebuildSortedRows() }
-        .onChange(of: sortOrder) { _, _ in rebuildSortedRows() }
+        .onChange(of: state.sessionSortOrder) { _, _ in rebuildSortedRows() }
         .onChange(of: language.locale) { _, _ in rebuildSortedRows() }
         // 搜索防抖：refreshData 连带跑统计、detectAll 和配额（含官方 HTTP），
         // 每敲一个字符跑一次太重
@@ -130,7 +123,7 @@ struct SessionsView: View {
         }
         // ⌘I 打开详情面板（对齐「显示简介」的习惯用法）
         .background {
-            Button("") { state.showSessionDetail() }
+            Button("") { openDetail() }
                 .keyboardShortcut("i", modifiers: .command)
                 .opacity(0)
                 .allowsHitTesting(false)
@@ -140,8 +133,13 @@ struct SessionsView: View {
     // ------------------------------------------------------------ 表 ----
 
     private var sortedRows: [SessionRowModel] {
-        let ids = removedIDs
-        return cachedSortedRows.filter { ids.contains($0.id) == removed }
+        state.visibleSessions(cachedSortedRows)
+    }
+
+    private func openDetail(tab: String = "overview") {
+        let ids = sortedRows.map(\.id)
+        guard let selected = state.selectedSessionID, ids.contains(selected) else { return }
+        state.showSessionDetail(tab: tab, visibleIDs: ids)
     }
 
     private var selectedRow: SessionRowModel? {
@@ -168,7 +166,7 @@ struct SessionsView: View {
                 Spacer(minLength: 8)
                 Button {
                     state.selectedSessionID = row.id
-                    state.showSessionDetail()
+                    openDetail()
                 } label: {
                     HStack(spacing: 3) {
                         Text(L10n.text("查看详情"))
@@ -217,7 +215,7 @@ struct SessionsView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Button(row.title) {
                     state.selectedSessionID = row.id
-                    state.showSessionDetail()
+                    openDetail()
                 }
                 .buttonStyle(.plain).font(.body.weight(.semibold))
                 Text([row.toolName, row.folderShort == row.title ? "" : row.folderShort,
@@ -274,10 +272,7 @@ struct SessionsView: View {
     }
 
     private func setRemoved(_ row: SessionRowModel, _ value: Bool) {
-        var ids = removedIDs
-        if value { ids.insert(row.id) } else { ids.remove(row.id) }
-        removedData = (try? JSONEncoder().encode(ids)) ?? removedData
-        state.selectedSessionID = nil
+        state.setSessionRemoved(row.id, value)
     }
 
     private func openDirectory(_ row: SessionRowModel) {
@@ -304,7 +299,7 @@ struct SessionsView: View {
     }
 
     private var tableView: some View {
-        Table(sortedRows, selection: $state.selectedSessionID, sortOrder: $sortOrder) {
+        Table(sortedRows, selection: $state.selectedSessionID, sortOrder: $state.sessionSortOrder) {
             TableColumn(L10n.text("会话"), value: \SessionRowModel.title) { row in
                 sessionLabel(row)
             }.width(min: 155, ideal: 175)
@@ -343,11 +338,11 @@ struct SessionsView: View {
             if let id = selection.first, let row = cachedSortedRows.first(where: { $0.id == id }) {
                 Button(L10n.text("查看详情")) {
                     state.selectedSessionID = id
-                    state.showSessionDetail(tab: "overview")
+                    openDetail(tab: "overview")
                 }
                 Button(L10n.text("查看对话")) {
                     state.selectedSessionID = id
-                    state.showSessionDetail(tab: "conversation")
+                    openDetail(tab: "conversation")
                 }
                 .disabled(!row.fileExists)
                 Text(L10n.text("首帧") + " " + row.ttftLabel + " · " + L10n.text("\(row.activityExact) 次") + " " + activitySubtitle(row))
@@ -373,7 +368,7 @@ struct SessionsView: View {
         } primaryAction: { selection in    // primaryAction = 双击
             if let id = selection.first {
                 state.selectedSessionID = id
-                state.showSessionDetail()
+                openDetail()
             }
         }
         .overlay {
