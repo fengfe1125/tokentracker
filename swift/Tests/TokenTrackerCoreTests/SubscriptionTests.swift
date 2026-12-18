@@ -3,6 +3,31 @@ import XCTest
 
 /// 订阅发现与查询：全部使用临时目录、虚构凭据和虚构 HTTP 响应。
 final class SubscriptionTests: XCTestCase {
+    func testQuotaWindowElapsedFraction() throws {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        for (duration, elapsed) in [(18_000, 8_100), (604_800, 86_400)] {
+            let reset = start.addingTimeInterval(Double(duration))
+            let window = SubscriptionWindow(id: "quota", duration: duration, usedPercent: 84, resetsAt: reset)
+            XCTAssertEqual(window.elapsedFraction(at: start), 0)
+            XCTAssertEqual(try XCTUnwrap(window.elapsedFraction(at: start.addingTimeInterval(Double(elapsed)))),
+                           Double(elapsed) / Double(duration), accuracy: 1e-9)
+            XCTAssertNil(window.elapsedFraction(at: start.addingTimeInterval(-1)))
+            XCTAssertNil(window.elapsedFraction(at: reset))
+            XCTAssertNil(window.elapsedFraction(at: reset.addingTimeInterval(1)))
+        }
+    }
+
+    func testQuotaWindowRequiresValidTiming() {
+        let now = Date()
+        var window = SubscriptionWindow(id: "quota", duration: 18_000, usedPercent: 21)
+        XCTAssertNil(window.elapsedFraction(at: now))
+        window.resetsAt = now.addingTimeInterval(60)
+        for duration in [nil, 0, -1] as [Int?] {
+            window.duration = duration
+            XCTAssertNil(window.elapsedFraction(at: now))
+        }
+    }
+
     private var home: URL!
 
     override func setUpWithError() throws {
@@ -313,6 +338,100 @@ final class SubscriptionTests: XCTestCase {
     }
 
     private let goOK = SubscriptionResponse(status: 200, json: ["usage": ["rolling": ["percent": 25]]])
+
+    private func codexService(_ fake: FakeTransport, expired: Bool = false) throws -> SubscriptionService {
+        let clock = Clock()
+        try store.upsert(StoredSubscriptionAccount(
+            provider: .codex, kind: .oauth, origin: .login, token: "saved",
+            refreshToken: expired ? "saved-refresh" : nil, expiresAt: expired ? clock.now - 1 : nil,
+            extra: ["account": "team"], accountID: "team:member"))
+        let ctx = BillingContext(home: home.path, env: ["CODEX_HOME": home.path + "/custom"])
+        let service = SubscriptionService(store: store, transport: fake.transport, cachePath: home.path + "/cache",
+                                          clock: { clock.now }, localCodex: CodexAccountSwitcher(ctx: ctx))
+        service.discover()
+        return service
+    }
+
+    private func writeCodexLogin(member: String = "member", exp: Int = 1_900_000_000) throws -> String {
+        let access = jwt(["exp": exp, "https://api.openai.com/auth":
+            ["chatgpt_account_id": "team", "chatgpt_user_id": member]])
+        try write("custom/auth.json", ["tokens": ["account_id": "team", "access_token": access,
+                                                  "refresh_token": "local-refresh"]])
+        return access
+    }
+
+    func testCodexRejectedRenewalUsesLocalAccessOnceWithoutSavingIt() throws {
+        let access = try writeCodexLogin()
+        let file = home.appendingPathComponent("custom/auth.json")
+        let before = try Data(contentsOf: file)
+        let fake = FakeTransport { request in
+            if request.url.host == "auth.openai.com" { return SubscriptionResponse(status: 400) }
+            return SubscriptionResponse(status: 200, json: ["rate_limit": ["primary_window":
+                ["used_percent": 7, "limit_window_seconds": 18_000]]])
+        }
+        let service = try codexService(fake, expired: true)
+        service.refresh()
+        service.refresh()
+        XCTAssertEqual(fake.count, 2)
+        XCTAssertEqual(fake.requests.last?.url.host, "chatgpt.com")
+        XCTAssertEqual(fake.requests.last?.headers["Authorization"], "Bearer " + access)
+        XCTAssertEqual(fake.requests.last?.headers["ChatGPT-Account-Id"], "team")
+        XCTAssertEqual(service.cards().first?.snapshot.status, .current)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        XCTAssertEqual(store.load().first?.token, "saved")
+        XCTAssertEqual(store.load().first?.refreshToken, "saved-refresh")
+        let cache = try String(contentsOf: home.appendingPathComponent("cache"), encoding: .utf8)
+        XCTAssertFalse(cache.contains(access))
+    }
+
+    func testCodexFallbackChecksMemberAndExpiryAndPreservesOriginalFailure() throws {
+        let fake = FakeTransport { request in
+            SubscriptionResponse(status: request.headers["Authorization"] == "Bearer saved" ? 401 : 500)
+        }
+        let service = try codexService(fake)
+        service.refresh()
+        _ = try writeCodexLogin(member: "another")
+        service.refresh(force: true)
+        _ = try writeCodexLogin(exp: 1_700_000_000)
+        service.refresh(force: true)
+        XCTAssertEqual(fake.count, 3)
+        let access = try writeCodexLogin()
+        service.refresh(force: true)
+        XCTAssertEqual(fake.count, 5)
+        XCTAssertEqual(fake.requests.last?.headers["Authorization"], "Bearer " + access)
+        XCTAssertEqual(service.cards().first?.snapshot.problem, .unauthorized)
+    }
+
+    func testCodexFallbackNeverCompletesAccessIdentityFromStaleIDToken() throws {
+        let fake = FakeTransport { _ in SubscriptionResponse(status: 401) }
+        let service = try codexService(fake)
+        let auth = "https://api.openai.com/auth"
+        let staleID = jwt([auth: ["chatgpt_account_id": "team", "chatgpt_user_id": "member"]])
+        let incomplete: [[String: String]] = [
+            ["chatgpt_account_id": "team"], ["chatgpt_user_id": "member"], [:],
+        ]
+        for claims in incomplete {
+            let access = jwt([auth: claims, "sub": "another", "exp": 1_900_000_000])
+            try write("custom/auth.json", ["tokens": ["account_id": "team", "access_token": access,
+                                                      "id_token": staleID]])
+            service.refresh(force: true)
+            XCTAssertEqual(service.cards().first?.snapshot.problem, .unauthorized)
+        }
+        XCTAssertEqual(fake.requests.map { $0.headers["Authorization"] },
+                       Array(repeating: "Bearer saved", count: incomplete.count))
+    }
+
+    func testCodexEmptyWindowsRetryHonorsLocalRateLimit() throws {
+        _ = try writeCodexLogin()
+        let fake = FakeTransport { request in
+            SubscriptionResponse(status: request.headers["Authorization"] == "Bearer saved" ? 200 : 429)
+        }
+        let service = try codexService(fake)
+        service.refresh()
+        service.refresh(force: true)
+        XCTAssertEqual(fake.count, 2)
+        XCTAssertEqual(service.cards().first?.snapshot.problem, .rateLimited)
+    }
 
     func testCachesFiveMinutesAndNewSignInStartsFresh() throws {
         let clock = Clock()

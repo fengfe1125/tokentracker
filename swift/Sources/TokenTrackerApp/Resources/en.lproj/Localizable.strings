@@ -1266,3 +1266,7 @@
 "最近输出" = "Latest output";
 "加权均速" = "Weighted avg.";
 "曲线峰值" = "Peak speed";
+"竖线表示当前周期已过去 {0}" = "Vertical line: {0} of the current period has elapsed";
+"实时速度" = "Live speed";
+"最近 60 秒" = "Last 60 seconds";
+"实时速度按最近 10 秒已记录的输出估算，每秒刷新。曲线显示最近 60 秒，空白表示暂无样本。" = "Estimated from output logged over the last 10 seconds, refreshed every second. Gaps in the 60-second chart indicate missing samples.";

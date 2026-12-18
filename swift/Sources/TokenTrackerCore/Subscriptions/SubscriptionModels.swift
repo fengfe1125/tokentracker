@@ -179,6 +179,14 @@ public struct SubscriptionWindow: Codable, Equatable, Identifiable, Sendable {
     public var unit: String?
     public var resetsAt: Date?
 
+    /// 当前周期已过的比例。过期快照不能推断下一周期的开始时间。
+    public func elapsedFraction(at date: Date) -> Double? {
+        guard let duration, duration > 0, let resetsAt else { return nil }
+        let remaining = resetsAt.timeIntervalSince(date)
+        guard remaining > 0, remaining <= Double(duration) else { return nil }
+        return 1 - remaining / Double(duration)
+    }
+
     public init(id: String, name: String? = nil, duration: Int? = nil, usedPercent: Double?,
                 used: Decimal? = nil, limit: Decimal? = nil, unit: String? = nil, resetsAt: Date? = nil) {
         self.id = id

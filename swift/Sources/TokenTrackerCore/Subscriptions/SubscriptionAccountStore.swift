@@ -3,7 +3,7 @@
 //  TokenTrackerCore
 //
 //  TokenTracker 自有的订阅账号库：自己登录得到的会话与用户添加/导入的 API Key。
-//  查询只用这里的账号，不再读取其他软件的配置。
+//  本机只读查询使用的临时凭据不写入此库。
 //
 //  存储为 ~/.tokentracker/subscription_accounts.json（0600，原子替换）。与发布 Token
 //  同一取舍：ad-hoc 签名每次更新都会让钥匙串重新弹窗授权，因此不用钥匙串。

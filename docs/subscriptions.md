@@ -12,7 +12,7 @@ Claude Code 本机额度默认关闭。用户在「账号 → 添加账号」或
 不读取 Claude Code 钥匙串或凭据文件，不执行 Claude 命令，不发起登录或续期。
 同账号有两份可用额度时优先显示采样时间较新的一份，时间相同保留自有账号快照。本机快照仅在展示时合并，不加入账号库或额度历史。关闭后立即清除本机展示并停止后续读取。TokenTracker 自己登录的账号仍独立查询。
 
-自有账号查询只使用 `~/.tokentracker/subscription_accounts.json`（0600，原子替换）中的账号，
+自有账号查询优先使用 `~/.tokentracker/subscription_accounts.json`（0600，原子替换）中的账号，
 不复用 Claude Code 的凭据。ad-hoc 签名每次更新都会让钥匙串重新弹窗授权，
 因此与发布 Token 一样使用仅本人可读的文件。
 
@@ -24,8 +24,12 @@ Claude Code 本机额度默认关闭。用户在「账号 → 添加账号」或
 | API Key（手动添加或一键导入） | DeepSeek、OpenCode Go、MiniMax（中国区/国际区）、Kimi |
 
 - 自己登录得到的是 TokenTracker 独立的会话，由 TokenTracker 在过期前 5 分钟或收到 401 时
-  用自己的刷新令牌续期，与 Claude Code、Codex、Magpie 等互不影响。刷新被拒时卡片显示
+  用自己的刷新令牌续期，与 Claude Code、Codex、Magpie 等互不影响。刷新被拒且无可用回退时卡片显示
   “凭据失效”，需在设置中重新登录。ZCode 会话没有刷新令牌，到期后需重新登录。
+- **Codex 查询回退**：已添加的 Codex 账号续期被拒、凭据失效或查不到配额时，只读
+  `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）。仅当本机访问令牌自身的工作区和成员 ID 均匹配时，
+  用不同的本机访问令牌向原配额接口重试一次。不会自动添加账号、续期本机令牌或保存本机凭据。
+  成功时按常规缓存配额，失败时保留原错误和可用的历史快照。限流或服务端指定等待时间时遵守等待要求。
 - **Antigravity 例外（只读自动读取本机登录态）**：自动以只读方式读取 macOS 钥匙串（`service=gemini`、
   `account=antigravity`，Antigravity 2.0 桌面 App / CLI）及 Antigravity IDE 的只读 SQLite 状态库
   （`~/Library/Application Support/Antigravity*/User/globalStorage/state.vscdb`）。凭据只留在内存，

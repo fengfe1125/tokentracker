@@ -2,8 +2,8 @@
 //  SubscriptionService.swift
 //  TokenTrackerCore
 //
-//  查询调度：账号只来自 TokenTracker 自己的账号库（自有登录与用户添加/导入的
-//  API Key），不读取其他软件的配置。会话临近过期时由 TokenTracker 自行续期。
+//  查询调度：优先使用 TokenTracker 自己的账号库（自有登录与用户添加/导入的
+//  API Key），会话临近过期时自行续期。Codex 查询失败时可只读同一成员的本机凭据。
 //  成功结果缓存 5 分钟；单请求 15 秒超时；最多 4 个并发；遵守 Retry-After；
 //  账号独立缓存，单家失败不阻塞其他卡片。失败时可展示 24 小时内的上一份官方
 //  结果并标注过期。重新登录（新的账号记录）即为新缓存。
@@ -35,6 +35,7 @@ public final class SubscriptionService: @unchecked Sendable {
     private let transport: SubscriptionTransport
     private let clock: () -> Date
     private let localAccounts: @Sendable () -> [SubscriptionAccount]
+    private let localCodex: CodexAccountSwitcher?
     private let cachePath: String?
     private let lock = NSLock()
     private var accounts: [SubscriptionAccount] = []
@@ -47,17 +48,19 @@ public final class SubscriptionService: @unchecked Sendable {
                             transport: @escaping SubscriptionTransport = SubscriptionHTTP.live,
                             cachePath: String? = NSHomeDirectory() + "/.tokentracker/subscription_cache.json",
                             localAccounts: (@Sendable () -> [SubscriptionAccount])? = nil) {
-        self.init(store: store, transport: transport, cachePath: cachePath, clock: Date.init,
+        self.init(store: store, transport: transport, cachePath: cachePath, clock: Date.init, localCodex: CodexAccountSwitcher(),
                   localAccounts: localAccounts ?? { AntigravityLocalCredentials().discover() })
     }
 
     init(store: SubscriptionAccountStore, transport: @escaping SubscriptionTransport,
          cachePath: String?, clock: @escaping () -> Date,
+         localCodex: CodexAccountSwitcher? = nil,
          localAccounts: @escaping @Sendable () -> [SubscriptionAccount] = { [] }) {
         self.store = store
         self.transport = transport
         self.cachePath = cachePath
         self.clock = clock
+        self.localCodex = localCodex
         self.localAccounts = localAccounts
         loadPersisted()
     }
@@ -239,11 +242,33 @@ public final class SubscriptionService: @unchecked Sendable {
             return refreshed.result
         }
 
+        let context = SubscriptionFetchContext(transport: transport, now: now)
+        func codexFallback(_ original: SubscriptionSnapshot) -> SubscriptionSnapshot {
+            guard current.provider == .codex, current.credential?.kind == .oauth,
+                  [.expired, .forbidden, .failed, .signedOut].contains(original.status),
+                  original.retryAt == nil, original.problem != .rateLimited, original.problem != .untrustedEndpoint,
+                  let workspace = current.credential?.extra["account"], !workspace.isEmpty,
+                  let identity = current.providerAccountID, identity.hasPrefix(workspace + ":"),
+                  identity.count > workspace.count + 1,
+                  let tokens = localCodex?.readLiveBundle()?["tokens"] as? [String: Any],
+                  let access = tokens["access_token"] as? String, !access.isEmpty,
+                  access != current.credential?.token else { return original }
+
+            // 只用实际发送的访问令牌识别工作区和成员，避免旧 id_token 补齐另一会话的身份。
+            if let selected = tokens["account_id"] as? String, selected != workspace { return original }
+            let local = SubscriptionAuth.codexAccount([:], access: access, origin: .login, now: now)
+            guard local.accountID == identity, local.extra["account"] == workspace else { return original }
+            var retry = current
+            retry.credential = local.credential
+            let result = SubscriptionAdapters.fetch(retry, context)
+            return result.status == .current || result.retryAt != nil ? result : original
+        }
+
         var renewed = false
         if let r = record, SubscriptionAuth.needsRefresh(r, now: now) {
             switch renew() {
             case .refreshed: renewed = true
-            case .rejected: return .failure(.expired, .unauthorized)
+            case .rejected: return codexFallback(.failure(.expired, .unauthorized))
             case .failed, .notNeeded: break
             }
         } else if localRefresh != nil, let cred = current.credential {
@@ -262,7 +287,6 @@ public final class SubscriptionService: @unchecked Sendable {
             }
         }
 
-        let context = SubscriptionFetchContext(transport: transport, now: now)
         var snapshot = SubscriptionAdapters.fetch(current, context)
         if snapshot.problem == .unauthorized, !renewed {
             if record?.refreshToken != nil, renew() == .refreshed {
@@ -271,7 +295,7 @@ public final class SubscriptionService: @unchecked Sendable {
                 snapshot = SubscriptionAdapters.fetch(current, context)
             }
         }
-        return snapshot
+        return codexFallback(snapshot)
     }
 
     static func nextAttempt(after snapshot: SubscriptionSnapshot, at time: Date) -> Date {

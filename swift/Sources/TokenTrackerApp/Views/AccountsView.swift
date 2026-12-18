@@ -268,7 +268,17 @@ private struct AccountTile: View {
     }
 
     private func meter(_ label: String, _ window: SubscriptionWindow) -> some View {
+        TimelineView(.everyMinute) { context in
+            meter(label, window, elapsed: window.elapsedFraction(at: context.date))
+        }
+    }
+
+    private func meter(_ label: String, _ window: SubscriptionWindow, elapsed: Double?) -> some View {
         let percent = window.usedPercent
+        let progress = percent == nil ? nil : elapsed
+        let hint = progress.map {
+            L10n.text("竖线表示当前周期已过去 \(L10n.Template(verbatim: SubscriptionText.percent($0 * 100)))")
+        }
         return HStack(spacing: 8) {
             Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 .minimumScaleFactor(0.8).frame(width: 78, alignment: .leading)
@@ -280,10 +290,20 @@ private struct AccountTile: View {
                                 .frame(width: g.size.width * min(1, max(0, percent / 100)))
                         }
                     }
+                    .overlay(alignment: .leading) {
+                        if let progress {
+                            Capsule().fill(Color.primary)
+                                .frame(width: 2, height: 14)
+                                .background(Capsule().fill(Color.cardSurface).padding(-1))
+                                .offset(x: max(0, g.size.width - 2) * progress)
+                                .accessibilityHidden(true)
+                        }
+                    }
             }.frame(height: 6)
             Text(percent.map(SubscriptionText.percent) ?? "—")
                 .font(.body.monospacedDigit().weight(.semibold)).frame(width: 44, alignment: .trailing)
-        }.help(SubscriptionText.windowDetail(window))
+        }
+        .help([SubscriptionText.windowDetail(window), hint].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
     }
 }
 

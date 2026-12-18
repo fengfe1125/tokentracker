@@ -227,6 +227,70 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         }
     }
 
+    func testLiveSpeedResetsOnNewTurnsButNotToolResults() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:], home: tmp.path("home"))
+        roots.claude = tmp.path("claude")
+        roots.piRoots = [tmp.path("pi")]
+        roots.antigravityRoots = [tmp.path("brain")]
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let start = now - 3000
+        let end = now - 1000
+        let fixtures: [(String, [String], String)] = [
+            ("claude/test.jsonl", [
+                #"{"type":"user","timestamp":\#(start)}"#,
+                #"{"type":"assistant","timestamp":\#(end),"message":{"id":"a","usage":{"output_tokens":100},"content":[{"type":"tool_use","name":"test"}]}}"#,
+                #"{"type":"user","timestamp":\#(end),"message":{"content":[{"type":"tool_result"}]}}"#,
+                #"{"type":"api-request","timestamp":\#(end)}"#
+            ], #"{"type":"user","timestamp":\#(now),"message":{"content":"next"}}"#),
+            ("pi/test.jsonl", [
+                #"{"type":"message","timestamp":\#(end),"message":{"role":"assistant","durationMs":2000,"usage":{"output":100},"stopReason":"toolUse"}}"#,
+                #"{"type":"message","timestamp":\#(end),"message":{"role":"toolResult"}}"#
+            ], #"{"type":"message","timestamp":\#(now),"message":{"role":"user"}}"#),
+            ("brain/test/.system_generated/logs/transcript.jsonl", [
+                #"{"type":"PLANNER_RESPONSE","timestamp":\#(start),"output_tokens":100,"tool_calls":[{"name":"test"}]}"#,
+                #"{"type":"GENERIC","timestamp":\#(end),"source":"MODEL","status":"DONE"}"#
+            ], #"{"type":"USER_INPUT","timestamp":\#(now)}"#)
+        ]
+        for newTurn in [false, true] {
+            for (path, lines, next) in fixtures {
+                let url = URL(fileURLWithPath: tmp.path(path))
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try (lines + (newTurn ? [next] : [])).joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            }
+            let sessions = LiveSessionProbe.probe(roots: roots, nowMs: now)
+            XCTAssertEqual(Set(sessions.map(\.tool)), ["claude", "pi", "antigravity"])
+            for session in sessions {
+                XCTAssertTrue(session.isInProgress, session.tool)
+                XCTAssertEqual(session.speedHistory, [50], session.tool)
+                XCTAssertEqual(session.avgSpeedTokPerSec, 50, session.tool)
+                XCTAssertEqual(session.rollingSpeed(atMs: now) == nil, newTurn, session.tool)
+                XCTAssertEqual(session.rollingTrace(atMs: now).compactMap { $0 }.isEmpty, newTurn, session.tool)
+            }
+        }
+    }
+
+    func testRollingSpeedUsesOutputOnlyAndExpiresWithoutNewEvents() throws {
+        let log = try LiveCodexLog()
+        log.add(0, #"{"type":"task_started"}"#)
+        log.add(2000, #"{"usage":{"input_tokens":9000,"output_tokens":100},"thread_token_usage":{"output_tokens":100}}"#, kind: "token_usage_record")
+        log.add(3000, #"{"type":"token_count","info":{"total_token_usage":{"output_tokens":100}}}"#)
+        let live = try log.read()
+        XCTAssertEqual(live.rollingSpeed(atMs: log.start + 2000), 50)
+        XCTAssertEqual(live.rollingSpeed(atMs: log.start + 4000), 25)
+        XCTAssertEqual(live.rollingSpeed(atMs: log.start + 11000), 5)
+        let trace = live.rollingTrace(atMs: log.start + 12000)
+        XCTAssertEqual(trace.count, 61)
+        XCTAssertEqual(trace[59], 5)
+        XCTAssertNil(trace[60])
+        XCTAssertNil(live.rollingSpeed(atMs: log.start + 12000))
+        log.add(4500, #"{"type":"task_complete"}"#)
+        log.add(5000, #"{"type":"task_started"}"#)
+        let next = try log.read()
+        XCTAssertNil(next.rollingSpeed(atMs: log.start + 5500))
+        XCTAssertEqual(next.speedHistory, [50])
+    }
+
     func testLiveCodexTurnIsolationAndInterleavedToolTiming() throws {
         let log = try LiveCodexLog()
         log.add(-1000, #"{"type":"task_complete","time_to_first_token_ms":850}"#)
@@ -249,6 +313,8 @@ final class TimingAndLiveMonitorTests: XCTestCase {
         XCTAssertEqual(live.lastSpeedTokPerSec, 50)
         XCTAssertEqual(live.speedHistory, [30, 50])
         XCTAssertEqual(live.avgSpeedTokPerSec, 38)
+        XCTAssertEqual(live.rollingSpeed(atMs: log.start + 10000), 19)
+        XCTAssertEqual(live.rollingSpeed(atMs: log.start + 13000), 10)
         XCTAssertTrue(live.isTtftEstimated)
         XCTAssertEqual(live.lastTtftMs, 1200)
         log.add(10080, count) // 第一步的旧快照晚于第二步抵达

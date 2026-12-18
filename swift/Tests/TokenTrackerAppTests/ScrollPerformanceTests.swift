@@ -328,6 +328,10 @@ final class ScrollPerformanceTests: XCTestCase {
             recentTokens: 2_750_000,
             lastSpeedTokPerSec: 12.0
         )
+        XCTAssertNil(LiveSessionPresentation.displayedSpeed(for: dupProject, now: now))
+        var completed = dupProject
+        completed.phase = .recentlyActive
+        XCTAssertEqual(LiveSessionPresentation.displayedSpeed(for: completed, now: now), 12)
         XCTAssertFalse(LiveSessionPresentation.metaLine(for: dupProject).hasSuffix("· TokenTracker"))
 
         let distinctProject = LiveSessionSnapshot(

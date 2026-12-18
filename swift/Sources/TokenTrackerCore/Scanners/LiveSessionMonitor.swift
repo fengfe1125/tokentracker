@@ -22,6 +22,15 @@ public enum LiveSessionPhase: Equatable, Sendable {
     }
 }
 
+/// A settled output interval. Logs provide totals, not individual token timestamps.
+public struct LiveOutputInterval: Equatable, Sendable {
+    let endMs: Int64
+    let durationMs: Int64
+    let tokens: Int64
+
+    var rate: Double { Double(tokens) * 1000 / Double(durationMs) }
+}
+
 public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
     public var id: String { "\(tool)|\(sessionID)" }
     public var tool: String
@@ -42,7 +51,27 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
     public var ttftSamples: Int
     /// 最近有效步骤的输出速度，按日志顺序，每步一个样本。
     public var speedHistory: [Double]
+    private let intervals: [LiveOutputInterval]
     public var isTtftEstimated: Bool
+
+    /// Prorate partial steps and include idle time. Never extrapolate beyond
+    /// a reported interval or treat a window with no observations as zero.
+    public func rollingSpeed(atMs now: Int64) -> Double? {
+        let cutoff = now - 10_000
+        let earliest = max(cutoff, intervals.first.map { $0.endMs - $0.durationMs } ?? now)
+        var tokens = 0.0
+        for step in intervals where step.endMs > cutoff && step.endMs > 0 {
+            let start = max(cutoff, step.endMs - step.durationMs)
+            let end = min(now, step.endMs)
+            guard end > start else { continue }
+            tokens += step.rate * Double(end - start) / 1000
+        }
+        return tokens > 0 && now > earliest ? tokens * 1000 / Double(now - earliest) : nil
+    }
+
+    public func rollingTrace(atMs now: Int64) -> [Double?] {
+        (0...60).map { rollingSpeed(atMs: now - Int64(60 - $0) * 1000) }
+    }
 
     public var isInProgress: Bool { phase.isInProgress }
 
@@ -52,7 +81,7 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
                 lastSpeedTokPerSec: Double? = nil, lastTtftMs: Double? = nil,
                 avgSpeedTokPerSec: Double? = nil, avgTtftMs: Double? = nil,
                 timedSamples: Int = 0, ttftSamples: Int = 0,
-                speedHistory: [Double] = [], isTtftEstimated: Bool = false) {
+                speedHistory: [Double] = [], intervals: [LiveOutputInterval] = [], isTtftEstimated: Bool = false) {
         self.tool = tool
         self.sessionID = sessionID
         self.title = title
@@ -69,7 +98,9 @@ public struct LiveSessionSnapshot: Identifiable, Equatable, Sendable {
         self.avgTtftMs = avgTtftMs
         self.timedSamples = timedSamples
         self.ttftSamples = ttftSamples
-        self.speedHistory = Array(speedHistory.suffix(24))
+        self.intervals = intervals
+        self.speedHistory = speedHistory.isEmpty
+            ? intervals.suffix(24).map(\.rate) : Array(speedHistory.suffix(24))
         self.isTtftEstimated = isTtftEstimated
     }
 }
@@ -319,6 +350,7 @@ public enum LiveSessionProbe {
                 var output: Int64
             }
             var msgOrder: [String] = []
+            var turnMessageStart = 0
             var msgMap: [String: MsgState] = [:]
 
             for obj in tail {
@@ -333,6 +365,7 @@ public enum LiveSessionProbe {
                     explicitTitle = candidate.title
                 }
                 if kind == "api-request" {
+                    if !activePhase.isInProgress { turnMessageStart = msgOrder.count }
                     if ts > 0 {
                         lastApiReqTs = ts
                         stepStartTs = ts
@@ -340,6 +373,13 @@ public enum LiveSessionProbe {
                     pendingToolName = nil
                     activePhase = .waitingFirstToken
                 } else if kind == "user" {
+                    // Claude also writes tool results as user messages within a turn.
+                    let message = obj["message"] as? [String: Any]
+                    let blocks = message?["content"] as? [[String: Any]]
+                    if blocks?.contains(where: { $0["type"] as? String == "tool_result" }) != true,
+                       obj["isMeta"] as? Bool != true {
+                        turnMessageStart = msgOrder.count
+                    }
                     if ts > 0 {
                         lastUserTs = ts
                         stepStartTs = ts
@@ -419,12 +459,13 @@ public enum LiveSessionProbe {
 
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
             var ttftSum: Int64 = 0, ttftCount = 0
-            var speeds: [Double] = []
+            var speeds: [LiveOutputInterval] = []
             var lastTtft: Double?
             var totalRecentTokens: Int64 = 0
             var lastOut: Int64 = 0
 
-            for mid in msgOrder {
+            var turnSampleStart = 0
+            for (index, mid) in msgOrder.enumerated() {
                 guard let st = msgMap[mid] else { continue }
                 totalRecentTokens += st.tokens
                 lastOut = st.output
@@ -443,7 +484,8 @@ public enum LiveSessionProbe {
                     timedOut += st.output
                     timedDur += d
                     timedCount += 1
-                    speeds.append(Double(st.output) * 1000.0 / Double(d))
+                    speeds.append(.init(endMs: st.lastBlockTs, durationMs: d, tokens: st.output))
+                    if index < turnMessageStart { turnSampleStart = speeds.count }
                 }
                 lastTtft = nil
                 if let t = sanitized.ttftMs {
@@ -464,10 +506,11 @@ public enum LiveSessionProbe {
                 stepStartedAtMs: activePhase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalRecentTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: speeds.last, lastTtftMs: lastTtft,
+                lastSpeedTokPerSec: speeds.last?.rate, lastTtftMs: lastTtft,
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: avgTtft,
                 timedSamples: timedCount, ttftSamples: ttftCount,
-                speedHistory: speeds, isTtftEstimated: lastTtft != nil))
+                speedHistory: speeds.suffix(24).map(\.rate),
+                intervals: Array(speeds.dropFirst(turnSampleStart)), isTtftEstimated: lastTtft != nil))
         }
         return out
     }
@@ -583,19 +626,19 @@ public enum LiveSessionProbe {
     private struct LiveSpeedSeries {
         private var output: Int64 = 0
         private var duration: Int64 = 0
-        private(set) var samples: [Double] = []
+        private(set) var samples: [LiveOutputInterval] = []
 
         var average: Double? {
             duration > 0 ? Double(output) * 1000 / Double(duration) : nil
         }
 
-        mutating func record(output tokens: Int64, duration ms: Int64) {
+        mutating func record(output tokens: Int64, duration ms: Int64, endMs: Int64) {
             guard tokens > 0, let d = UsageTiming.sanitize(
                 durationMs: ms, ttftMs: nil, outputTokens: tokens, quality: "derived"
             ).durationMs else { return }
             output += tokens
             duration += d
-            samples.append(Double(tokens) * 1000 / Double(d))
+            samples.append(.init(endMs: endMs, durationMs: d, tokens: tokens))
         }
     }
 
@@ -620,7 +663,8 @@ public enum LiveSessionProbe {
             var avgTtftMs: Double?
             var timedSamples: Int
             var ttftSamples: Int
-            var speedHistory: [Double]
+            var history: [Double]
+            var intervals: [LiveOutputInterval]
             var isTtftEstimated: Bool
         }
 
@@ -716,7 +760,7 @@ public enum LiveSessionProbe {
                 firstResponseSeen = true
                 let end = lastAssistantEndTs ?? ts
                 if let start = stepStartTs, end > start {
-                    series.record(output: output, duration: end - start)
+                    series.record(output: output, duration: end - start, endMs: end)
                 }
                 stepStartTs = pendingNextStartTs ?? (ts > 0 ? ts : nil)
                 pendingNextStartTs = nil
@@ -802,7 +846,7 @@ public enum LiveSessionProbe {
                                 estimated = false
                             }
                             if series.samples.count == turnSampleStart, let d = rawDur, d > 0 {
-                                series.record(output: turnOutput, duration: d - Int64(lastTtft ?? 0))
+                                series.record(output: turnOutput, duration: d - Int64(lastTtft ?? 0), endMs: ts)
                             }
                         }
                     } else if evType == "item_completed", let item = payload["item"] as? [String: Any] {
@@ -871,10 +915,11 @@ public enum LiveSessionProbe {
                 stepStartedAtMs: phase.isInProgress ? (pendingNextStartTs ?? stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalSessionTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: series.samples.last, lastTtftMs: lastTtft,
+                lastSpeedTokPerSec: series.samples.last?.rate, lastTtftMs: lastTtft,
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: avgTtft,
                 timedSamples: timedCount, ttftSamples: ttftCount,
-                speedHistory: series.samples, isTtftEstimated: estimated))
+                history: series.samples.suffix(24).map(\.rate),
+                intervals: Array(series.samples.dropFirst(turnSampleStart)), isTtftEstimated: estimated))
         }
         guard !pending.isEmpty else { return [] }
 
@@ -895,7 +940,7 @@ public enum LiveSessionProbe {
                 lastSpeedTokPerSec: item.lastSpeedTokPerSec, lastTtftMs: item.lastTtftMs,
                 avgSpeedTokPerSec: item.avgSpeedTokPerSec, avgTtftMs: item.avgTtftMs,
                 timedSamples: item.timedSamples, ttftSamples: item.ttftSamples,
-                speedHistory: item.speedHistory, isTtftEstimated: item.isTtftEstimated)
+                speedHistory: item.history, intervals: item.intervals, isTtftEstimated: item.isTtftEstimated)
         }
     }
 
@@ -1015,7 +1060,8 @@ public enum LiveSessionProbe {
             var lastToolName = ""
             var turnEndedByParkingTool = false
             var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
-            var speeds: [Double] = []
+            var speeds: [LiveOutputInterval] = []
+            var turnSampleStart = 0
 
             for obj in tail {
                 let kind = obj["type"] as? String ?? ""
@@ -1023,6 +1069,7 @@ public enum LiveSessionProbe {
                 if ts > 0 { lastEventTs = max(lastEventTs, ts) }
 
                 if kind == "USER_INPUT" {
+                    turnSampleStart = speeds.count
                     pendingPlanner = nil
                     pendingTools.removeAll()
                     runningTools.removeAll()
@@ -1034,6 +1081,7 @@ public enum LiveSessionProbe {
                         if !t.isEmpty { title = t }
                     }
                 } else if kind == "SYSTEM_MESSAGE" {
+                    turnSampleStart = speeds.count
                     pendingPlanner = nil
                     pendingTools.removeAll()
                     runningTools.removeAll()
@@ -1049,6 +1097,7 @@ public enum LiveSessionProbe {
                     totalTokens += inp + outp + cr + cw
                     if outp > 0 { lastOut = outp }
                     if !phase.isInProgress {
+                        turnSampleStart = speeds.count
                         phase = .waitingFirstToken
                         stepStartTs = ts > 0 ? ts : item.effectiveMtimeMs
                     }
@@ -1104,7 +1153,7 @@ public enum LiveSessionProbe {
                                 timedOut += planner.out
                                 timedDur += d
                                 timedCount += 1
-                                speeds.append(Double(planner.out) * 1000.0 / Double(d))
+                                speeds.append(.init(endMs: ts, durationMs: d, tokens: planner.out))
                             }
                         }
                     }
@@ -1161,6 +1210,7 @@ public enum LiveSessionProbe {
             if dbRunning {
                 lastEventTs = max(lastEventTs, item.effectiveMtimeMs)
                 if !phase.isInProgress {
+                    turnSampleStart = speeds.count
                     phase = .waitingFirstToken
                     stepStartTs = stepStartTs ?? lastEventTs
                 }
@@ -1188,9 +1238,11 @@ public enum LiveSessionProbe {
                 stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                 lastActivityAtMs: lastEventTs,
                 recentTokens: totalTokens, recentOutputTokens: lastOut,
-                lastSpeedTokPerSec: speeds.last, lastTtftMs: nil,
+                lastSpeedTokPerSec: speeds.last?.rate, lastTtftMs: nil,
                 avgSpeedTokPerSec: avgSpeed, avgTtftMs: nil,
-                timedSamples: timedCount, ttftSamples: 0, speedHistory: speeds))
+                timedSamples: timedCount, ttftSamples: 0,
+                speedHistory: speeds.suffix(24).map(\.rate),
+                intervals: Array(speeds.dropFirst(turnSampleStart))))
         }
         return out
     }
@@ -1234,7 +1286,8 @@ public enum LiveSessionProbe {
                 var totalTokens: Int64 = 0
                 var lastOut: Int64 = 0
                 var timedOut: Int64 = 0, timedDur: Int64 = 0, timedCount = 0
-                var speeds: [Double] = []
+                var speeds: [LiveOutputInterval] = []
+                var turnSampleStart = 0
 
                 for obj in tail {
                     let ts = parseAnyTS(obj["timestamp"])
@@ -1249,6 +1302,7 @@ public enum LiveSessionProbe {
                           let msg = obj["message"] as? [String: Any] else { continue }
                     let role = msg["role"] as? String ?? ""
                     if role == "user" || role == "toolResult" {
+                        if role == "user" { turnSampleStart = speeds.count }
                         phase = .waitingFirstToken
                         stepStartTs = ts > 0 ? ts : mtimeMs
                         if role == "user", fallbackTitle.isEmpty {
@@ -1272,7 +1326,7 @@ public enum LiveSessionProbe {
                                 timedOut += outp
                                 timedDur += d
                                 timedCount += 1
-                                speeds.append(Double(outp) * 1000.0 / Double(d))
+                                speeds.append(.init(endMs: ts, durationMs: d, tokens: outp))
                             }
                         }
                         let stopReason = (msg["stopReason"] as? String ?? "").lowercased()
@@ -1297,9 +1351,11 @@ public enum LiveSessionProbe {
                     stepStartedAtMs: phase.isInProgress ? (stepStartTs ?? lastEventTs) : nil,
                     lastActivityAtMs: lastEventTs,
                     recentTokens: totalTokens, recentOutputTokens: lastOut,
-                    lastSpeedTokPerSec: speeds.last, lastTtftMs: nil,
+                    lastSpeedTokPerSec: speeds.last?.rate, lastTtftMs: nil,
                     avgSpeedTokPerSec: avgSpeed, avgTtftMs: nil,
-                    timedSamples: timedCount, ttftSamples: 0, speedHistory: speeds))
+                    timedSamples: timedCount, ttftSamples: 0,
+                    speedHistory: speeds.suffix(24).map(\.rate),
+                    intervals: Array(speeds.dropFirst(turnSampleStart))))
             }
         }
         return out

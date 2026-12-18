@@ -323,6 +323,11 @@ final class AppState: ObservableObject {
             : CodexAccountSwitcher())
         subscriptionService = preview ? nil : SubscriptionService()
         if preview {
+            if env["TT_UI_TEST_LIVE"] == "1", env["TOKENTRACKER_DB"] != nil {
+                // Preview fixtures live beside the isolated database, independent of user log paths.
+                let roots = ScanRoots(environment: [:], home: previewHome + "/live-fixtures")
+                liveSessions = LiveSessionProbe.probe(roots: roots)
+            }
             serviceCards = SubscriptionCard.previewCards()
             subscriptionCards = serviceCards
             quotaEntries = QuotaRefresh.menuEntries(subscriptionCards)

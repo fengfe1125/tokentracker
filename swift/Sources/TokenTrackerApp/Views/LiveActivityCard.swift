@@ -3,7 +3,7 @@
 //  TokenTrackerApp
 //
 //  首页全宽「实时读取」卡片：展示正在进行或刚刚活跃的会话进度、实时耗时、Token、
-//  最新一步输出速度（tok/s）与首帧延迟（TTFT）。
+//  滚动输出速度（tok/s）与首帧延迟（TTFT）。
 //  - 0 个会话：由 OverviewView 隐藏（0pt）；
 //  - 1 个会话：左侧指标与右侧详细速度曲线；
 //  - 2+ 个会话：单遍自适应多列网格（AdaptiveAutoGridLayout，2–4 列等高），
@@ -132,7 +132,7 @@ struct LiveActivityCard: View {
             HStack(spacing: 18) {
                 LiveSessionTileView(session: session, now: now, yi: yi)
                 Divider()
-                LiveSpeedDetail(session: session, yi: yi)
+                LiveSpeedDetail(session: session, now: now, yi: yi)
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 9)
@@ -150,7 +150,7 @@ struct LiveActivityCard: View {
         } label: {
             VStack(spacing: 6) {
                 LiveSessionTileView(session: session, now: now, yi: yi)
-                LiveSpeedTrace(samples: session.speedHistory)
+                LiveSpeedTrace(samples: LiveSessionPresentation.trace(for: session, now: now))
                     .frame(height: 24)
             }
             .padding(.vertical, 9)
@@ -208,8 +208,18 @@ enum LiveSessionPresentation {
         return parts.joined(separator: " · ")
     }
 
-    static func displayedSpeed(for session: LiveSessionSnapshot) -> Double? {
-        session.lastSpeedTokPerSec
+    static func trace(for session: LiveSessionSnapshot, now: Date) -> [Double?] {
+        session.isInProgress ? session.rollingTrace(atMs: Int64(now.timeIntervalSince1970 * 1000))
+            : session.speedHistory.map(Optional.some)
+    }
+
+    static func speedLabel(for session: LiveSessionSnapshot) -> String {
+        session.isInProgress ? L10n.text("实时速度") : L10n.text("最近速度")
+    }
+
+    static func displayedSpeed(for session: LiveSessionSnapshot, now: Date) -> Double? {
+        session.isInProgress ? session.rollingSpeed(atMs: Int64(now.timeIntervalSince1970 * 1000))
+            : session.lastSpeedTokPerSec
     }
 
     static func displayedTtft(for session: LiveSessionSnapshot) -> Double? {
@@ -237,7 +247,7 @@ enum LiveSessionPresentation {
         }
         var statParts = [
             "Tokens \(tokensText(for: session, yi: yi))",
-            "\(L10n.text("最近速度")) \(UIFormat.tokenSpeed(displayedSpeed(for: session)))",
+            "\(speedLabel(for: session)) \(UIFormat.tokenSpeed(displayedSpeed(for: session, now: now)))",
             "\(L10n.text("首帧")) \(ttftText(for: session))",
         ]
         if let elapsed = elapsedText(for: session, now: now) {
@@ -247,7 +257,8 @@ enum LiveSessionPresentation {
             session.title,
             metaParts.joined(separator: " · "),
             statParts.joined(separator: " · "),
-            L10n.text("曲线按有效输出步骤绘制，≈ 表示估算首帧"),
+            session.isInProgress ? L10n.text("实时速度按最近 10 秒已记录的输出估算，每秒刷新。曲线显示最近 60 秒，空白表示暂无样本。")
+                : L10n.text("曲线按有效输出步骤绘制，≈ 表示估算首帧"),
             L10n.text("点击可看详情"),
         ].joined(separator: "\n")
     }
@@ -371,18 +382,44 @@ private struct LiveExpandTogglePill: View {
 }
 
 private struct LiveSpeedTrace: View {
-    let samples: [Double]
+    let samples: [Double?]
 
     var body: some View {
         ZStack {
-            if samples.isEmpty {
+            if let peak = samples.compactMap({ $0 }).max(), peak > 0 {
+                Canvas { context, size in
+                    var path = Path()
+                    var previous: CGPoint?
+                    for (index, sample) in samples.enumerated() {
+                        guard let sample else {
+                            previous = nil
+                            continue
+                        }
+                        let x = Double(index) / Double(max(1, samples.count - 1))
+                        let point = CGPoint(x: 3 + (size.width - 6) * x,
+                                            y: 3 + (size.height - 6) * (1 - sample / peak))
+                        if previous == nil {
+                            path.move(to: point)
+                            context.fill(Path(ellipseIn: CGRect(x: point.x - 1, y: point.y - 1,
+                                                                width: 2, height: 2)), with: .color(.brand))
+                        } else {
+                            path.addLine(to: point)
+                        }
+                        previous = point
+                    }
+                    context.stroke(path, with: .color(.brand),
+                                   style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                    if let end = previous {
+                        context.fill(Path(ellipseIn: CGRect(x: end.x - 2.5, y: end.y - 2.5,
+                                                            width: 5, height: 5)), with: .color(.brand))
+                    }
+                }
+                .background(alignment: .bottom) { Divider().opacity(0.45) }
+            } else {
                 Text(L10n.text("暂无速度样本"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                SpeedTrace(samples: samples)
-                    .background(alignment: .bottom) { Divider().opacity(0.45) }
             }
         }
     }
@@ -390,19 +427,23 @@ private struct LiveSpeedTrace: View {
 
 private struct LiveSpeedDetail: View {
     let session: LiveSessionSnapshot
+    let now: Date
     let yi: Bool
 
     var body: some View {
+        let samples = LiveSessionPresentation.trace(for: session, now: now)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(L10n.text("输出速度")).font(.caption.weight(.medium))
                 Spacer()
-                if !session.speedHistory.isEmpty {
+                if session.isInProgress {
+                    Text(L10n.text("最近 60 秒")).font(.caption2).foregroundStyle(.secondary)
+                } else if !session.speedHistory.isEmpty {
                     Text(L10n.text("最近 \(session.speedHistory.count) 步"))
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            LiveSpeedTrace(samples: session.speedHistory).frame(height: 42)
+            LiveSpeedTrace(samples: samples).frame(height: 42)
             HStack(spacing: 8) {
                 LiveMetricCell(label: L10n.text("最近输出"),
                                value: session.recentOutputTokens > 0
@@ -413,7 +454,7 @@ private struct LiveSpeedDetail: View {
                                value: UIFormat.tokenSpeed(session.avgSpeedTokPerSec), emphasize: false)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 LiveMetricCell(label: L10n.text("曲线峰值"),
-                               value: UIFormat.tokenSpeed(session.speedHistory.max()), emphasize: false)
+                               value: UIFormat.tokenSpeed(samples.compactMap { $0 }.max()), emphasize: false)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -428,7 +469,7 @@ private struct LiveSessionTileView: View {
 
     var body: some View {
         let elapsedText = LiveSessionPresentation.elapsedText(for: session, now: now)
-        let speed = LiveSessionPresentation.displayedSpeed(for: session)
+        let speed = LiveSessionPresentation.displayedSpeed(for: session, now: now)
         let ttft = LiveSessionPresentation.displayedTtft(for: session)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -471,7 +512,7 @@ private struct LiveSessionTileView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 LiveMetricCell(
-                    label: L10n.text("最近速度"),
+                    label: LiveSessionPresentation.speedLabel(for: session),
                     value: UIFormat.tokenSpeed(speed),
                     emphasize: speed != nil
                 )
