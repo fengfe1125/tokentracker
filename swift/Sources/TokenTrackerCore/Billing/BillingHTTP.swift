@@ -16,13 +16,18 @@ public enum BillingNet {
     public static func httpJSON(url: String, headers: [String: String],
                                 body: Data? = nil, method: String = "GET")
         -> (Int, [String: Any]) {
+        httpJSON(url: url, headers: headers, body: body, method: method, timeout: 8)
+    }
+
+    public static func httpJSON(url: String, headers: [String: String], body: Data?,
+                         method: String, timeout: TimeInterval) -> (Int, [String: Any]) {
         guard let endpoint = URL(string: url) else {
             return (0, ["error": "bad url"])
         }
         var request = URLRequest(url: endpoint)
         request.httpMethod = method
         request.httpBody = body
-        request.timeoutInterval = 8
+        request.timeoutInterval = timeout
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -63,7 +68,7 @@ public enum BillingNet {
             result = (http.statusCode, obj)
         }
         task.resume()
-        if semaphore.wait(timeout: .now() + 12) == .timedOut {
+        if semaphore.wait(timeout: .now() + timeout + 4) == .timedOut {
             task.cancel()
             return (0, ["error": "timeout"])
         }

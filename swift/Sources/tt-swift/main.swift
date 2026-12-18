@@ -298,6 +298,13 @@ case "publish":
         exit(0)
     }
 
+    let recover = args.contains("--recover")
+    if recover {
+        let state = PublishState.load(path: statePath)
+        guard (settings.effective()["publish_enabled"] as? NSNumber)?.boolValue == true,
+              state.recoveryDue(at: Date().timeIntervalSince1970),
+              FileManager.default.fileExists(atPath: dbPath) else { exit(0) }
+    }
     let store = try openStore()
     if args.contains("--dry-run") {
         let days = settings.effectiveInt("publish_days") ?? 365
@@ -319,7 +326,7 @@ case "publish":
     }
 
     let outcome = PublicStatsPublisher(settings: settings, statePath: statePath)
-        .publishIfNeeded(store: store, trigger: args.contains("--force") ? .forced : .manual)
+        .publishIfNeeded(store: store, trigger: recover ? .automatic : (args.contains("--force") ? .forced : .manual))
     switch outcome.decision {
     case .publish:
         if outcome.error.isEmpty {
@@ -420,7 +427,7 @@ default:
                                  查询 TokenTracker 账号库中的官方配额/余额
       tt-swift export-public [--days 365] [--pretty]
                                  生成公开统计载荷到 stdout（不联网）
-      tt-swift publish [--dry-run|--force|--status]
+      tt-swift publish [--dry-run|--force|--recover|--status]
                                  上报公开统计到配置的服务
       tt-swift publish --config handle=<名> endpoint=<https://…> enabled=true
       tt-swift publish --set-token   从 stdin 读 token 写入 0600 文件

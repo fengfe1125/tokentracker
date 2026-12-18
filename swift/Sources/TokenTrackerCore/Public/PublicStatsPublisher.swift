@@ -72,6 +72,16 @@ public struct PublishState: Equatable, Sendable {
 
     public init() {}
 
+    // HTTP 0 表示没有拿到 HTTP 响应。只缩短传输失败的退避，
+    // 鉴权失败、服务端限流等继续按原策略处理。
+    public var transportFailure: Bool {
+        consecutiveFailures > 0 && lastError.hasPrefix("HTTP 0:")
+    }
+
+    public func recoveryDue(at now: Double) -> Bool {
+        transportFailure && lastOkAt > 0 && now - lastOkAt >= PublishThrottle.minInterval
+    }
+
     public static func load(path: String) -> PublishState {
         guard let data = FileManager.default.contents(atPath: path),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -216,7 +226,9 @@ public final class PublicStatsPublisher: @unchecked Sendable {
                 statePath: String = NSHomeDirectory() + "/.tokentracker/publish_state.json",
                 tokens: PublishTokenStore = KeychainPublishTokenStore(),
                 history: PublishHistoryStore = PublishHistoryStore(),
-                http: @escaping BillingHTTP = BillingNet.httpJSON,
+                http: @escaping BillingHTTP = { url, headers, body, method in
+                    BillingNet.httpJSON(url: url, headers: headers, body: body, method: method, timeout: 30)
+                },
                 now: @escaping () -> Double = { Date().timeIntervalSince1970 }) {
         self.settings = settings
         self.statePath = statePath
@@ -262,10 +274,12 @@ public final class PublicStatsPublisher: @unchecked Sendable {
             return PublishOutcome(decision: .publish, error: state.lastError)
         }
         let hash = Self.contentHash(payload)
+        let timestamp = now()
         let decision = publishDecision(
             trigger: trigger, enabled: enabled, configured: true,
             lastHash: state.lastHash, newHash: hash,
-            lastOkAt: state.lastOkAt, failures: state.consecutiveFailures, now: now())
+            lastOkAt: state.lastOkAt,
+            failures: state.recoveryDue(at: timestamp) ? 0 : state.consecutiveFailures, now: timestamp)
         guard decision == .publish else { return PublishOutcome(decision: decision) }
 
         guard let token = tokens.read(handle: handle), !token.isEmpty else {
