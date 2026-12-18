@@ -11,6 +11,30 @@
 import SwiftUI
 import TokenTrackerCore
 
+/// 只格式化最终展示的三个会话。分数相同按最近时间排列，完全相同则保留查询顺序。
+struct TodaySessionHighlights {
+    let top: [SessionRowModel]
+    let count: Int
+
+    init(rows: [UsageStore.SessionRow]) {
+        var best: [UsageStore.SessionRow] = []
+        var active = 0
+        for row in rows where row.stats.tokens > 0 {
+            active += 1
+            let index = best.firstIndex {
+                (row.stats.tokens, row.ts ?? 0) > ($0.stats.tokens, $0.ts ?? 0)
+            } ?? best.endIndex
+            if index < 3 {
+                best.insert(row, at: index)
+                if best.count > 3 { best.removeLast() }
+            }
+        }
+        let today = UIFormat.todayString
+        top = best.map { SessionRowModel(row: $0, today: today) }
+        count = active
+    }
+}
+
 struct TodayPulseView: View {
     @ObservedObject private var language = LanguageManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -19,7 +43,7 @@ struct TodayPulseView: View {
     let activePoints: [TrendPoint]
     let total: UsageStore.ToolStats
     let yesterdaySameTimeTokens: Int64?
-    let sessions: [SessionRowModel]
+    let sessions: TodaySessionHighlights
     let yi: Bool
     let onSwitchToBarChart: () -> Void
     let onSelectSession: (String) -> Void
@@ -59,20 +83,14 @@ struct TodayPulseView: View {
         return daySlots.first { $0.id == hoveredHourID && !$0.isFuture }
     }
 
-    private var topSessions: [SessionRowModel] {
-        Array(sessions.filter { $0.tokens > 0 }
-            .sorted { $0.tokens == $1.tokens ? $0.sortTs > $1.sortTs : $0.tokens > $1.tokens }
-            .prefix(3))
-    }
-
     var body: some View {
-        AdaptiveEqualColumnsLayout(
+        AdaptiveLayout(.row(
             minColumnWidth: 235,
             spacing: 10,
             equalHeight: true,
             horizontalHeight: 220,
             minHorizontalWidthOverride: 475
-        ) {
+        )) {
             leftPanel
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             rightPanel
@@ -207,11 +225,11 @@ struct TodayPulseView: View {
     }
 
     private var horizontalComposition: some View {
-        let sum = TokenKind.allCases.reduce(Int64(0)) { $0 + tokenValue($1) }
+        let sum = TokenKind.allCases.reduce(Int64(0)) { $0 + $1.tokens(in: total) }
         return VStack(alignment: .leading, spacing: 8) {
             SegmentedBar(
                 segments: TokenKind.allCases.map { kind in
-                    SegmentedBarSegment(value: Double(tokenValue(kind)), color: kind.color, minWidth: 3)
+                    SegmentedBarSegment(value: Double(kind.tokens(in: total)), color: kind.color, minWidth: 3)
                 },
                 height: 9
             )
@@ -219,7 +237,7 @@ struct TodayPulseView: View {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                       alignment: .leading, spacing: 6) {
                 ForEach(TokenKind.allCases) { kind in
-                    let value = tokenValue(kind)
+                    let value = kind.tokens(in: total)
                     HStack(spacing: 4) {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(kind.color)
@@ -244,14 +262,10 @@ struct TodayPulseView: View {
 
     // ------------------------------------------------------ 右侧：今日主要会话 ----
 
-    private var activeSessionCount: Int {
-        sessions.filter { $0.tokens > 0 }.count
-    }
-
     private var rightPanel: some View {
-        let rows = topSessions
-        let totalActiveSessions = activeSessionCount
-        let maxTok = max(rows.map(\.tokens).max() ?? 0, 1)
+        let rows = sessions.top
+        let totalActiveSessions = sessions.count
+        let maxTok = max(rows.first?.tokens ?? 0, 1)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(L10n.text("今日主要会话"))
@@ -346,15 +360,6 @@ struct TodayPulseView: View {
     }
 
     // ------------------------------------------------------ 辅助格式化 ----
-
-    private func tokenValue(_ kind: TokenKind) -> Int64 {
-        switch kind {
-        case .cacheRead: total.cacheRead
-        case .input: total.input
-        case .cacheWrite: total.cacheWrite
-        case .output: total.output
-        }
-    }
 
     static func sessionMetaLine(_ row: SessionRowModel, todayPrefix: String = UIFormat.todayString) -> String {
         var parts = [row.toolName]

@@ -359,30 +359,6 @@ struct SettingsPrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// 透传按压状态的轻量 ButtonStyle，供自定义开关与复选框复用。
-private struct PressTrackingButtonStyle: ButtonStyle {
-    @Binding var isPressed: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        BodyView(configuration: configuration, isPressed: $isPressed)
-    }
-
-    private struct BodyView: View {
-        let configuration: Configuration
-        @Binding var isPressed: Bool
-
-        var body: some View {
-            configuration.label
-                .onChange(of: configuration.isPressed) { _, value in
-                    isPressed = value
-                }
-                .onDisappear {
-                    if isPressed { isPressed = false }
-                }
-        }
-    }
-}
-
 /// 卡片内行与行之间的分隔线，左侧与文字对齐。
 struct SettingsDivider: View {
     var body: some View { Divider().padding(.leading, 16) }
@@ -426,5 +402,31 @@ struct SettingsDisclosureRow<LabelContent: View>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+extension AppState {
+    func boolSetting(_ key: String) -> Binding<Bool> {
+        Binding(
+            get: { (self.settings[key] as? NSNumber)?.boolValue ?? false },
+            set: { self.updateSetting(key: key, value: $0) }
+        )
+    }
+}
+
+struct ScanIntervalPicker: View {
+    let state: AppState
+
+    var body: some View {
+        Picker(L10n.text("刷新间隔"), selection: Binding(
+            get: { state.scanIntervalSeconds },
+            set: { state.updateSetting(key: "scan_interval", value: $0) }
+        )) {
+            Text("30s").tag(30)
+            Text(L10n.text("1分钟")).tag(60)
+            Text(L10n.text("5分钟")).tag(300)
+            Text(L10n.text("10分钟")).tag(600)
+        }
+        .pickerStyle(.inline)
     }
 }

@@ -118,6 +118,47 @@ final class SessionPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testSessionListReusesUnchangedRowsAndInvalidatesFormatting() throws {
+        let cache = SessionListCache()
+        let byTime = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
+        let byCost = [KeyPathComparator(\SessionRowModel.sortCost, order: .reverse)]
+        var stats = UsageStore.ToolStats()
+        stats.events = 1
+        stats.unpriced = 1
+        var a = UsageStore.SessionRow(tool: "claude", sessionID: "same", project: "demo",
+                                     lastSeen: "2026-12-18 11:11:11", ts: 1, model: "m", stats: stats)
+        var b = a
+        b.tool = "codex"
+        b.ts = 2
+        let today = "2026-12-18"
+        let first = cache.rows([a, b], sortedBy: byTime, today: today)
+        XCTAssertEqual(first.map(\.id), ["codex|same", "claude|same"])
+        XCTAssertNil(first[1].dateText)
+        XCTAssertEqual(first[1].costLabel, "未计价")
+        let tied = cache.rows([a, b], sortedBy: byCost, today: today)
+        XCTAssertEqual(tied.map(\.id), ["claude|same", "codex|same"])
+        XCTAssertTrue(tied[0] === first[1])
+        XCTAssertTrue(tied[1] === first[0])
+
+        a.title = "updated"
+        a.speedSamples = [12, 20]
+        let updated = cache.rows([a, b], sortedBy: byCost, today: today)
+        XCTAssertFalse(updated[0] === tied[0])
+        XCTAssertTrue(updated[1] === tied[1])
+        XCTAssertEqual(updated[0].title, "updated")
+        XCTAssertEqual(updated[0].row.speedSamples, [12, 20])
+        XCTAssertTrue(cache.rows([a, b], sortedBy: byCost, today: today)[0] === updated[0])
+
+        let tomorrow = cache.rows([a, b], sortedBy: byCost, today: "2026-12-19")
+        XCTAssertEqual(tomorrow[0].dateText, today)
+        L10n.setLanguage("en")
+        let english = cache.rows([a, b], sortedBy: byCost, today: "2026-12-19")
+        XCTAssertEqual(english[0].costLabel, L10n.text("未计价"))
+        XCTAssertNotEqual(tomorrow[0].costLabel, english[0].costLabel)
+        XCTAssertTrue(cache.rows([], sortedBy: byCost).isEmpty)
+    }
+
+    @MainActor
     func testSessionsAndSessionDetailRenderWithSelectedSession() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

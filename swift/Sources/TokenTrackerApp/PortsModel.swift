@@ -8,11 +8,13 @@
 
 import AppKit
 import Foundation
+import Observation
 import SwiftUI
 import TokenTrackerCore
 
 @MainActor
-final class PortsModel: ObservableObject {
+@Observable
+final class PortsModel {
     struct Project: Identifiable, Equatable {
         var id: String
         var name: String
@@ -48,30 +50,46 @@ final class PortsModel: ObservableObject {
 
     static let pinLimit = 20
 
-    @Published private(set) var ports: [ListeningPort] = []
-    @Published private(set) var projects: [Project] = []
-    @Published private(set) var scanning = false
-    @Published private(set) var loaded = false
-    @Published var filter = Filter.all
-    @Published var hideSystem = true
-    @Published var search = ""
-    @Published var selectedPort: Int?
-    @Published var pending: Pending?
-    @Published var editingProject: String?
+    /// 同一份监听快照只分类一次。搜索、选择与悬停不会重新判断系统进程。
+    private struct Listeners {
+        let all: [ListeningPort]
+        let development: [ListeningPort]
+        let matched: Int
+        let matchedDevelopment: Int
+
+        init(_ ports: [ListeningPort]) {
+            all = ports
+            development = ports.filter { !PortControl.isSystem($0) }
+            matched = ports.count { $0.projectID != nil }
+            matchedDevelopment = development.count { $0.projectID != nil }
+        }
+    }
+
+    private var listeners = Listeners([])
+    var ports: [ListeningPort] { listeners.all }
+    private(set) var projects: [Project] = []
+    private(set) var scanning = false
+    private(set) var loaded = false
+    var filter = Filter.all
+    var hideSystem = true
+    var search = ""
+    var selectedPort: Int?
+    var pending: Pending?
+    var editingProject: String?
     /// 刚点了启动/重启、还没看到端口的项目
-    @Published private(set) var starting: Set<String> = []
+    private(set) var starting: Set<String> = []
     /// 发过结束信号后仍在监听的端口：界面提供「强制结束」
-    @Published private(set) var stubborn: Set<Int> = []
-    @Published private var noticeTemplate: L10n.Template?
+    private(set) var stubborn: Set<Int> = []
+    private var noticeTemplate: L10n.Template?
     var notice: String? { noticeTemplate.map(L10n.text) }
 
     private let path: String
     private let settings: SettingsStore
     private let control = PortControl()
-    private var watchers = 0
-    private var timer: Timer?
-    private var generation = 0
-    private var releaseWatch: ReleaseWatch?
+    @ObservationIgnored private var watchers = 0
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var releaseWatch: ReleaseWatch?
     /// 项目颜色按首次出现的顺序分配，刷新后不变
     private var colorIndex: [String: Int] = [:]
 
@@ -82,12 +100,11 @@ final class PortsModel: ObservableObject {
 
     // ------------------------------------------------------------ 读取 ----
 
-    var systemCount: Int { ports.filter { PortControl.isSystem($0) }.count }
-    var devPorts: [ListeningPort] { ports.filter { !PortControl.isSystem($0) } }
-    var scopedPorts: [ListeningPort] { hideSystem ? devPorts : ports }
-    var matchedCount: Int { scopedPorts.filter { $0.projectID != nil }.count }
+    var systemCount: Int { ports.count - listeners.development.count }
+    var scopedPorts: [ListeningPort] { hideSystem ? listeners.development : ports }
+    var matchedCount: Int { hideSystem ? listeners.matchedDevelopment : listeners.matched }
     var unmatchedCount: Int { scopedPorts.count - matchedCount }
-    var runningProjects: Int { projects.filter(\.running).count }
+    var runningProjects: Int { projects.count(where: \.running) }
 
     var visiblePorts: [ListeningPort] {
         let base: [ListeningPort]
@@ -147,7 +164,7 @@ final class PortsModel: ObservableObject {
         }
     }
 
-    private var usesPreviewSnapshot = false
+    @ObservationIgnored private var usesPreviewSnapshot = false
 
     func refresh(quiet: Bool = false) {
         guard !usesPreviewSnapshot else { return }
@@ -189,10 +206,11 @@ final class PortsModel: ObservableObject {
         }
         if ports != snapshot.ports {
             let animate = loaded && snapshot.ports.map(\.port) != ports.map(\.port)
+            let next = Listeners(snapshot.ports)
             if animate {
-                withAnimation(.snappy(duration: 0.3)) { ports = snapshot.ports }
+                withAnimation(.snappy(duration: 0.3)) { listeners = next }
             } else {
-                ports = snapshot.ports
+                listeners = next
             }
         }
         if projects != snapshot.projects {

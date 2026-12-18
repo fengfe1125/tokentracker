@@ -41,13 +41,13 @@ struct SingleBucketTrendView: View {
     }
 
     var body: some View {
-        AdaptiveEqualColumnsLayout(
+        AdaptiveLayout(.row(
             minColumnWidth: 235,
             spacing: 10,
             equalHeight: true,
             horizontalHeight: 220,
             minHorizontalWidthOverride: 475
-        ) {
+        )) {
             leftPanel
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             rightPanel

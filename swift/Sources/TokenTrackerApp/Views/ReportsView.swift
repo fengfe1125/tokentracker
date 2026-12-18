@@ -11,7 +11,7 @@ import TokenTrackerCore
 
 struct ReportsView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model: InsightsModel
+    let model: InsightsModel
     @Environment(\.unitYi) private var yi
     @State private var selectedID: String?
     @State private var week = Date()
@@ -46,7 +46,6 @@ struct ReportsView: View {
                 }
             }
         }
-        .onAppear { model.refresh() }
         .sheet(isPresented: $showExport) { ExportSheet(model: model, queryOverride: reportExportQuery) }
         .alert(L10n.text("删除这份周报？"),
                isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -250,7 +249,7 @@ struct ReportsView: View {
             }
             TotalsView(totals: report.totals)
             changeCard(report)
-            AdaptiveEqualColumnsLayout(minColumnWidth: 280, spacing: Metrics.sectionSpacing) {
+            AdaptiveLayout(.row(minColumnWidth: 280, spacing: Metrics.sectionSpacing)) {
                 projectsCard(report)
                 modelsCard(report)
             }

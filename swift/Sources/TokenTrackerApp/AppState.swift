@@ -8,7 +8,7 @@
 //
 
 import AppKit
-import Combine
+import Observation
 import Foundation
 import TokenTrackerCore
 
@@ -32,34 +32,52 @@ enum UsageTab: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class AppState: ObservableObject {
+@Observable
+final class AppState {
     // 状态栏数据
-    @Published var today: MenuBarToday?
-    @Published var quotaEntries: [MenuBarQuotaEntry] = []
-    @Published var subscriptionCards: [SubscriptionCard] = []
-    /// 展示分组：同一账号（余额完全相同、无账号 ID）的多把 API Key 合并为一行。
-    var subscriptionGroups: [SubscriptionCardGroup] { SubscriptionCardGroup.group(subscriptionCards) }
-    @Published private(set) var subscriptionRefreshing = false
+    var today: MenuBarToday?
+    var quotaEntries: [MenuBarQuotaEntry] = []
+    private(set) var quotas = QuotaPresentation(cards: [])
+    var subscriptionCards: [SubscriptionCard] {
+        get { quotas.cards }
+        set { quotas = QuotaPresentation(cards: newValue) }
+    }
+    private(set) var subscriptionRefreshing = false
     /// 进行中的订阅登录（设置页弹窗）
-    @Published private(set) var subscriptionLogin: SubscriptionLoginState?
-    @Published private var subscriptionNoticeTemplate: L10n.Template?
+    private(set) var subscriptionLogin: SubscriptionLoginState?
+    private var subscriptionNoticeTemplate: L10n.Template?
     var subscriptionNotice: String? { subscriptionNoticeTemplate.map(L10n.text) }
-    @Published var scanning = false
-    @Published var lastScan: ScanSchedulerStatus.Last?
+    var scanning = false
+    var lastScan: ScanSchedulerStatus.Last?
 
     // 主面板数据
-    @Published var selection: NavSelection = .overview {
+    var selection: NavSelection = .overview {
         didSet { if selection != oldValue { detail = nil } }
     }
     /// 非 nil 时详情区显示下钻页，工具栏出现返回
-    @Published var detail: DetailRoute?
+    var detail: DetailRoute? {
+        didSet {
+            if detail != .session {
+                detailSessionOrder = nil
+                directSession = nil
+            }
+        }
+    }
     /// 上传记录面板（附着在主窗口上）
-    @Published var showingPublishHistory = false
-    @Published var usageTab = UsageTab.projects
+    var showingPublishHistory = false
+    var usageTab = UsageTab.projects
+
+    /// 项目子标签只在项目页参与路由。一次操作同时切换页面和标签时只刷新一次。
+    struct Page: Equatable {
+        let selection: NavSelection
+        let tab: UsageTab?
+    }
+    var page: Page { Page(selection: selection, tab: selection == .usage ? usageTab : nil) }
+    @ObservationIgnored private var refreshedPage: Page?
     /// 账号页当前选中的账号；从概览或状态栏面板点配额行时带过来
-    @Published var accountFocus: String?
+    var accountFocus: String?
     // 全局范围：时间 + Agent。概览、用量、活动共用，切页保留。
-    @Published var range = "week" {
+    var range = "week" {
         didSet {
             guard range != oldValue else { return }
             persistScope()
@@ -67,70 +85,78 @@ final class AppState: ObservableObject {
         }
     }
     /// nil = 全部 Agent
-    @Published var agentFilter: String? {
+    var agentFilter: String? {
         didSet {
             guard agentFilter != oldValue else { return }
             persistScope()
             refreshVisibleData(scopeOnly: true)
         }
     }
-    @Published var statRows: [UsageStore.ToolStats] = []
-    @Published var statTotal = UsageStore.ToolStats()
-    @Published var statSummary = UsageStore.TimeSummary(unallocatedTokens: 0, unallocatedCost: 0,
+    var statRows: [UsageStore.ToolStats] = []
+    var statTotal = UsageStore.ToolStats()
+    var statSummary = UsageStore.TimeSummary(unallocatedTokens: 0, unallocatedCost: 0,
                                                         unallocatedEvents: 0, estimatedTokens: 0)
-    @Published var dailyRows: [UsageStore.DailyRow] = []
+    var dailyRows: [UsageStore.DailyRow] = []
     /// 仅在 range == "day" 时填充：昨日截至当前相同时刻的可计数总 Token，用于概览今日脉冲对比。
-    @Published var yesterdaySameTimeTokens: Int64?
+    var yesterdaySameTimeTokens: Int64?
     let heatmap: UsageHeatmapModel
-    @Published private(set) var dataLoading = false
-    @Published private(set) var loadedRange: String?
-    @Published private var dataErrorTemplate: L10n.Template?
+    private(set) var dataLoading = false
+    private(set) var loadedRange: String?
+    private var dataErrorTemplate: L10n.Template?
     var dataError: String? { dataErrorTemplate.map(L10n.text) }
-    @Published var modelRows: [UsageStore.ModelRow] = []
-    @Published var sessionRows: [UsageStore.SessionRow] = []
+    var modelRows: [UsageStore.ModelRow] = [] {
+        didSet { modelSummary = ModelSummary(rows: modelRows) }
+    }
+    private(set) var modelSummary = ModelSummary(rows: [])
+    var sessionRows: [UsageStore.SessionRow] = [] {
+        didSet { sessionKeys = sessionRows.map(\.sessionKey) }
+    }
+    private var sessionKeys: [String] = []
+    private let sessionList = SessionListCache()
     /// 实时探测到的正在进行或刚刚活跃的会话（轻量尾部读取 + FSEvents/Hook 唤醒，不写库）
-    @Published var liveSessions: [LiveSessionSnapshot] = []
+    var liveSessions: [LiveSessionSnapshot] = []
     /// 菜单栏速览面板当前是否展开；打开时同样允许实时会话探测并立即刷新一次。
-    @Published var isMenuBarPanelOpen = false {
+    var isMenuBarPanelOpen = false {
         didSet {
             if isMenuBarPanelOpen && !oldValue {
                 pollLiveSessions(force: true)
             }
         }
     }
-    @Published var sessionSearch = ""
+    var sessionSearch = ""
+    @ObservationIgnored private(set) var requestedSessionSearch = ""
     /// 表格选中行；详情面板跟着它走，所以放在 AppState 而不是视图 @State
-    @Published var selectedSessionID: String?
+    var selectedSessionID: String?
     /// 会话详情当前分页（overview / conversation / timeline）；翻看上一个/下一个会话时保持不变
-    @Published var sessionDetailTab = "overview"
+    var sessionDetailTab = "overview"
     let activityPage = ActivityPageState()
-    @Published var detectInfo: [String: DetectInfo] = [:]
-    @Published var todayByTool: [String: Int64] = [:]   // 侧栏今日量（按工具）
+    var detectInfo: [String: DetectInfo] = [:]
+    var todayByTool: [String: Int64] = [:]   // 侧栏今日量（按工具）
     /// 今天 0–23 时各小时的 Token（速览面板的迷你柱；不随所选范围变化）
-    @Published var todayHours: [Double] = Array(repeating: 0, count: 24)
+    var todayHours: [Double] = Array(repeating: 0, count: 24)
     /// 今天最近活动的几个会话（速览面板）
-    @Published var recentSessions: [UsageStore.SessionRow] = []
-    @Published var updateInfo: UpdateInfo?              // 更新检查（缓存 24h）
-    @Published var updatedAt: Date?
-    @Published private(set) var priceSyncState = "never"
-    @Published private(set) var priceSyncMessage = ""
-    @Published private(set) var priceSyncLastSuccessAtMs: Int64 = 0
-    @Published private(set) var priceSyncRunning = false
+    var recentSessions: [UsageStore.SessionRow] = []
+    var updateInfo: UpdateInfo?              // 更新检查（缓存 24h）
+    var updatedAt: Date?
+    private(set) var priceSyncState = "never"
+    private(set) var priceSyncMessage = ""
+    private(set) var priceSyncLastSuccessAtMs: Int64 = 0
+    private(set) var priceSyncRunning = false
 
     /// Codex 多账号切换（账号页管理区）；状态与读写都在这个模型里
     let codex: CodexAccountsModel
 
     // 公开统计上报（设置页 + 独立记录窗口）
-    @Published var publishState = PublishState()
-    @Published var publishHistory: [PublishAttempt] = []
-    @Published private(set) var publishFailed = false
-    @Published var publishBusy = false
-    @Published private var publishNotice: L10n.Template?
+    var publishState = PublishState()
+    var publishHistory: [PublishAttempt] = []
+    private(set) var publishFailed = false
+    var publishBusy = false
+    private var publishNotice: L10n.Template?
     var publishMessage: String? { publishNotice.map(L10n.text) }
-    @Published var publishTokenConfigured = false
+    var publishTokenConfigured = false
 
     // 设置（effective = 默认值 + 校验后的已存值）
-    @Published var settings: [String: Any] = [:]
+    var settings: [String: Any] = [:]
 
     /// 会话列表查询上限（顶栏计数要据此区分「共 N 个」和「最近 N 个」）
     nonisolated static let sessionLimit = 300
@@ -147,29 +173,29 @@ final class AppState: ObservableObject {
     let settingsStore: SettingsStore
     let scanRoots: ScanRoots
     let priceCatalogPath: String
-    private(set) var scheduler: ScanScheduler!
+    @ObservationIgnored private(set) var scheduler: ScanScheduler!
 
-    private var dataGeneration = 0
-    private var dataCancellation: ExportCancellation?
+    @ObservationIgnored private var dataGeneration = 0
+    @ObservationIgnored private var dataCancellation: ExportCancellation?
     private let queryLoader: OverviewQueryLoader
-    private var cachedScopeVersion: Int64?
-    private var cachedScopeZone: String?
-    private var cachedScopeHour: Date?
-    private var cachedScopes: [OverviewQueryLoader.ScopeKey: OverviewQueryLoader.ScopeSnapshot] = [:]
-    private var sessionsGeneration = 0
+    @ObservationIgnored private var cachedScopeVersion: Int64?
+    @ObservationIgnored private var cachedScopeZone: String?
+    @ObservationIgnored private var cachedScopeHour: Date?
+    @ObservationIgnored private var cachedScopes: [OverviewQueryLoader.ScopeKey: OverviewQueryLoader.ScopeSnapshot] = [:]
+    @ObservationIgnored private var sessionsGeneration = 0
     private static let localQuotaKey = "tt.claudeLocalQuota"
-    private var serviceCards: [SubscriptionCard] = []
-    private var localQuota: SubscriptionCard?
-    private var localRead: Task<Void, Never>?
-    @Published var claudeLocalQuotaEnabled = false {
+    @ObservationIgnored private var serviceCards: [SubscriptionCard] = []
+    @ObservationIgnored private var localQuota: SubscriptionCard?
+    @ObservationIgnored private var localRead: Task<Void, Never>?
+    var claudeLocalQuotaEnabled = false {
         didSet {
             guard oldValue != claudeLocalQuotaEnabled else { return }
             if !isPreview { UserDefaults.standard.set(claudeLocalQuotaEnabled, forKey: Self.localQuotaKey) }
             refreshLocalQuota()
         }
     }
-    private var quotaBusy = false
-    private var quotaPending = false
+    @ObservationIgnored private var quotaBusy = false
+    @ObservationIgnored private var quotaPending = false
     /// 订阅查询（预览模式为 nil，改用虚构卡片）
     private let subscriptionService: SubscriptionService?
     private let quotaQueue = DispatchQueue(label: "tokentracker.quotas")
@@ -185,28 +211,31 @@ final class AppState: ObservableObject {
     private let publishTokenStore: KeychainPublishTokenStore
     private let publishHistoryStore: PublishHistoryStore
     private let publisher: PublicStatsPublisher
-    private var pollTimer: Timer?
-    private var liveTimer: Timer?
-    private var refreshTimer: Timer?
-    private var priceSyncTimer: Timer?
-    private var priceSyncTask: Task<Void, Never>?
-    private var liveWatcher: LiveDirectoryWatcher?
-    private var hookScanWorkItem: DispatchWorkItem?
-    private var pendingHookScanTools: Set<String> = []
-    private var terminateObserver: NSObjectProtocol?
-    private var settingsFingerprint: String = ""
-    private var pollInFlight = false
-    private var liveInFlight = false
-    private var previousLiveInProgressIDs: Set<String> = []
+    @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var liveTimer: Timer?
+    @ObservationIgnored private var refreshTimer: Timer?
+    @ObservationIgnored private var priceSyncTimer: Timer?
+    @ObservationIgnored private var priceSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var liveWatcher: LiveDirectoryWatcher?
+    @ObservationIgnored private var hookScanWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var pendingHookScanTools: Set<String> = []
+    @ObservationIgnored private var terminateObserver: NSObjectProtocol?
+    @ObservationIgnored private var settingsFingerprint: String = ""
+    @ObservationIgnored private var pollInFlight = false
+    @ObservationIgnored private var liveInFlight = false
+    @ObservationIgnored private var previousLiveInProgressIDs: Set<String> = []
     private let pollStateBox = PollFileStateBox()
 
     /// 数值刷新闪光（状态栏动画）；由 StatusItemController 消费。
     var onTokensChanged: (() -> Void)?
-    @Published var sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
-    @Published var showingRemovedSessions = false
-    @Published private(set) var removedSessionIDs: Set<String> = []
+    var sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
+    var showingRemovedSessions = false
+    private(set) var removedSessionIDs: Set<String> = []
     private static let removedKey = "tt.sessions.removed"
     private var detailSessionOrder: [String]?
+    // 实时卡片或项目下钻的会话可能不在当前搜索结果中。只在详情打开时保留该行元数据。
+    private var directSession: UsageStore.SessionRow?
+    private var sessionDay = UIFormat.todayString
 
     func setSessionRemoved(_ id: String, _ removed: Bool) {
         if removed { removedSessionIDs.insert(id) } else { removedSessionIDs.remove(id) }
@@ -216,13 +245,26 @@ final class AppState: ObservableObject {
         selectedSessionID = nil
     }
 
-    func visibleSessions(_ sorted: [SessionRowModel]) -> [SessionRowModel] {
-        sorted.filter { removedSessionIDs.contains($0.id) == showingRemovedSessions }
+    var visibleSessionRows: [SessionRowModel] {
+        let sorted = sessionList.rows(sessionRows, sortedBy: sessionSortOrder, today: sessionDay)
+        let removed = removedSessionIDs, trash = showingRemovedSessions
+        if removed.isEmpty { return trash ? [] : sorted }
+        return sorted.filter { removed.contains($0.id) == trash }
+    }
+
+    var selectedSession: SessionRowModel? {
+        guard let id = selectedSessionID else { return nil }
+        if let index = sessionKeys.firstIndex(of: id) {
+            return SessionRowModel(row: sessionRows[index], today: sessionDay)
+        }
+        guard let directSession, directSession.sessionKey == id else { return nil }
+        return SessionRowModel(row: directSession, today: sessionDay)
     }
 
     /// 双击 / 回车 / ⌘I / 右键「查看详情」：在主窗口里下钻到会话详情
     func showSessionDetail(tab: String = "overview", visibleIDs: [String]? = nil) {
-        guard selectedSessionID != nil else { return }
+        guard let id = selectedSessionID else { return }
+        directSession = visibleIDs == nil ? sessionKeys.firstIndex(of: id).map { sessionRows[$0] } : nil
         detailSessionOrder = visibleIDs
         sessionDetailTab = tab
         detail = .session
@@ -234,26 +276,25 @@ final class AppState: ObservableObject {
     func closeDetail() { detail = nil }
 
     // 从列表进入时沿用当时的排序和分组，刷新后跳过不再存在的行。
-    private var navigableSessionIDs: [String] {
-        let ids = sessionRows.map { "\($0.tool)|\($0.sessionID)" }
-        guard let order = detailSessionOrder else { return ids.filter { !removedSessionIDs.contains($0) } }
-        let available = Set(ids)
-        return order.filter { available.contains($0) && removedSessionIDs.contains($0) == showingRemovedSessions }
+    private func adjacentSession(by offset: Int) -> String? {
+        guard let current = selectedSessionID else { return nil }
+        let keys = sessionKeys, removed = removedSessionIDs
+        let ids: [String]
+        if let order = detailSessionOrder {
+            let available = Set(keys), trash = showingRemovedSessions
+            ids = order.filter { available.contains($0) && removed.contains($0) == trash }
+        } else {
+            ids = removed.isEmpty ? keys : keys.filter { !removed.contains($0) }
+        }
+        guard let index = ids.firstIndex(of: current), ids.indices.contains(index + offset) else { return nil }
+        return ids[index + offset]
     }
 
-    /// 详情页里的「上一个 / 下一个」：按当前会话列表的顺序移动选中
     func stepSession(by offset: Int) {
-        let ids = navigableSessionIDs
-        guard let current = selectedSessionID, let index = ids.firstIndex(of: current),
-              ids.indices.contains(index + offset) else { return }
-        selectedSessionID = ids[index + offset]
+        if let id = adjacentSession(by: offset) { selectedSessionID = id }
     }
 
-    func canStepSession(by offset: Int) -> Bool {
-        let ids = navigableSessionIDs
-        guard let current = selectedSessionID, let index = ids.firstIndex(of: current) else { return false }
-        return ids.indices.contains(index + offset)
-    }
+    func canStepSession(by offset: Int) -> Bool { adjacentSession(by: offset) != nil }
 
     /// 用量库打开失败的提示文案（独立出来便于测试）。
     nonisolated static func storeFailureMessage(_ error: Error, path: String) -> (title: String, detail: String) {
@@ -317,7 +358,7 @@ final class AppState: ObservableObject {
         publishHistoryStore = historyStore
         publisher = PublicStatsPublisher(settings: settingsStore, tokens: tokenStore,
                                          history: historyStore)
-        scanRoots = ScanRoots()
+        scanRoots = preview ? ScanRoots(environment: [:], home: previewHome) : ScanRoots()
         codex = CodexAccountsModel(switcher: preview
             ? CodexAccountSwitcher(ctx: BillingContext(home: previewHome, env: ["CODEX_HOME": previewHome + "/.codex"]))
             : CodexAccountSwitcher())
@@ -328,9 +369,7 @@ final class AppState: ObservableObject {
                 let roots = ScanRoots(environment: [:], home: previewHome + "/live-fixtures")
                 liveSessions = LiveSessionProbe.probe(roots: roots)
             }
-            serviceCards = SubscriptionCard.previewCards()
-            subscriptionCards = serviceCards
-            quotaEntries = QuotaRefresh.menuEntries(subscriptionCards)
+            publishSubscriptions(SubscriptionCard.previewCards())
         }
         settings = settingsStore.effective()
         settingsFingerprint = Self.fingerprint(settings)
@@ -348,7 +387,7 @@ final class AppState: ObservableObject {
             guard self.insights.codexAccountID != next else { return }
             self.insights.codexAccountID = next
             self.insights.risks.removeAll { $0.id.hasPrefix("quota:codex:") }
-            self.insights.refresh(overviewOnly: self.selection == .overview)
+            self.insights.refresh()
         }
         codex.onSwitched = { [weak self] in
             // 换了账号：旧账号的配额采样作废，立即重查
@@ -381,6 +420,11 @@ final class AppState: ObservableObject {
     /// 把全局范围同步到洞察查询与活动页。概览总是看全部项目；
     /// 用量页保留已选的项目 / 模型，自定义日期范围只覆盖时间。
     private func applyScope() {
+        switch selection {
+        case .usage where usageTab == .projects: insights.focus = .projects
+        case .reports: insights.focus = .reports
+        default: insights.focus = .summary
+        }
         if activityPage.range != range { activityPage.range = range }
         if activityPage.agent != agentFilter { activityPage.agent = agentFilter }
         var query = UsageQuery.period(range)
@@ -420,8 +464,7 @@ final class AppState: ObservableObject {
         scheduler.onFinish = { [weak self] in
             DispatchQueue.main.async {
                 self?.pollScanStatus()
-                self?.refreshVisibleData()
-                self?.insights.refresh(afterScan: true)
+                self?.refreshVisibleData(afterScan: true)
             }
             // 上报另开只读连接：与 scan 另开 writeStore 同一纪律，
             // 绝不从后台线程序列化 readStore。三道闸在 publishIfNeeded 内部，
@@ -431,9 +474,7 @@ final class AppState: ObservableObject {
                 publisher.publishIfNeeded(store: store, trigger: .automatic)
             }
         }
-        if ProcessInfo.processInfo.environment["TT_UI_PREVIEW"] == "1" {
-            insights.refresh(afterScan:true)
-        } else { scheduler.startAuto() }
+        if !isPreview { scheduler.startAuto() }
 
         // 5s 轮询：扫描状态 + 设置热生效（对齐 menubar.py tt_loop）
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
@@ -455,7 +496,7 @@ final class AppState: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshVisibleData(); self?.refreshQuotas() }
         }
-        refreshVisibleData()
+        refreshVisibleData(afterScan: isPreview)
         refreshQuotas()
         configurePriceSyncTimer(enabled: prefs.priceSyncEnabled)
 
@@ -478,7 +519,7 @@ final class AppState: ObservableObject {
 
     /// 跳转到实时会话对应的会话详情；若尚未落库则先触发一次增量扫描并临时补一行以便下钻。
     func openLiveSession(_ live: LiveSessionSnapshot) {
-        if !sessionRows.contains(where: { "\($0.tool)|\($0.sessionID)" == live.id }) {
+        if !sessionKeys.contains(live.id) {
             var stats = UsageStore.ToolStats()
             stats.tool = live.tool
             stats.tokens = live.recentTokens
@@ -858,14 +899,44 @@ final class AppState: ObservableObject {
 
     // ------------------------------------------------------------ 数据 ----
 
-    func refreshVisibleData(scopeOnly: Bool = false) {
+    /// 启动、定时刷新和扫描完成时也要更新菜单栏、风险提醒和健康数据。
+    func refreshVisibleData(scopeOnly: Bool = false, afterScan: Bool = false) {
+        refreshedPage = page
         applyScope()
-        insights.refresh(overviewOnly: selection == .overview)
+        insights.refresh(afterScan: afterScan)
         refreshData(scopeOnly: scopeOnly)
         if selection == .activity { refreshActivity() }
     }
 
+    /// 切页只查询目标页面会用到的数据，避免反复探测工具、读取账号和汇总全部项目。
+    func refreshOnNavigation() {
+        guard refreshedPage != page else { return }
+        guard refreshedPage != nil else { return refreshVisibleData() }
+        refreshedPage = page
+        applyScope()
+        switch selection {
+        case .overview:
+            insights.refresh()
+            refreshData(scopeOnly: true)
+        case .usage:
+            if usageTab == .projects { insights.refresh() }
+            else { refreshData(scopeOnly: true) }
+        case .reports:
+            insights.refresh()
+        case .sessions:
+            refreshData(scopeOnly: true)
+        case .activity:
+            refreshActivity()
+        case .accounts:
+            refreshData()
+        case .ports, .settings:
+            break
+        }
+    }
+
     private func applyScopeSnapshot(_ snapshot: OverviewQueryLoader.ScopeSnapshot, range: String, search: String) {
+        let today = UIFormat.todayString
+        if sessionDay != today { sessionDay = today }
         if statRows != snapshot.rows { statRows = snapshot.rows }
         if statTotal != snapshot.total { statTotal = snapshot.total }
         if statSummary != snapshot.summary { statSummary = snapshot.summary }
@@ -883,6 +954,7 @@ final class AppState: ObservableObject {
     func refreshData(scopeOnly: Bool = false) {
         let range = range
         let search = sessionSearch
+        requestedSessionSearch = search
         let roots = scanRoots
         let toolFilter = agentFilter
         let fullSessions = selection == .sessions
@@ -903,9 +975,9 @@ final class AppState: ObservableObject {
                 warmHit = true
             }
             // 同帧同步切换热力图缓存，避免「今天 ↔ 近 7 天」出现主卡片与热力图先后跳动。
-            heatmap.applyCachedIfAvailable(for: nextHeatmap)
+            if selection == .overview { heatmap.applyCachedIfAvailable(for: nextHeatmap) }
         }
-        heatmap.refresh()
+        if selection == .overview { heatmap.refresh() }
         dataGeneration += 1
         let generation = dataGeneration
         dataCancellation?.cancel()
@@ -1164,6 +1236,7 @@ final class AppState: ObservableObject {
     }
 
     func refreshSessions() {
+        requestedSessionSearch = sessionSearch
         sessionsGeneration += 1
         let generation = sessionsGeneration
         let path = readStore.path, range = range, search = sessionSearch
@@ -1175,7 +1248,7 @@ final class AppState: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, generation == self.sessionsGeneration,
                           search == self.sessionSearch, range == self.range, tool == self.agentFilter else { return }
-                    self.sessionRows = rows
+                    if self.sessionRows != rows { self.sessionRows = rows }
                 }
             } catch { }
         }
@@ -1201,13 +1274,16 @@ final class AppState: ObservableObject {
                 let tools = try store.activitySummary(
                     rangeKey: filter.range, agent: filter.agent, group: "tool",
                     confidence: filter.confidence)
-                let skills = try store.activitySummary(
-                    rangeKey: filter.range, agent: filter.agent, group: "skill",
-                    confidence: filter.confidence)
                 let exactSkills = try store.activitySummary(
                     rangeKey: filter.range, agent: filter.agent, group: "skill", confidence: "exact")
                 let derivedSkills = try store.activitySummary(
                     rangeKey: filter.range, agent: filter.agent, group: "skill", confidence: "derived")
+                let skills = switch filter.confidence {
+                case "exact": exactSkills
+                case "derived": derivedSkills
+                default: try store.activitySummary(rangeKey: filter.range, agent: filter.agent,
+                                                   group: "skill", confidence: filter.confidence)
+                }
                 let agentCalls = try store.activitySummary(
                     rangeKey: filter.range, agent: filter.agent, group: "agent",
                     confidence: filter.confidence, kind: .agent)
@@ -1304,9 +1380,9 @@ final class AppState: ObservableObject {
             guard let row=try? UsageStore(path:path).sessions(rangeKey:"all",tool:tool,limit:300,query:sessionID,roots:roots).first(where:{$0.sessionID==sessionID}) else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if !self.sessionRows.contains(where:{$0.tool==tool && $0.sessionID==sessionID}) { self.sessionRows.insert(row,at:0) }
+                if !self.sessionKeys.contains(row.sessionKey) { self.sessionRows.insert(row, at: 0) }
                 self.selection = .sessions
-                self.selectedSessionID=SessionRowModel(row:row).id
+                self.selectedSessionID = row.sessionKey
                 self.showSessionDetail(tab:tab)
             }
         }

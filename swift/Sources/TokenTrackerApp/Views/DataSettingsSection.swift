@@ -12,7 +12,7 @@ import TokenTrackerCore
 
 struct DataSettingsSection: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    let state: AppState
 
     @State private var publishEndpoint = ""
     @State private var publishHandle = ""
@@ -20,13 +20,6 @@ struct DataSettingsSection: View {
     @State private var publishToken = ""
     @State private var showForceConfirmation = false
     @State private var showPublishConfig = false
-
-    private func binding(_ key: String) -> Binding<Bool> {
-        Binding(
-            get: { (state.settings[key] as? NSNumber)?.boolValue ?? false },
-            set: { state.updateSetting(key: key, value: $0) }
-        )
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -57,7 +50,7 @@ struct DataSettingsSection: View {
         SettingsSection(L10n.text("价格估算")) {
             SettingsToggle(L10n.text("自动同步官方价格"),
                            detail: L10n.text("每天从模型供应商的公开页面更新 API 费率。关闭后仍用本机已保存的费率估算；Token 统计和来源费用不受影响。"),
-                           isOn: binding("price_sync_enabled"))
+                           isOn: state.boolSetting("price_sync_enabled"))
             SettingsDivider()
             SettingsRow(priceSyncStatusText, detail: priceSyncDetail) {
                 HStack(spacing: 8) {

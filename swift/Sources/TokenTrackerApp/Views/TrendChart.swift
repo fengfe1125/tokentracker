@@ -119,18 +119,12 @@ enum PeriodTrendBuilder {
         guard let period = UsagePeriod(key: rangeKey), period.span != .day,
               let bounds = period.calendarBounds(now: now, calendar: calendar) else { return points }
 
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-
         let byID = Dictionary(points.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         var slots: [TrendPoint] = []
         var generatedIDs = Set<String>()
         var cursor = bounds.lowerBound
         while cursor < bounds.upperBound {
-            let id = formatter.string(from: cursor)
+            let id = UIFormat.dayKey(cursor, calendar: calendar)
             generatedIDs.insert(id)
             if let existing = byID[id] {
                 slots.append(existing)
@@ -144,7 +138,7 @@ enum PeriodTrendBuilder {
             cursor = next
         }
 
-        let extras = points.filter { !generatedIDs.contains($0.id) }.sorted { $0.id < $1.id }
+        let extras = points.filter { !generatedIDs.contains($0.id) }
         if extras.isEmpty { return slots }
         return (slots + extras).sorted { $0.id < $1.id }
     }
@@ -156,8 +150,12 @@ enum PeriodTrendBuilder {
 
     /// 恰好只有 1 个活跃时间桶（Token > 0）时返回该桶；0 个或 ≥ 2 个返回 nil。
     static func singleActivePoint(in points: [TrendPoint]) -> TrendPoint? {
-        let active = points.filter { $0.tokens > 0 }
-        return active.count == 1 ? active[0] : nil
+        var single: TrendPoint?
+        for point in points where point.tokens > 0 {
+            if single != nil { return nil }
+            single = point
+        }
+        return single
     }
 
     /// 将 "yyyy-MM-dd" 裁成 "MM-dd"，短标签原样保留。

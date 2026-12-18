@@ -4,7 +4,7 @@ import TokenTrackerCore
 
 /// 「登录账号…」菜单：有区域的供应商展开成子菜单。
 struct SubscriptionLoginMenu: View {
-    @ObservedObject var state: AppState
+    let state: AppState
 
     var body: some View {
         Menu(L10n.text("登录账号…")) {
@@ -37,7 +37,7 @@ struct SubscriptionLoginMenu: View {
 
 /// 登录弹窗：设备码 / 粘贴授权码 / 浏览器登录。
 struct SubscriptionLoginSheet: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     let login: SubscriptionLoginState
     @State private var code = ""
 
@@ -125,7 +125,7 @@ struct SubscriptionLoginSheet: View {
 
 /// 手动添加 API Key。
 struct AddAPIKeySheet: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var provider: SubscriptionProvider = .deepseek
     @State private var region = "cn"

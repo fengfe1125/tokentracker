@@ -5,9 +5,9 @@
 //  滚动与布局性能基础设施：
 //  - ScrollActivity：O(1) 追踪主窗口实时滚动状态，滚动期间屏蔽悬停重建与重绘，
 //    只清理当前正在悬停的 1–2 个元素，不触发全局 ObservableObject 刷新。
-//  - Adaptive*Layout：单次求值、单遍测量的响应式 Layout，替代 ScrollView 内的
+//  - AdaptiveLayout：单次求值、单遍测量的响应式 Layout，替代 ScrollView 内的
 //    ViewThatFits（避免双重实例化图表与嵌套 2×2 测量）。
-//  - CardListRowBackground：供 LazyVStack 列表按首/中/尾行拼出统一卡片圆角，
+//  - CardListRow：供 LazyVStack 列表按首/中/尾行拼出统一卡片圆角，
 //    避免对数百行超长卡片套整块 .clipShape 造成离屏遮罩与破坏懒加载。
 //  - SegmentedBar：基于 Canvas 的零 GeometryReader 分段占比条。
 //
@@ -160,501 +160,185 @@ final class HoverTokenBox {
 
 // ------------------------------------------------------------------ 响应式 Layout ----
 
-/// 两列固定右侧宽度的自适应布局：宽屏横排（左弹性 + 右定宽），窄屏纵排（均满宽）。
-/// 相比 ViewThatFits，子视图只构造一次、单遍测量，且跨断点保留状态。
-struct AdaptiveSplitLayout: Layout {
-    let minLeadingWidth: CGFloat
-    let trailingWidth: CGFloat
-    let spacing: CGFloat
-    var equalHeight: Bool = false
-
-    private var horizontalThreshold: CGFloat {
-        minLeadingWidth + spacing + trailingWidth
+/// 所有布局共用一次测量得到的相对坐标。宽度、规则或子视图改变时失效，
+/// 放置时只平移坐标，不再逐项测量图表和长列表。
+struct AdaptiveLayout: Layout, Equatable {
+    enum Style: Equatable {
+        /// 放不下整行时逐项堆叠。固定高度只用于横排。
+        case row(minColumnWidth: CGFloat, spacing: CGFloat, equalHeight: Bool = false,
+                 horizontalHeight: CGFloat? = nil, minHorizontalWidthOverride: CGFloat? = nil)
+        /// 指标卡片按指定断点折行，实时会话网格则按可用宽度逐列变化。
+        case tiles(maxColumns: Int, fallbackColumns: Int, minColumnWidth: CGFloat, spacing: CGFloat)
+        case grid(minColumnWidth: CGFloat, maxColumns: Int, spacing: CGFloat)
+        case fixedLeading(leadingWidth: CGFloat, minTrailingWidth: CGFloat, spacing: CGFloat,
+                          verticalSpacing: CGFloat? = nil, horizontalAlignment: VerticalAlignment = .top,
+                          stackCenterLeading: Bool = false, equalHeight: Bool = false)
+        case fixedTrailing(minLeadingWidth: CGFloat, trailingWidth: CGFloat, spacing: CGFloat, equalHeight: Bool = false)
+        /// 中间子视图是分隔线，窄屏收起。
+        case divided(minFirstWidth: CGFloat, minSecondWidth: CGFloat, horizontalSpacing: CGFloat, verticalSpacing: CGFloat)
     }
 
-    private func isHorizontal(_ width: CGFloat?) -> Bool {
-        guard let width, width.isFinite else { return true }
-        return width >= horizontalThreshold
+    let style: Style
+
+    init(_ style: Style) { self.style = style }
+
+    struct Measurement {
+        let layout: AdaptiveLayout
+        let size: CGSize
+        let frames: [CGRect]
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard !subviews.isEmpty else { return .zero }
-        if subviews.count == 1 {
-            return subviews[0].sizeThatFits(proposal)
-        }
-        let horizontal = isHorizontal(proposal.width)
-        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? horizontalThreshold
-        if horizontal {
-            let leadingW = max(1, totalWidth - trailingWidth - spacing)
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingW, height: nil))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingWidth, height: nil))
-            return CGSize(width: totalWidth, height: max(s0.height, s1.height))
-        } else {
-            var totalHeight: CGFloat = 0
-            for (index, subview) in subviews.enumerated() {
-                let s = subview.sizeThatFits(ProposedViewSize(width: totalWidth, height: nil))
-                totalHeight += s.height + (index > 0 ? spacing : 0)
-            }
-            return CGSize(width: totalWidth, height: totalHeight)
-        }
+    func makeCache(subviews: Subviews) -> Measurement? { nil }
+
+    func updateCache(_ cache: inout Measurement?, subviews: Subviews) { cache = nil }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Measurement?) -> CGSize {
+        measurement(width: proposal.width, subviews: subviews, cache: &cache).size
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard !subviews.isEmpty else { return }
-        if subviews.count == 1 {
-            subviews[0].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
-            return
-        }
-        if isHorizontal(bounds.width) {
-            let leadingW = max(1, bounds.width - trailingWidth - spacing)
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingW, height: nil))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingWidth, height: nil))
-            let rowH = max(s0.height, s1.height)
-            subviews[0].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: leadingW, height: equalHeight ? rowH : s0.height))
-            subviews[1].place(at: CGPoint(x: bounds.minX + leadingW + spacing, y: bounds.minY),
-                              proposal: ProposedViewSize(width: trailingWidth, height: equalHeight ? rowH : s1.height))
-        } else {
-            var y = bounds.minY
-            for subview in subviews {
-                let s = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-                subview.place(at: CGPoint(x: bounds.minX, y: y),
-                              proposal: ProposedViewSize(width: bounds.width, height: s.height))
-                y += s.height + spacing
-            }
-        }
-    }
-}
-
-/// 两列固定左侧宽度的自适应布局：宽屏横排（左定宽 + 右弹性），窄屏纵排。
-struct AdaptiveLeadingFixedLayout: Layout {
-    let leadingWidth: CGFloat
-    let minTrailingWidth: CGFloat
-    let horizontalSpacing: CGFloat
-    let verticalSpacing: CGFloat
-    var horizontalAlignment: VerticalAlignment = .top
-    var stackCenterLeading: Bool = false
-    var equalHeight: Bool = false
-
-    init(leadingWidth: CGFloat, minTrailingWidth: CGFloat, spacing: CGFloat,
-         verticalSpacing: CGFloat? = nil,
-         horizontalAlignment: VerticalAlignment = .top,
-         stackCenterLeading: Bool = false,
-         equalHeight: Bool = false) {
-        self.leadingWidth = leadingWidth
-        self.minTrailingWidth = minTrailingWidth
-        self.horizontalSpacing = spacing
-        self.verticalSpacing = verticalSpacing ?? spacing
-        self.horizontalAlignment = horizontalAlignment
-        self.stackCenterLeading = stackCenterLeading
-        self.equalHeight = equalHeight
-    }
-
-    private var horizontalThreshold: CGFloat {
-        leadingWidth + horizontalSpacing + minTrailingWidth
-    }
-
-    private func isHorizontal(_ width: CGFloat?) -> Bool {
-        guard let width, width.isFinite else { return true }
-        return width >= horizontalThreshold
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard !subviews.isEmpty else { return .zero }
-        if subviews.count == 1 { return subviews[0].sizeThatFits(proposal) }
-        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? horizontalThreshold
-        if isHorizontal(proposal.width) {
-            let trailingW = max(1, totalWidth - leadingWidth - horizontalSpacing)
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingWidth, height: nil))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingW, height: nil))
-            return CGSize(width: totalWidth, height: max(s0.height, s1.height))
-        } else {
-            let leadingProp = ProposedViewSize(width: stackCenterLeading ? leadingWidth : totalWidth, height: nil)
-            let s0 = subviews[0].sizeThatFits(leadingProp)
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil))
-            return CGSize(width: totalWidth, height: s0.height + verticalSpacing + s1.height)
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Measurement?) {
+        let plan = measurement(width: bounds.width, subviews: subviews, cache: &cache)
+        for (view, frame) in zip(subviews, plan.frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       proposal: ProposedViewSize(frame.size))
         }
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard !subviews.isEmpty else { return }
-        if subviews.count == 1 {
-            subviews[0].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
-            return
+    private func measurement(width: CGFloat?, subviews: Subviews, cache: inout Measurement?) -> Measurement {
+        let width = width.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if let cache, cache.layout == self, cache.size.width == width, cache.frames.count == subviews.count {
+            return cache
         }
-        if isHorizontal(bounds.width) {
-            let trailingW = max(1, bounds.width - leadingWidth - horizontalSpacing)
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingWidth, height: nil))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingW, height: nil))
-            let rowH = max(s0.height, s1.height)
-            let h0 = equalHeight ? rowH : s0.height
-            let h1 = equalHeight ? rowH : s1.height
-            let y0 = equalHeight ? bounds.minY : (horizontalAlignment == .center ? bounds.minY + (rowH - s0.height) / 2 : bounds.minY)
-            let y1 = equalHeight ? bounds.minY : (horizontalAlignment == .center ? bounds.minY + (rowH - s1.height) / 2 : bounds.minY)
-            subviews[0].place(at: CGPoint(x: bounds.minX, y: y0),
-                              proposal: ProposedViewSize(width: leadingWidth, height: h0))
-            subviews[1].place(at: CGPoint(x: bounds.minX + leadingWidth + horizontalSpacing, y: y1),
-                              proposal: ProposedViewSize(width: trailingW, height: h1))
-        } else {
-            let leadingW = stackCenterLeading ? min(leadingWidth, bounds.width) : bounds.width
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingW, height: nil))
-            let x0 = stackCenterLeading ? bounds.minX + (bounds.width - s0.width) / 2 : bounds.minX
-            subviews[0].place(at: CGPoint(x: x0, y: bounds.minY),
-                              proposal: ProposedViewSize(width: leadingW, height: s0.height))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + s0.height + verticalSpacing),
-                              proposal: ProposedViewSize(width: bounds.width, height: s1.height))
+        let result = measure(width: width, count: subviews.count) { index, proposedWidth in
+            subviews[index].sizeThatFits(ProposedViewSize(width: proposedWidth, height: nil))
         }
-    }
-}
-
-/// 等宽多列自适应布局：宽屏横排等分，窄屏纵排。支持同高拉伸或定高横排。
-struct AdaptiveEqualColumnsLayout: Layout {
-    let minColumnWidth: CGFloat
-    let spacing: CGFloat
-    var equalHeight: Bool = false
-    var horizontalHeight: CGFloat? = nil
-    var minHorizontalWidthOverride: CGFloat? = nil
-
-    private func threshold(count: Int) -> CGFloat {
-        if let override = minHorizontalWidthOverride { return override }
-        let n = CGFloat(max(1, count))
-        return n * minColumnWidth + CGFloat(max(0, count - 1)) * spacing
+        cache = result
+        return result
     }
 
-    private func isHorizontal(_ width: CGFloat?, count: Int) -> Bool {
-        guard count > 1 else { return false }
-        guard let width, width.isFinite else { return true }
-        return width >= threshold(count: count)
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let count = subviews.count
-        guard count > 0 else { return .zero }
-        let fallbackW = threshold(count: count)
-        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? fallbackW
-        if isHorizontal(proposal.width, count: count) {
-            let colW = max(1, (totalWidth - CGFloat(count - 1) * spacing) / CGFloat(count))
-            if let fixedH = horizontalHeight {
-                return CGSize(width: totalWidth, height: fixedH)
-            }
-            var maxH: CGFloat = 0
-            for subview in subviews {
-                let s = subview.sizeThatFits(ProposedViewSize(width: colW, height: nil))
-                maxH = max(maxH, s.height)
-            }
-            return CGSize(width: totalWidth, height: maxH)
-        } else {
-            var totalH: CGFloat = 0
-            for (index, subview) in subviews.enumerated() {
-                let s = subview.sizeThatFits(ProposedViewSize(width: totalWidth, height: nil))
-                totalH += s.height + (index > 0 ? spacing : 0)
-            }
-            return CGSize(width: totalWidth, height: totalH)
-        }
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let count = subviews.count
-        guard count > 0 else { return }
-        if isHorizontal(bounds.width, count: count) {
-            let colW = max(1, (bounds.width - CGFloat(count - 1) * spacing) / CGFloat(count))
-            let rowH: CGFloat?
-            if let fixedH = horizontalHeight {
-                rowH = fixedH
-            } else if equalHeight {
-                var maxH: CGFloat = 0
-                for subview in subviews {
-                    maxH = max(maxH, subview.sizeThatFits(ProposedViewSize(width: colW, height: nil)).height)
-                }
-                rowH = maxH
-            } else {
-                rowH = nil
-            }
-            for (index, subview) in subviews.enumerated() {
-                let x = bounds.minX + CGFloat(index) * (colW + spacing)
-                let h = rowH ?? subview.sizeThatFits(ProposedViewSize(width: colW, height: nil)).height
-                subview.place(at: CGPoint(x: x, y: bounds.minY),
-                              proposal: ProposedViewSize(width: colW, height: h))
-            }
-        } else {
-            var y = bounds.minY
-            for subview in subviews {
-                let s = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-                subview.place(at: CGPoint(x: bounds.minX, y: y),
-                              proposal: ProposedViewSize(width: bounds.width, height: s.height))
-                y += s.height + spacing
-            }
-        }
-    }
-}
-
-/// 指标块网格：放得下一行 N 块就单行等高横排，窄屏退成 fallbackColumns 列等高网格。
-struct AdaptiveTileGridLayout: Layout {
-    let maxColumns: Int
-    let fallbackColumns: Int
-    let minColumnWidth: CGFloat
-    let spacing: CGFloat
-
-    private func columns(for width: CGFloat?, count: Int) -> Int {
-        let singleRow = max(1, min(maxColumns, count))
-        guard let width, width.isFinite else { return singleRow }
-        let needed = CGFloat(singleRow) * minColumnWidth + CGFloat(max(0, singleRow - 1)) * spacing
-        return width >= needed ? singleRow : max(1, min(fallbackColumns, count))
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let count = subviews.count
-        guard count > 0 else { return .zero }
-        let cols = columns(for: proposal.width, count: count)
-        let defaultW = CGFloat(cols) * minColumnWidth + CGFloat(max(0, cols - 1)) * spacing
-        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? defaultW
-        let colW = max(1, (totalWidth - CGFloat(cols - 1) * spacing) / CGFloat(cols))
-        let rows = (count + cols - 1) / cols
-        var totalHeight: CGFloat = 0
-        for row in 0..<rows {
-            var rowH: CGFloat = 0
-            for col in 0..<cols {
-                let idx = row * cols + col
-                guard idx < count else { break }
-                let s = subviews[idx].sizeThatFits(ProposedViewSize(width: colW, height: nil))
-                rowH = max(rowH, s.height)
-            }
-            totalHeight += rowH + (row > 0 ? spacing : 0)
-        }
-        return CGSize(width: totalWidth, height: totalHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let count = subviews.count
-        guard count > 0 else { return }
-        let cols = columns(for: bounds.width, count: count)
-        let colW = max(1, (bounds.width - CGFloat(cols - 1) * spacing) / CGFloat(cols))
-        let rows = (count + cols - 1) / cols
-        var y = bounds.minY
-        for row in 0..<rows {
-            var rowH: CGFloat = 0
-            for col in 0..<cols {
-                let idx = row * cols + col
-                guard idx < count else { break }
-                rowH = max(rowH, subviews[idx].sizeThatFits(ProposedViewSize(width: colW, height: nil)).height)
-            }
-            for col in 0..<cols {
-                let idx = row * cols + col
-                guard idx < count else { break }
-                let x = bounds.minX + CGFloat(col) * (colW + spacing)
-                subviews[idx].place(at: CGPoint(x: x, y: y),
-                                    proposal: ProposedViewSize(width: colW, height: rowH))
-            }
-            y += rowH + spacing
-        }
-    }
-}
-
-/// 自适应多列等高网格：按可用宽度在 `1...maxColumns` 间平滑切换列数，同行等高，末行不足时保持等宽不拉伸。
-struct AdaptiveAutoGridLayout: Layout {
-    let minColumnWidth: CGFloat
-    let maxColumns: Int
-    let spacing: CGFloat
-
-    static func maxColumnsFitting(
-        width: CGFloat?,
-        minColumnWidth: CGFloat,
-        maxColumns: Int,
-        spacing: CGFloat
-    ) -> Int {
+    static func maxColumnsFitting(width: CGFloat?, minColumnWidth: CGFloat, maxColumns: Int, spacing: CGFloat) -> Int {
         let cap = max(1, maxColumns)
         guard let width, width.isFinite else { return cap }
-        let stride = max(1, minColumnWidth + spacing)
-        let fit = Int(((width + spacing) / stride).rounded(.down))
-        return max(1, min(cap, fit))
+        let fit = ((width + spacing) / max(1, minColumnWidth + spacing)).rounded(.down)
+        return Int(min(CGFloat(cap), max(1, fit)))
     }
 
-    static func columns(
-        for width: CGFloat?,
-        itemCount: Int,
-        minColumnWidth: CGFloat,
-        maxColumns: Int,
-        spacing: CGFloat
-    ) -> Int {
-        guard itemCount > 0 else { return 1 }
-        return min(
-            itemCount,
-            maxColumnsFitting(
-                width: width,
-                minColumnWidth: minColumnWidth,
-                maxColumns: maxColumns,
-                spacing: spacing
-            )
-        )
+    static func columns(for width: CGFloat?, itemCount: Int, minColumnWidth: CGFloat,
+                        maxColumns: Int, spacing: CGFloat) -> Int {
+        min(max(1, itemCount), maxColumnsFitting(width: width, minColumnWidth: minColumnWidth,
+                                                maxColumns: maxColumns, spacing: spacing))
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let count = subviews.count
-        guard count > 0 else { return .zero }
-        let cols = Self.columns(
-            for: proposal.width,
-            itemCount: count,
-            minColumnWidth: minColumnWidth,
-            maxColumns: maxColumns,
-            spacing: spacing
-        )
-        let defaultW = CGFloat(cols) * minColumnWidth + CGFloat(max(0, cols - 1)) * spacing
-        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? defaultW
-        let colW = max(1, (totalWidth - CGFloat(cols - 1) * spacing) / CGFloat(cols))
-        let rows = (count + cols - 1) / cols
-        var totalHeight: CGFloat = 0
-        for row in 0..<rows {
-            var rowH: CGFloat = 0
-            for col in 0..<cols {
-                let idx = row * cols + col
-                guard idx < count else { break }
-                let s = subviews[idx].sizeThatFits(ProposedViewSize(width: colW, height: nil))
-                rowH = max(rowH, s.height)
+    func measure(width: CGFloat?, count: Int, size: (Int, CGFloat) -> CGSize) -> Measurement {
+        guard count > 0 else { return Measurement(layout: self, size: .zero, frames: []) }
+
+        func gridWidth(_ columns: Int, _ minimum: CGFloat, _ gap: CGFloat) -> CGFloat {
+            CGFloat(columns) * minimum + CGFloat(columns - 1) * gap
+        }
+
+        func grid(_ width: CGFloat, _ columns: Int, _ gap: CGFloat, equal: Bool = true,
+                  height: CGFloat? = nil) -> Measurement {
+            let cellWidth = max(1, (width - CGFloat(columns - 1) * gap) / CGFloat(columns))
+            var frames = [CGRect]()
+            frames.reserveCapacity(count)
+            var y: CGFloat = 0
+            for start in stride(from: 0, to: count, by: columns) {
+                let row = start..<min(count, start + columns)
+                var rowHeight: CGFloat = 0
+                if start > 0 { y += gap }
+                for index in row {
+                    let h = height ?? size(index, cellWidth).height
+                    rowHeight = max(rowHeight, h)
+                    frames.append(CGRect(x: CGFloat(index - start) * (cellWidth + gap), y: y,
+                                         width: cellWidth, height: h))
+                }
+                if equal && height == nil && columns > 1 {
+                    for index in row { frames[index].size.height = rowHeight }
+                }
+                y += rowHeight
             }
-            totalHeight += rowH + (row > 0 ? spacing : 0)
+            return Measurement(layout: self, size: CGSize(width: width, height: y), frames: frames)
         }
-        return CGSize(width: totalWidth, height: totalHeight)
-    }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let count = subviews.count
-        guard count > 0 else { return }
-        let cols = Self.columns(
-            for: bounds.width,
-            itemCount: count,
-            minColumnWidth: minColumnWidth,
-            maxColumns: maxColumns,
-            spacing: spacing
-        )
-        let colW = max(1, (bounds.width - CGFloat(cols - 1) * spacing) / CGFloat(cols))
-        let rows = (count + cols - 1) / cols
-        var y = bounds.minY
-        for row in 0..<rows {
-            var rowH: CGFloat = 0
-            for col in 0..<cols {
-                let idx = row * cols + col
-                guard idx < count else { break }
-                rowH = max(rowH, subviews[idx].sizeThatFits(ProposedViewSize(width: colW, height: nil)).height)
+        func pair(_ first: CGFloat, _ last: CGFloat, gap: CGFloat, verticalGap: CGFloat,
+                  leadingFixed: Bool = false, divided: Bool = false, equal: Bool = false,
+                  centered: Bool = false, centerStack: Bool = false) -> Measurement {
+            let threshold = first + last + (divided ? 2 * gap + 1 : gap)
+            let width = width ?? threshold
+            guard count == (divided ? 3 : 2) else { return grid(width, 1, verticalGap) }
+            if width < threshold {
+                let w = centerStack ? min(first, width) : width
+                let a = size(0, w)
+                let x = centerStack ? (width - a.width) / 2 : 0
+                let b = size(count - 1, width)
+                var frames = [CGRect(x: x, y: 0, width: w, height: a.height)]
+                if divided { frames.append(.zero) }
+                frames.append(CGRect(x: 0, y: a.height + verticalGap, width: width, height: b.height))
+                return Measurement(layout: self, size: CGSize(width: width, height: a.height + verticalGap + b.height),
+                                   frames: frames)
             }
-            for col in 0..<cols {
-                let idx = row * cols + col
-                guard idx < count else { break }
-                let x = bounds.minX + CGFloat(col) * (colW + spacing)
-                subviews[idx].place(
-                    at: CGPoint(x: x, y: y),
-                    proposal: ProposedViewSize(width: colW, height: rowH)
-                )
+            let widths: [CGFloat]
+            if divided {
+                let w = max(1, (width - 1 - 2 * gap) / 2)
+                widths = [w, 1, w]
+            } else {
+                widths = leadingFixed ? [first, max(1, width - first - gap)] : [max(1, width - last - gap), last]
             }
-            y += rowH + spacing
+            let heights = widths.indices.map { size($0, widths[$0]).height }
+            let rowHeight = heights.max() ?? 0
+            var x: CGFloat = 0
+            let frames = widths.indices.map { index in
+                let h = equal ? rowHeight : heights[index]
+                defer { x += widths[index] + gap }
+                return CGRect(x: x, y: centered ? (rowHeight - h) / 2 : 0, width: widths[index], height: h)
+            }
+            return Measurement(layout: self, size: CGSize(width: width, height: rowHeight), frames: frames)
         }
-    }
-}
 
-/// 带中间竖分隔线的双栏自适应布局：期望 3 个子视图（左栏、Divider、右栏）。
-/// 宽屏横排等分并展示分隔线；窄屏纵排并收起分隔线。
-struct AdaptiveDividedPairLayout: Layout {
-    let minFirstWidth: CGFloat
-    let minSecondWidth: CGFloat
-    let horizontalSpacing: CGFloat
-    let verticalSpacing: CGFloat
-    let dividerWidth: CGFloat = 1
-
-    private var horizontalThreshold: CGFloat {
-        minFirstWidth + minSecondWidth + dividerWidth + horizontalSpacing * 2
-    }
-
-    private func isHorizontal(_ width: CGFloat?) -> Bool {
-        guard let width, width.isFinite else { return true }
-        return width >= horizontalThreshold
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard subviews.count == 3 else {
-            return subviews.first?.sizeThatFits(proposal) ?? .zero
-        }
-        let totalWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? horizontalThreshold
-        if isHorizontal(proposal.width) {
-            let colW = max(1, (totalWidth - dividerWidth - horizontalSpacing * 2) / 2)
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: colW, height: nil))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: dividerWidth, height: nil))
-            let s2 = subviews[2].sizeThatFits(ProposedViewSize(width: colW, height: nil))
-            return CGSize(width: totalWidth, height: max(s0.height, s1.height, s2.height))
-        } else {
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil))
-            let s2 = subviews[2].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil))
-            return CGSize(width: totalWidth, height: s0.height + verticalSpacing + s2.height)
-        }
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard subviews.count == 3 else { return }
-        if isHorizontal(bounds.width) {
-            let colW = max(1, (bounds.width - dividerWidth - horizontalSpacing * 2) / 2)
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: colW, height: nil))
-            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: dividerWidth, height: nil))
-            let s2 = subviews[2].sizeThatFits(ProposedViewSize(width: colW, height: nil))
-            subviews[0].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: colW, height: s0.height))
-            subviews[1].place(at: CGPoint(x: bounds.minX + colW + horizontalSpacing, y: bounds.minY),
-                              proposal: ProposedViewSize(width: dividerWidth, height: s1.height))
-            subviews[2].place(at: CGPoint(x: bounds.minX + colW + horizontalSpacing * 2 + dividerWidth, y: bounds.minY),
-                              proposal: ProposedViewSize(width: colW, height: s2.height))
-        } else {
-            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            subviews[0].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: bounds.width, height: s0.height))
-            subviews[1].place(at: bounds.origin,
-                              proposal: ProposedViewSize(width: 0, height: 0))
-            let s2 = subviews[2].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            subviews[2].place(at: CGPoint(x: bounds.minX, y: bounds.minY + s0.height + verticalSpacing),
-                              proposal: ProposedViewSize(width: bounds.width, height: s2.height))
+        switch style {
+        case let .row(minimum, gap, equal, height, override):
+            let threshold = override ?? gridWidth(count, minimum, gap)
+            let width = width ?? threshold
+            let across = count > 1 && width >= threshold
+            return grid(width, across ? count : 1, gap, equal: equal, height: across ? height : nil)
+        case let .tiles(maximum, fallback, minimum, gap):
+            let full = max(1, min(count, maximum))
+            let threshold = gridWidth(full, minimum, gap)
+            let width = width ?? threshold
+            return grid(width, width >= threshold ? full : max(1, min(count, fallback)), gap)
+        case let .grid(minimum, maximum, gap):
+            let columns = Self.columns(for: width, itemCount: count, minColumnWidth: minimum,
+                                       maxColumns: maximum, spacing: gap)
+            return grid(width ?? gridWidth(columns, minimum, gap), columns, gap)
+        case let .fixedLeading(first, last, gap, verticalGap, alignment, centerStack, equal):
+            return pair(first, last, gap: gap, verticalGap: verticalGap ?? gap, leadingFixed: true,
+                        equal: equal, centered: alignment == .center, centerStack: centerStack)
+        case let .fixedTrailing(first, last, gap, equal):
+            return pair(first, last, gap: gap, verticalGap: gap, equal: equal)
+        case let .divided(first, last, gap, verticalGap):
+            return pair(first, last, gap: gap, verticalGap: verticalGap, divided: true)
         }
     }
 }
 
 // ------------------------------------------------------------------ 懒列表卡片行背景 ----
 
-/// 供 LazyVStack 列表按首/中/尾行拼出统一卡片表面与圆角，替代包裹整张列表的 .clipShape。
-struct CardListRowBackground: View {
+/// 只在列表首尾裁剪悬停高亮，中间行仅填色，避免给整张长列表套遮罩。
+struct CardListRow: ViewModifier {
     let isFirst: Bool
     let isLast: Bool
-    var radius: CGFloat = Metrics.cardRadius
 
-    var body: some View {
-        UnevenRoundedRectangle(
-            topLeadingRadius: isFirst ? radius : 0,
-            bottomLeadingRadius: isLast ? radius : 0,
-            bottomTrailingRadius: isLast ? radius : 0,
-            topTrailingRadius: isFirst ? radius : 0,
-            style: .continuous
-        )
-        .fill(Color.cardSurface)
-    }
-}
-
-/// 仅对首行/末行应用圆角裁剪，中间行保持零遮罩，兼顾悬停高亮不溢出与滚动性能。
-struct CardListRowClip: ViewModifier {
-    let isFirst: Bool
-    let isLast: Bool
-    var radius: CGFloat = Metrics.cardRadius
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
         if isFirst || isLast {
-            content.clipShape(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: isFirst ? radius : 0,
-                    bottomLeadingRadius: isLast ? radius : 0,
-                    bottomTrailingRadius: isLast ? radius : 0,
-                    topTrailingRadius: isFirst ? radius : 0,
-                    style: .continuous
-                )
-            )
+            let top = isFirst ? Metrics.cardRadius : 0
+            let bottom = isLast ? Metrics.cardRadius : 0
+            content.background(Color.cardSurface)
+                .clipShape(UnevenRoundedRectangle(
+                    topLeadingRadius: top, bottomLeadingRadius: bottom,
+                    bottomTrailingRadius: bottom, topTrailingRadius: top, style: .continuous
+                ))
         } else {
-            content
+            content.background(Color.cardSurface)
         }
     }
 }

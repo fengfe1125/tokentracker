@@ -61,58 +61,13 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
-private struct SettingsCategoryBoundsKey: PreferenceKey {
-    static var defaultValue: [SettingsTab: Anchor<CGRect>] { [:] }
-    static func reduce(value: inout [SettingsTab: Anchor<CGRect>],
-                       nextValue: () -> [SettingsTab: Anchor<CGRect>]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-    }
-}
-
-private struct SettingsCategoryPressStyle: ButtonStyle {
-    @Binding var isPressed: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        BodyView(configuration: configuration, isPressed: $isPressed)
-    }
-
-    private struct BodyView: View {
-        let configuration: Configuration
-        @Binding var isPressed: Bool
-
-        var body: some View {
-            configuration.label
-                .onChange(of: configuration.isPressed) { _, value in
-                    isPressed = value
-                }
-                .onDisappear {
-                    if isPressed { isPressed = false }
-                }
-        }
-    }
-}
-
 struct SettingsPanelView: View {
     @ObservedObject private var language = LanguageManager.shared
     @AppStorage(SettingsTab.storageKey) private var tabRaw = SettingsTab.general.rawValue
-    @ObservedObject var state: AppState
+    @Bindable var state: AppState
     @StateObject private var updater = UpdaterModel()
-    @State private var hoveredTab: SettingsTab?
-    @State private var pressedTab: SettingsTab?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var tab: SettingsTab { SettingsTab.resolve(tabRaw) }
-
-    private func select(_ next: SettingsTab) {
-        tabRaw = next.rawValue
-    }
-
-    private func binding(_ key: String) -> Binding<Bool> {
-        Binding(
-            get: { (state.settings[key] as? NSNumber)?.boolValue ?? false },
-            set: { state.updateSetting(key: key, value: $0) }
-        )
-    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -137,89 +92,27 @@ struct SettingsPanelView: View {
         }
     }
 
-    /// 左侧分类：图标方块 + 名称，选中为浮起中性卡片胶囊，弹簧滑动切换。
     private var categoryList: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(SettingsTab.allCases) { item in
-                    let selected = tab == item
-                    let pressed = pressedTab == item
-                    Button { select(item) } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: item.symbol)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 22, height: 22)
-                                .background(item.tint.gradient,
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            Text(item.title)
-                                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.82))
-                                .fontWeight(selected ? .medium : .regular)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .scaleEffect(pressed ? 0.98 : 1.0)
-                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82),
-                                   value: pressed)
-                    }
-                    .buttonStyle(SettingsCategoryPressStyle(isPressed: Binding(
-                        get: { pressedTab == item },
-                        set: { active in
-                            if active {
-                                pressedTab = item
-                            } else if pressedTab == item {
-                                pressedTab = nil
-                            }
-                        }
-                    )))
-                    .anchorPreference(key: SettingsCategoryBoundsKey.self, value: .bounds) { [item: $0] }
-                    .onHover { hovering in
-                        if hovering {
-                            hoveredTab = item
-                        } else if hoveredTab == item {
-                            hoveredTab = nil
-                        }
-                    }
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+            SlidingPicker(
+                selection: Binding(get: { tab }, set: { tabRaw = $0.rawValue }),
+                options: SettingsTab.allCases.map { SegmentedOption(value: $0, title: $0.title) },
+                axis: .vertical, shape: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            ) { option, selected, _ in
+                HStack(spacing: 10) {
+                    Image(systemName: option.value.symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(option.value.tint.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Text(option.title)
+                        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.82))
+                        .fontWeight(selected ? .medium : .regular)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
-            }
-            .backgroundPreferenceValue(SettingsCategoryBoundsKey.self) { anchors in
-                GeometryReader { proxy in
-                    ZStack(alignment: .topLeading) {
-                        ZStack(alignment: .topLeading) {
-                            if let hoveredTab, hoveredTab != tab, let anchor = anchors[hoveredTab] {
-                                let rect = proxy[anchor]
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(Color.primary.opacity(0.05))
-                                    .frame(width: rect.width, height: rect.height)
-                                    .offset(x: rect.minX, y: rect.minY)
-                                    .id(hoveredTab)
-                                    .transition(.opacity)
-                            }
-                        }
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredTab)
-
-                        if let anchor = anchors[tab] {
-                            let rect = proxy[anchor]
-                            let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            shape
-                                .fill(PageControl.pillSurface)
-                                .overlay(shape.strokeBorder(PageControl.pillBorder, lineWidth: 0.5))
-                                .shadow(color: PageControl.pillShadow, radius: 2, x: 0, y: 1)
-                                .frame(width: rect.width, height: rect.height)
-                                .scaleEffect(pressedTab == tab ? 0.98 : 1.0)
-                                .offset(x: rect.minX, y: rect.minY)
-                                .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.84),
-                                           value: tab)
-                                .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82),
-                                           value: pressedTab == tab)
-                        }
-                    }
-                }
-                .allowsHitTesting(false)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
             }
             .padding(12)
         }
@@ -307,23 +200,14 @@ struct SettingsPanelView: View {
             SettingsDivider()
             SettingsRow(L10n.text("自动扫描间隔")) {
                 SettingsMenuPicker(title: scanIntervalTitle) {
-                    Picker(L10n.text("刷新间隔"), selection: Binding(
-                        get: { state.scanIntervalSeconds },
-                        set: { state.updateSetting(key: "scan_interval", value: $0) }
-                    )) {
-                        Text("30s").tag(30)
-                        Text(L10n.text("1分钟")).tag(60)
-                        Text(L10n.text("5分钟")).tag(300)
-                        Text(L10n.text("10分钟")).tag(600)
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
+                    ScanIntervalPicker(state: state)
+                        .labelsHidden()
                 }
             }
             SettingsDivider()
             SettingsToggle(L10n.text("大数以「亿」显示"),
                            detail: L10n.text("中文使用万／亿；英文使用 K/M/B。"),
-                           isOn: binding("unit_yi"))
+                           isOn: state.boolSetting("unit_yi"))
                 .disabled(L10n.isEnglish)
         }
     }

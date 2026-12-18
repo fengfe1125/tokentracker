@@ -4,7 +4,7 @@ import TokenTrackerCore
 
 struct UsageHeatmapView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model: UsageHeatmapModel
+    let model: UsageHeatmapModel
     let yi: Bool
     @State private var slowLoading = false
 
@@ -46,7 +46,6 @@ struct UsageHeatmapView: View {
             try? await Task.sleep(for: .milliseconds(250))
             if !Task.isCancelled { slowLoading = true }
         }
-        .onAppear { if model.chart == nil { model.refresh() } }
     }
 
     private func rangeText(_ chart: UsageHeatmap) -> String {

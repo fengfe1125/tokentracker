@@ -1,4 +1,4 @@
-import Combine
+import Observation
 import Foundation
 import TokenTrackerCore
 
@@ -126,21 +126,22 @@ private final class HeatmapLoader: @unchecked Sendable {
 }
 
 @MainActor
-final class UsageHeatmapModel: ObservableObject {
+@Observable
+final class UsageHeatmapModel {
     /// Set by AppState from the overview range before each refresh.
-    @Published var request = HeatmapRequest()
-    @Published private(set) var chart: UsageHeatmap?
-    @Published private(set) var loadedRequest: HeatmapRequest?
-    @Published private(set) var loading = false
-    @Published private(set) var failed = false
+    var request = HeatmapRequest()
+    private(set) var chart: UsageHeatmap?
+    private(set) var loadedRequest: HeatmapRequest?
+    private(set) var loading = false
+    private(set) var failed = false
     private let queue = DispatchQueue(label: "tokentracker.heatmap", qos: .userInitiated)
     private let loader: HeatmapLoader
-    private var generation = 0
-    private var cancellation: ExportCancellation?
-    private var cachedVersion: Int64?
-    private var cachedZone: String?
-    private var cachedHour: Date?
-    private var cachedCharts: [HeatmapRequest: UsageHeatmap] = [:]
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var cancellation: ExportCancellation?
+    @ObservationIgnored private var cachedVersion: Int64?
+    @ObservationIgnored private var cachedZone: String?
+    @ObservationIgnored private var cachedHour: Date?
+    @ObservationIgnored private var cachedCharts: [HeatmapRequest: UsageHeatmap] = [:]
     init(path: String) { loader = HeatmapLoader(path: path) }
 
     /// 命中当前小时的主线程热力图缓存时立即切换展示，随后仍由后台按 PRAGMA data_version 校验更新。

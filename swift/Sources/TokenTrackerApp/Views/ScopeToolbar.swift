@@ -54,7 +54,7 @@ enum ScopeRange {
 struct ScopeBar<Leading: View>: View {
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject private var sidebar = SidebarPreferences.shared
-    @ObservedObject var state: AppState
+    @Bindable var state: AppState
     @ViewBuilder var leading: () -> Leading
 
     /// 顺序与隐藏沿用设置里的 Agent 列表；当前选中的即使被隐藏也保留
@@ -128,7 +128,8 @@ struct ScopeBar<Leading: View>: View {
 
 struct PreviousPeriodButton: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    let state: AppState
+    var compact = false
 
     var body: some View {
         let period = UsagePeriod(key: state.range)
@@ -139,11 +140,14 @@ struct PreviousPeriodButton: View {
                 state.range = next
             }
         } label: {
-            Label(L10n.text("上一周期"), systemImage: "chevron.left")
-                .font(.system(size: PageControl.fontSize, weight: .medium))
-                .padding(.horizontal, 11)
-                .frame(height: PageControl.height)
-                .contentShape(Capsule())
+            let label = Label(L10n.text("上一周期"), systemImage: "chevron.left")
+            Group {
+                if compact { label.labelStyle(.iconOnly) } else { label }
+            }
+            .font(.system(size: PageControl.fontSize, weight: .medium))
+            .padding(.horizontal, 11)
+            .frame(height: PageControl.height)
+            .contentShape(Capsule())
         }
         .buttonStyle(PagePillButtonStyle(activeTint: (period?.offset ?? 0) > 0 ? .brand : nil))
         .fixedSize()

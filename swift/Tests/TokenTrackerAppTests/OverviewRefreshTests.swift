@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 import XCTest
 @testable import TokenTrackerApp
@@ -7,10 +7,7 @@ import XCTest
 
 @MainActor
 final class OverviewRefreshTests: XCTestCase {
-    func testRangeChangeRefreshesStatisticsAndInsightsWithoutViewObserver() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+    private func previewState(in directory: URL) -> AppState {
         let keys = ["TT_UI_PREVIEW", "TOKENTRACKER_SETTINGS", "TOKENTRACKER_PRICES"]
         let previous = keys.map { ProcessInfo.processInfo.environment[$0] }
         setenv(keys[0], "1", 1)
@@ -20,33 +17,123 @@ final class OverviewRefreshTests: XCTestCase {
         for (key, value) in zip(keys, previous) {
             if let value { setenv(key, value, 1) } else { unsetenv(key) }
         }
+        return state
+    }
+
+    /// updatedAt 只在最终快照提交后改变。等待该次提交，再校验实际值。
+    private func expectUpdate(_ state: AppState, _ reason: String) -> XCTestExpectation {
+        let done = expectation(description: reason)
+        withObservationTracking { _ = state.updatedAt } onChange: { done.fulfill() }
+        return done
+    }
+
+    func testUnrelatedLiveTrafficDoesNotInvalidateNavigationOrQuotaGroups() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = previewState(in: directory)
+
+        let navigation = expectation(description: "navigation changed")
+        let quotas = expectation(description: "account groups changed")
+        let live = expectation(description: "live data changed")
+        withObservationTracking { _ = state.selection } onChange: { navigation.fulfill() }
+        withObservationTracking { _ = state.quotas.groups } onChange: { quotas.fulfill() }
+        withObservationTracking { _ = state.liveSessions } onChange: { live.fulfill() }
+        state.liveSessions = [LiveSessionSnapshot(tool: "codex", sessionID: "test", title: "Test",
+            project: "", model: "", phase: .generating, lastActivityAtMs: 1)]
+        state.selection = .accounts
+        state.subscriptionCards = []
+        await fulfillment(of: [live, navigation, quotas], timeout: 1, enforceOrder: true)
+        XCTAssertTrue(state.quotas.groups.isEmpty)
+    }
+
+    func testNavigationOnlyRequestsDataForTheNewPage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = previewState(in: directory)
+
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        try state.readStore.putEvent(tool: "claude", srcKey: "a", sessionID: "a", ts: now, input: 10)
+        let initial = expectUpdate(state, "Startup")
+        state.refreshVisibleData()
+        let ready = expectation(description: "Summary analysis")
+        withObservationTracking { _ = state.insights.analyticsLoading } onChange: { ready.fulfill() }
+        await fulfillment(of: [initial, ready], timeout: 5)
+
+        state.refreshOnNavigation()
+        for page in [NavSelection.ports, .settings] {
+            state.selection = page
+            state.refreshOnNavigation()
+            XCTAssertFalse(state.insights.analyticsLoading)
+            XCTAssertFalse(state.dataLoading)
+        }
+        let settings = state.page
+        state.usageTab = .models
+        XCTAssertEqual(settings, state.page)
+        state.selection = .usage
+        state.usageTab = .projects
+        state.refreshOnNavigation()
+        XCTAssertTrue(state.insights.busy)
+        XCTAssertFalse(state.dataLoading)
+        let projects = expectation(description: "Project list")
+        withObservationTracking { _ = state.insights.busy } onChange: { projects.fulfill() }
+        await fulfillment(of: [projects], timeout: 5)
+        XCTAssertEqual(state.insights.projects.first?.totals.tokens, 10)
+        state.refreshOnNavigation()
+        XCTAssertFalse(state.insights.busy)
+
+        let models = expectUpdate(state, "Model rows")
+        state.usageTab = .models
+        state.refreshOnNavigation()
+        await fulfillment(of: [models], timeout: 5)
+        XCTAssertEqual(state.modelRows.first?.stats.tokens, 10)
+        XCTAssertFalse(state.insights.busy)
+        state.selection = .reports
+        state.refreshOnNavigation()
+        let reports = expectation(description: "Weekly report query")
+        withObservationTracking { _ = state.insights.reports } onChange: { reports.fulfill() }
+        await fulfillment(of: [reports], timeout: 5)
+        XCTAssertFalse(state.dataLoading)
+    }
+
+    func testDirectDetailStaysOpenWhenItsSessionFallsOutsideCurrentResults() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = previewState(in: directory)
+        let live = LiveSessionSnapshot(tool: "codex", sessionID: "new", title: "Working",
+            project: "demo", model: "", phase: .generating, lastActivityAtMs: 1)
+        state.openLiveSession(live)
+        XCTAssertEqual(state.selectedSession?.title, "Working")
+        state.sessionRows = []
+        XCTAssertEqual(state.selectedSession?.id, live.id)
+        XCTAssertTrue(state.visibleSessionRows.isEmpty)
+        state.closeDetail()
+        XCTAssertNil(state.selectedSession)
+    }
+
+    func testRangeChangeRefreshesStatisticsAndInsightsWithoutViewObserver() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = previewState(in: directory)
         let now = Date()
         let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
         try state.readStore.putEvent(tool: "codex", srcKey: "today", ts: Int64(now.timeIntervalSince1970 * 1000), input: 10)
         try state.readStore.putEvent(tool: "dsh", srcKey: "yesterday", ts: Int64(yesterday.timeIntervalSince1970 * 1000), input: 20)
 
-        let day = expectation(description: "Today statistics refreshed after changing the selected range")
-        var subscription = state.$updatedAt.dropFirst().sink { _ in
-            if state.statTotal.tokens == 10 { day.fulfill() }
-        }
+        let day = expectUpdate(state, "Today statistics refreshed after changing the selected range")
         state.range = "day"
         XCTAssertEqual(state.insights.query.start, UsageQuery.period("day").start)
         await fulfillment(of: [day], timeout: 3)
-        subscription.cancel()
+        XCTAssertEqual(state.statTotal.tokens, 10)
         XCTAssertEqual(state.loadedRange, "day")
         XCTAssertFalse(state.dataLoading)
 
-
-        let latest = expectation(description: "Rapid changes publish only the final range")
-        subscription = state.$updatedAt.dropFirst().sink { _ in
-            XCTAssertEqual(state.statTotal.tokens, 30)
-            latest.fulfill()
-        }
+        let latest = expectUpdate(state, "Rapid changes publish only the final range")
         state.range = "all"
         state.range = "day"
         state.range = "week"
         await fulfillment(of: [latest], timeout: 3)
-        subscription.cancel()
+        XCTAssertEqual(state.statTotal.tokens, 30)
         XCTAssertEqual(state.insights.query.start, UsageQuery.period("week").start)
     }
 
@@ -70,15 +157,7 @@ final class OverviewRefreshTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let keys = ["TT_UI_PREVIEW", "TOKENTRACKER_SETTINGS", "TOKENTRACKER_PRICES"]
-        let previous = keys.map { ProcessInfo.processInfo.environment[$0] }
-        setenv(keys[0], "1", 1)
-        setenv(keys[1], directory.appendingPathComponent("settings.json").path, 1)
-        setenv(keys[2], directory.appendingPathComponent("prices.json").path, 1)
-        let state = AppState(dbPath: directory.appendingPathComponent("usage.db").path)
-        for (key, value) in zip(keys, previous) {
-            if let value { setenv(key, value, 1) } else { unsetenv(key) }
-        }
+        let state = previewState(in: directory)
         // 预览模式自带虚构订阅卡片；再覆盖截图同款高密度组合（Codex + Antigravity 4 项 + DeepSeek）和空状态
         let now = Date()
         let denseCards: [SubscriptionCard] = [
@@ -122,6 +201,23 @@ final class OverviewRefreshTests: XCTestCase {
             XCTAssertTrue(size.height.isFinite)
             XCTAssertGreaterThan(size.height, 100)
             XCTAssertLessThan(size.height, 760)
+            let limited = NSHostingView(rootView: MenuBarPanelView(state: state, actions: MenuBarPanelActions())
+                .frame(maxHeight: 350))
+            XCTAssertEqual(limited.fittingSize.height, min(350, size.height), accuracy: 1)
+            if size.height > 350 {
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: limited.fittingSize),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+                window.contentView = limited
+                defer { window.contentView = nil }
+                window.layoutIfNeeded()
+                limited.layoutSubtreeIfNeeded()
+                func scrollView(in view: NSView) -> NSScrollView? {
+                    if let scroll = view as? NSScrollView { return scroll }
+                    return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+                }
+                let scroll = try XCTUnwrap(scrollView(in: limited))
+                XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).frame.height, scroll.contentSize.height)
+            }
         }
 
         guard let outDir = ProcessInfo.processInfo.environment["TT_VERIFY_QUOTA_UI_DIR"],
@@ -238,42 +334,28 @@ final class OverviewRefreshTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let keys = ["TT_UI_PREVIEW", "TOKENTRACKER_SETTINGS", "TOKENTRACKER_PRICES"]
-        let previous = keys.map { ProcessInfo.processInfo.environment[$0] }
-        setenv(keys[0], "1", 1)
-        setenv(keys[1], directory.appendingPathComponent("settings.json").path, 1)
-        setenv(keys[2], directory.appendingPathComponent("prices.json").path, 1)
-        let state = AppState(dbPath: directory.appendingPathComponent("usage.db").path)
-        for (key, value) in zip(keys, previous) {
-            if let value { setenv(key, value, 1) } else { unsetenv(key) }
-        }
+        let state = previewState(in: directory)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         try state.readStore.putEvent(tool: "codex", srcKey: "a", sessionID: "s-codex", ts: now, input: 10)
         try state.readStore.putEvent(tool: "dsh", srcKey: "b", sessionID: "s-dsh", ts: now, input: 20)
 
-        let filtered = expectation(description: "Only the selected agent is counted")
-        var subscription = state.$updatedAt.dropFirst().sink { _ in
-            if state.statTotal.tokens == 20 { filtered.fulfill() }
-        }
+        let filtered = expectUpdate(state, "Only the selected agent is counted")
         state.agentFilter = "dsh"
         // 同一次赋值同步到项目查询和活动页，不需要各页再选一遍
         XCTAssertEqual(state.insights.query.tool, "dsh")
         XCTAssertEqual(state.activityPage.agent, "dsh")
         await fulfillment(of: [filtered], timeout: 3)
-        subscription.cancel()
+        XCTAssertEqual(state.statTotal.tokens, 20)
         XCTAssertEqual(state.sessionRows.map(\.sessionID), ["s-dsh"])
         XCTAssertEqual(state.dailyRows.map(\.tool), ["dsh"])
         // 菜单栏的今日量不受筛选影响
         XCTAssertEqual(state.today?.tokens, 30)
         XCTAssertEqual(state.todayHours.reduce(0, +), 30)
 
-        let cleared = expectation(description: "Clearing the filter restores every agent")
-        subscription = state.$updatedAt.dropFirst().sink { _ in
-            if state.statTotal.tokens == 30 { cleared.fulfill() }
-        }
+        let cleared = expectUpdate(state, "Clearing the filter restores every agent")
         state.agentFilter = nil
         await fulfillment(of: [cleared], timeout: 3)
-        subscription.cancel()
+        XCTAssertEqual(state.statTotal.tokens, 30)
         XCTAssertNil(state.insights.query.tool)
         XCTAssertNil(state.activityPage.agent)
 
@@ -297,28 +379,17 @@ final class OverviewRefreshTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let keys = ["TT_UI_PREVIEW", "TOKENTRACKER_SETTINGS", "TOKENTRACKER_PRICES"]
-        let previous = keys.map { ProcessInfo.processInfo.environment[$0] }
-        setenv(keys[0], "1", 1)
-        setenv(keys[1], directory.appendingPathComponent("settings.json").path, 1)
-        setenv(keys[2], directory.appendingPathComponent("prices.json").path, 1)
-        let state = AppState(dbPath: directory.appendingPathComponent("usage.db").path)
-        for (key, value) in zip(keys, previous) {
-            if let value { setenv(key, value, 1) } else { unsetenv(key) }
-        }
+        let state = previewState(in: directory)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for (index, session) in ["newest", "middle", "oldest"].enumerated() {
             try state.readStore.putEvent(tool: "codex", srcKey: session, sessionID: session,
                                          ts: now - Int64(index) * 60_000, input: 10)
         }
-        let loaded = expectation(description: "Sessions loaded")
-        let subscription = state.$updatedAt.dropFirst().sink { _ in
-            if state.sessionRows.count == 3 { loaded.fulfill() }
-        }
+        let loaded = expectUpdate(state, "Sessions loaded")
         state.selection = .usage
         state.refreshVisibleData()
         await fulfillment(of: [loaded], timeout: 3)
-        subscription.cancel()
+        XCTAssertEqual(state.sessionRows.count, 3)
 
         // 没有选中会话时不进入详情
         state.showSessionDetail()
@@ -341,8 +412,7 @@ final class OverviewRefreshTests: XCTestCase {
         state.selection = .sessions
         state.setSessionRemoved("codex|middle", true)
         state.sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .forward)]
-        let sorted = state.sessionRows.map(SessionRowModel.init).sorted(using: state.sessionSortOrder)
-        let visible = state.visibleSessions(sorted).map(\.id)
+        let visible = state.visibleSessionRows.map(\.id)
         XCTAssertEqual(visible, ["codex|oldest", "codex|newest"])
         state.selectedSessionID = visible.first
         state.showSessionDetail(tab: "conversation", visibleIDs: visible)
@@ -353,7 +423,7 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertEqual(state.selectedSessionID, "codex|oldest")
         state.closeDetail()
         state.showingRemovedSessions = true
-        let removed = state.visibleSessions(sorted).map(\.id)
+        let removed = state.visibleSessionRows.map(\.id)
         XCTAssertEqual(removed, ["codex|middle"])
         state.selectedSessionID = removed.first
         state.showSessionDetail(visibleIDs: removed)
@@ -361,9 +431,9 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertFalse(state.canStepSession(by: 1))
         state.closeDetail()
         state.setSessionRemoved("codex|middle", false)
-        XCTAssertTrue(state.visibleSessions(sorted).isEmpty)
+        XCTAssertTrue(state.visibleSessionRows.isEmpty)
         state.showingRemovedSessions = false
-        XCTAssertEqual(state.visibleSessions(sorted).map(\.id), ["codex|oldest", "codex|middle", "codex|newest"])
+        XCTAssertEqual(state.visibleSessionRows.map(\.id), ["codex|oldest", "codex|middle", "codex|newest"])
         state.selectedSessionID = "codex|middle"
         state.showSessionDetail()
 
@@ -385,15 +455,7 @@ final class OverviewRefreshTests: XCTestCase {
         let jsonl = directory.appendingPathComponent("s-today.jsonl")
         try Data("{\"cwd\":\"\(directory.path)\"}\n".utf8).write(to: jsonl)
 
-        let keys = ["TT_UI_PREVIEW", "TOKENTRACKER_SETTINGS", "TOKENTRACKER_PRICES"]
-        let previous = keys.map { ProcessInfo.processInfo.environment[$0] }
-        setenv(keys[0], "1", 1)
-        setenv(keys[1], directory.appendingPathComponent("settings.json").path, 1)
-        setenv(keys[2], directory.appendingPathComponent("prices.json").path, 1)
-        let state = AppState(dbPath: directory.appendingPathComponent("usage.db").path)
-        for (key, value) in zip(keys, previous) {
-            if let value { setenv(key, value, 1) } else { unsetenv(key) }
-        }
+        let state = previewState(in: directory)
 
         let now = Date()
         let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
@@ -404,30 +466,23 @@ final class OverviewRefreshTests: XCTestCase {
                                      ts: Int64(yesterday.timeIntervalSince1970 * 1000), input: 20)
 
         // 首次在概览加载默认「近 7 天」
-        let initialData = expectation(description: "Initial week overview loaded")
+        let initialData = expectUpdate(state, "Initial week overview loaded")
         let initialHeatmap = expectation(description: "Initial week heatmap loaded")
         let initialExplanation = expectation(description: "Initial explanation loaded")
-        var subs: [AnyCancellable] = []
-        subs.append(state.$updatedAt.dropFirst().sink { _ in
-            if state.loadedRange == "week", state.statTotal.tokens == 30 { initialData.fulfill() }
-        })
-        subs.append(state.heatmap.$loading.dropFirst().filter { !$0 }.prefix(1).sink { _ in
-            initialHeatmap.fulfill()
-        })
-        subs.append(state.insights.$explanation.compactMap { $0 }.prefix(1).sink { _ in
-            initialExplanation.fulfill()
-        })
+        withObservationTracking { _ = state.insights.explanation } onChange: { initialExplanation.fulfill() }
         state.refreshVisibleData()
+        withObservationTracking { _ = state.heatmap.loading } onChange: { initialHeatmap.fulfill() }
         await fulfillment(of: [initialData, initialHeatmap, initialExplanation], timeout: 5)
-        subs.removeAll()
+        XCTAssertEqual(state.loadedRange, "week")
+        XCTAssertEqual(state.statTotal.tokens, 30)
+        XCTAssertFalse(state.heatmap.loading)
 
         let baselineExplanation = try XCTUnwrap(state.insights.explanation)
         // 概览页使用轻量会话查询，避免切范围做磁盘路径解析
         XCTAssertEqual(state.sessionRows.first(where: { $0.sessionID == "s-today" })?.filePath, "")
 
         // 首次从「近 7 天」切到「今天」：主指标与热力图同步直出、不闪 loading、不清空底部 explanation
-        let dayValidated = expectation(description: "Day switch validated")
-        let daySub = state.$updatedAt.dropFirst().prefix(1).sink { _ in dayValidated.fulfill() }
+        let dayValidated = expectUpdate(state, "Day switch validated")
         state.range = "day"
         XCTAssertEqual(state.loadedRange, "day")
         XCTAssertEqual(state.statTotal.tokens, 10)
@@ -437,11 +492,9 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertFalse(state.dataLoading)
         XCTAssertEqual(state.insights.explanation?.status, baselineExplanation.status)
         await fulfillment(of: [dayValidated], timeout: 5)
-        daySub.cancel()
 
         // 切回「近 7 天」同样同步直出
-        let weekValidated = expectation(description: "Week switch validated")
-        let weekSub = state.$updatedAt.dropFirst().prefix(1).sink { _ in weekValidated.fulfill() }
+        let weekValidated = expectUpdate(state, "Week switch validated")
         state.range = "week"
         XCTAssertEqual(state.loadedRange, "week")
         XCTAssertEqual(state.statTotal.tokens, 30)
@@ -450,31 +503,20 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertEqual(state.heatmap.chart?.totalTokens, 30)
         XCTAssertFalse(state.dataLoading)
         await fulfillment(of: [weekValidated], timeout: 5)
-        weekSub.cancel()
 
         // 写入新事件后切回「今天」，后台必须按 PRAGMA data_version 失效缓存并刷新新值
         try state.readStore.putEvent(tool: "claude", srcKey: "\(jsonl.path)|1", sessionID: "s-today",
                                      ts: Int64(now.timeIntervalSince1970 * 1000), input: 7)
-        let refreshedDay = expectation(description: "Day invalidated after write")
-        let refreshSub = state.$updatedAt.dropFirst().sink { _ in
-            if state.statTotal.tokens == 17 { refreshedDay.fulfill() }
-        }
+        let refreshedDay = expectUpdate(state, "Day invalidated after write")
         state.range = "day"
         await fulfillment(of: [refreshedDay], timeout: 5)
-        refreshSub.cancel()
         XCTAssertEqual(state.statTotal.tokens, 17)
 
         // 切到「顶栏 → 会话」后，加载完整元数据（含文件路径与存在标记）
-        let fullSessionsLoaded = expectation(description: "Sessions tab loads full metadata")
-        let sessionSub = state.$updatedAt.dropFirst().sink { _ in
-            if state.sessionRows.first(where: { $0.sessionID == "s-today" })?.filePath == jsonl.path {
-                fullSessionsLoaded.fulfill()
-            }
-        }
+        let fullSessionsLoaded = expectUpdate(state, "Sessions tab loads full metadata")
         state.selection = .sessions
         state.refreshVisibleData()
         await fulfillment(of: [fullSessionsLoaded], timeout: 5)
-        sessionSub.cancel()
         let todayRow = try XCTUnwrap(state.sessionRows.first(where: { $0.sessionID == "s-today" }))
         XCTAssertEqual(todayRow.filePath, jsonl.path)
         XCTAssertTrue(todayRow.fileExists)

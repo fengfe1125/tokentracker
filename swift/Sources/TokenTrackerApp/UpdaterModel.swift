@@ -75,8 +75,8 @@ final class UpdaterModel: ObservableObject {
         }
         stage = .downloading(0)
         let installer = self.installer
-        Task {
-            let progress: @Sendable (Double) -> Void = { value in
+        Task { [self] in
+            let progress: @Sendable (Double) -> Void = { [weak self] value in
                 Task { @MainActor [weak self] in
                     if case .downloading = self?.stage { self?.stage = .downloading(value) }
                 }

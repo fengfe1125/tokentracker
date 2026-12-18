@@ -1,5 +1,5 @@
 import XCTest
-import Combine
+import Observation
 @testable import TokenTrackerApp
 @testable import TokenTrackerCore
 
@@ -34,14 +34,12 @@ final class AccountWallTests: XCTestCase {
         for percent in [22, 47] {
             try write(percent)
             let loaded = expectation(description: "Local quota \(percent)")
-            let token = state.$subscriptionCards.sink { cards in
-                if cards.first(where: { $0.usesClaudeLocalQuota })?.snapshot.windows.first?.usedPercent == Double(percent) {
-                    loaded.fulfill()
-                }
-            }
+            withObservationTracking { _ = state.subscriptionCards } onChange: { loaded.fulfill() }
             if percent == 22 { state.claudeLocalQuotaEnabled = true } else { state.refreshQuotas(force: true) }
             await fulfillment(of: [loaded], timeout: 3)
-            token.cancel()
+            XCTAssertEqual(state.subscriptionCards.first(where: { $0.usesClaudeLocalQuota })?
+                .snapshot.windows.first?.usedPercent, Double(percent))
+            XCTAssertEqual(state.quotas.groups.map(\.id), SubscriptionCardGroup.group(state.subscriptionCards).map(\.id))
         }
         state.refreshQuotas()
         state.claudeLocalQuotaEnabled = false

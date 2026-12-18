@@ -11,18 +11,15 @@ import Charts
 import SwiftUI
 import TokenTrackerCore
 
-/// 汇总指标：四个指标块 + 一行构成 + 一行统计覆盖。项目、报告和数据健康共用。
-struct TotalsView: View {
-    @ObservedObject private var language = LanguageManager.shared
-    @Environment(\.unitYi) private var yi
+/// 项目、报告和模型都以同样的方式展示缓存命中率、加权输出速度与首帧延迟。
+struct UsageSummaryTiles<Leading: View>: View {
     let totals: UsageTotals
+    @ViewBuilder let leading: () -> Leading
 
     private var cacheHitRate: Double? {
         let inputSide = totals.input + totals.cacheRead + totals.cacheWrite
         return inputSide > 0 ? Double(totals.cacheRead) / Double(inputSide) * 100 : nil
     }
-
-    private func compact(_ value: Int64) -> String { UIFormat.compact(value, yi: yi) }
 
     private var speedCaption: String {
         guard totals.timedEvents > 0, totals.records > 0 else { return L10n.text("无计时样本") }
@@ -34,34 +31,43 @@ struct TotalsView: View {
         return L10n.text("\(totals.ttftEvents)/\(totals.records) 样本")
     }
 
-    @ViewBuilder
-    private var tiles: some View {
-        Group {
-            StatTile(title: L10n.text("真实消耗 Tokens"), value: compact(totals.tokens),
-                     caption: totals.tokens.formatted(.number))
-            StatTile(title: L10n.text("费用合计"), value: UIFormat.costLabel(totals),
-                     caption: L10n.text("含估算，非订阅账单"))
-            StatTile(title: L10n.text("会话"), value: totals.sessions.formatted(.number),
-                     caption: L10n.text("\(totals.records.formatted(.number)) 条用量记录"))
-            StatTile(title: L10n.text("缓存命中率"), value: UIFormat.percent(cacheHitRate)) {
-                MeterBar(fraction: (cacheHitRate ?? 0) / 100).padding(.top, 5)
+    var body: some View {
+        AdaptiveLayout(.tiles(maxColumns: 6, fallbackColumns: 2,
+                              minColumnWidth: 118, spacing: Metrics.gridSpacing)) {
+            Group {
+                leading()
+                StatTile(title: L10n.text("缓存命中率"), value: UIFormat.percent(cacheHitRate)) {
+                    MeterBar(fraction: (cacheHitRate ?? 0) / 100).padding(.top, 5)
+                }
+                StatTile(title: L10n.text("输出速度"), value: UIFormat.tokenSpeed(totals.outputTokensPerSecond),
+                         caption: speedCaption)
+                    .help(UIFormat.speedTooltip(timedEvents: totals.timedEvents, totalEvents: totals.records))
+                StatTile(title: L10n.text("首帧延迟"), value: UIFormat.ttft(totals.averageTtftMs),
+                         caption: ttftCaption)
+                    .help(UIFormat.ttftTooltip(ttftEvents: totals.ttftEvents, totalEvents: totals.records))
             }
-            StatTile(title: L10n.text("输出速度"), value: UIFormat.tokenSpeed(totals.outputTokensPerSecond),
-                     caption: speedCaption)
-                .help(UIFormat.speedTooltip(timedEvents: totals.timedEvents, totalEvents: totals.records))
-            StatTile(title: L10n.text("首帧延迟"), value: UIFormat.ttft(totals.averageTtftMs),
-                     caption: ttftCaption)
-                .help(UIFormat.ttftTooltip(ttftEvents: totals.ttftEvents, totalEvents: totals.records))
+            .frame(maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxHeight: .infinity, alignment: .topLeading)
     }
+}
+
+/// 项目、报告和数据健康共用的汇总与统计覆盖。
+struct TotalsView: View {
+    @ObservedObject private var language = LanguageManager.shared
+    @Environment(\.unitYi) private var yi
+    let totals: UsageTotals
+
+    private func compact(_ value: Int64) -> String { UIFormat.compact(value, yi: yi) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 放得下就一行六块；窄处（如报告页右栏）退成 2 列，数字不被压缩
-            AdaptiveTileGridLayout(maxColumns: 6, fallbackColumns: 2,
-                                   minColumnWidth: 118, spacing: Metrics.gridSpacing) {
-                tiles
+            UsageSummaryTiles(totals: totals) {
+                StatTile(title: L10n.text("真实消耗 Tokens"), value: compact(totals.tokens),
+                         caption: totals.tokens.formatted(.number))
+                StatTile(title: L10n.text("费用合计"), value: UIFormat.costLabel(totals),
+                         caption: L10n.text("含估算，非订阅账单"))
+                StatTile(title: L10n.text("会话"), value: totals.sessions.formatted(.number),
+                         caption: L10n.text("\(totals.records.formatted(.number)) 条用量记录"))
             }
             Text(L10n.text("非缓存输入 \(compact(totals.input)) · 输出 \(compact(totals.output)) · 缓存读 \(compact(totals.cacheRead)) · 缓存写 \(compact(totals.cacheWrite))"))
                 .font(.caption.monospacedDigit())
@@ -82,7 +88,7 @@ func projectDisplayName(_ project: ProjectSummary) -> String {
 
 struct ProjectsView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model: InsightsModel
+    @Bindable var model: InsightsModel
     /// 清除自定义日期后，让全局范围重新接管
     var resetRange: () -> Void = {}
     @Environment(\.unitYi) private var yi
@@ -165,7 +171,7 @@ struct ProjectsView: View {
                 }
             }
         }
-        .onChange(of: model.busy) { _, busy in
+        .onChange(of: model.busy, initial: true) { _, busy in
             if !busy, model.query.projectID != nil, let project = model.projects.first {
                 if selected?.id != project.id { rename = project.name }
                 selected = project
@@ -173,10 +179,7 @@ struct ProjectsView: View {
                 selected = nil
             }
         }
-        .task(id: model.search) {
-            try? await Task.sleep(for: .milliseconds(250))
-            if !Task.isCancelled { model.refresh() }
-        }
+        .debouncedSearch(model.search, requested: { model.requestedSearch }) { model.refresh() }
         .sheet(isPresented: $showCreate) { ProjectCreateSheet(model: model) }
         .sheet(isPresented: $showExport) { ExportSheet(model: model) }
         .sheet(isPresented: $showBudget) { BudgetSheet(model: model, projectID: selected?.id) }
@@ -311,8 +314,7 @@ struct ProjectsView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .background(CardListRowBackground(isFirst: isFirst, isLast: isLast))
-                    .modifier(CardListRowClip(isFirst: isFirst, isLast: isLast))
+                    .modifier(CardListRow(isFirst: isFirst, isLast: isLast))
                 }
                 if hasLoadMore {
                     VStack(spacing: 0) {
@@ -322,7 +324,7 @@ struct ProjectsView: View {
                             .padding(10)
                             .frame(maxWidth: .infinity)
                     }
-                    .background(CardListRowBackground(isFirst: false, isLast: true))
+                    .modifier(CardListRow(isFirst: false, isLast: true))
                 }
             }
             .frame(maxWidth: .infinity)
@@ -342,7 +344,7 @@ struct ProjectsView: View {
             }
         }
 
-        AdaptiveEqualColumnsLayout(minColumnWidth: 420, spacing: Metrics.sectionSpacing, equalHeight: true) {
+        AdaptiveLayout(.row(minColumnWidth: 420, spacing: Metrics.sectionSpacing, equalHeight: true)) {
             UsageDonutCard(
                 title: L10n.text("项目占比"),
                 centerSubtitle: L10n.text("\(donutData.itemCount) 个项目"),
@@ -370,7 +372,7 @@ struct ProjectsView: View {
 
         // 搜索项目名时隐藏全局 Agent / 模型卡片，避免和已筛选的项目列表口径混在一起
         if model.search.isEmpty && (!model.agents.isEmpty || !model.breakdown.isEmpty) {
-            AdaptiveEqualColumnsLayout(minColumnWidth: 300, spacing: Metrics.sectionSpacing, equalHeight: true) {
+            AdaptiveLayout(.row(minColumnWidth: 300, spacing: Metrics.sectionSpacing, equalHeight: true)) {
                 breakdownCard(title: L10n.text("Agent 分布"), rows: model.agents, isTool: true)
                 breakdownCard(title: L10n.text("模型分布"), rows: model.breakdown, isTool: false,
                               onSelect: filterModel)
@@ -411,7 +413,7 @@ struct ProjectsView: View {
             .card()
         }
         trendCard
-        AdaptiveEqualColumnsLayout(minColumnWidth: 300, spacing: Metrics.sectionSpacing, equalHeight: true) {
+        AdaptiveLayout(.row(minColumnWidth: 300, spacing: Metrics.sectionSpacing, equalHeight: true)) {
             breakdownCard(title: L10n.text("Agent 分布"), rows: model.agents, isTool: true)
             breakdownCard(title: L10n.text("模型分布"), rows: model.breakdown, isTool: false)
         }
@@ -539,11 +541,11 @@ struct ProjectsView: View {
                 .padding(.top, Metrics.cardPadding)
                 .padding(.bottom, sessions.isEmpty ? 4 : 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(CardListRowBackground(isFirst: true, isLast: false))
+                .modifier(CardListRow(isFirst: true, isLast: false))
             if sessions.isEmpty {
                 emptyRows
                     .padding(.bottom, Metrics.cardPadding)
-                    .background(CardListRowBackground(isFirst: false, isLast: true))
+                    .modifier(CardListRow(isFirst: false, isLast: true))
             } else {
                 ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
                     let isLast = index == sessions.count - 1
@@ -571,8 +573,7 @@ struct ProjectsView: View {
                     .buttonStyle(.plain)
                     .help(toolDisplayName(session.tool))
                     .padding(.bottom, isLast ? 8 : 0)
-                    .background(CardListRowBackground(isFirst: false, isLast: isLast))
-                    .modifier(CardListRowClip(isFirst: false, isLast: isLast))
+                    .modifier(CardListRow(isFirst: false, isLast: isLast))
                 }
             }
         }

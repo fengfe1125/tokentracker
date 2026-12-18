@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import Observation
 import SwiftUI
 import TokenTrackerCore
 
@@ -52,8 +53,7 @@ final class NotchHUDController {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in self?.preferencesChanged() }
             .store(in: &subscriptions)
-        state.$updatedAt.dropFirst().sink { [weak self] _ in self?.detail.refresh() }
-            .store(in: &subscriptions)
+        observeUsage()
         NSApp.publisher(for: \.currentSystemPresentationOptions)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.reconcile() }
@@ -77,6 +77,15 @@ final class NotchHUDController {
             observe(workspace, name) { $0.sessionActive = true; $0.reconcile() }
         }
         preferencesChanged()
+    }
+
+    private func observeUsage() {
+        withObservationTracking { _ = state.updatedAt } onChange: { [weak self] in
+            DispatchQueue.main.async {
+                self?.observeUsage()
+                self?.detail.refresh()
+            }
+        }
     }
 
     private func observe(_ center: NotificationCenter, _ name: Notification.Name,

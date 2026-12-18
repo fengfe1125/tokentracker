@@ -29,76 +29,45 @@ struct MenuBarPanelView: View {
 
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject private var notch = NotchHUDPreferences.shared
-    @ObservedObject var state: AppState
+    let state: AppState
     let actions: MenuBarPanelActions
 
     private var yi: Bool { state.prefs.unitYi }
 
-    /// 有官方数据（新鲜或过期）的账号组；读不到额度的只计数。同一账号的多把 API Key 合并为一张卡。
-    private var quotaGroups: [SubscriptionCardGroup] {
-        state.subscriptionGroups.filter {
-            let snapshot = $0.primary.snapshot
-            return (snapshot.status == .current || snapshot.status == .stale)
-                && !(snapshot.windows.isEmpty && snapshot.balances.isEmpty)
-        }
-    }
-
-    private var unreadableCount: Int {
-        state.subscriptionCards.filter {
-            switch $0.snapshot.status {
-            case .signedOut, .expired, .forbidden, .failed: return true
-            case .loading, .current, .stale, .unsupported: return false
-            }
-        }.count
-    }
-
-    /// 官方配额风险已由下方「配额」进度条直接呈现，面板里只保留预算类提醒，避免重复。
-    private var risks: [RiskNotice] {
-        state.insights.risks.filter { $0.level > 0 && !$0.id.hasPrefix("quota:") }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            today
-            if !state.liveSessions.isEmpty {
-                section(L10n.text("实时读取")) { liveList }
-            }
-            if !risks.isEmpty {
-                section { riskList }
-            }
-            if !quotaGroups.isEmpty || unreadableCount > 0 {
-                section(L10n.text("配额")) { quotas }
-            }
-            if !state.prefs.menubarPorts.isEmpty {
-                section(L10n.text("运行中的端口")) {
-                    PanelPorts(model: state.ports, pinned: state.prefs.menubarPorts, actions: actions)
-                }
-            }
-            if !state.recentSessions.isEmpty {
-                section(L10n.text("最近会话")) { sessions }
-            }
+        VStack(spacing: 0) {
+            ScrollView { sections }
+                .scrollBounceBehavior(.basedOnSize)
             Divider()
-            footer
+            footer.fixedSize(horizontal: false, vertical: true)
         }
         .frame(width: Self.width)
         .tint(.brand)
-        .onAppear { state.ports.beginWatching() }
-        .onDisappear { state.ports.endWatching() }
     }
 
-    private func section<Content: View>(_ title: String? = nil,
-                                        @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider().padding(.bottom, 4)
-            if let title {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+    private var sections: some View {
+        // 额度风险已由进度条呈现，这里只保留预算类提醒。
+        let risks = state.insights.risks.filter { $0.level > 0 && !$0.id.hasPrefix("quota:") }
+        return VStack(alignment: .leading, spacing: 0) {
+            today
+            PanelLiveSessions(state: state, open: actions.openLiveSession)
+            if !risks.isEmpty {
+                panelSection { riskList(risks) }
             }
-            content()
+            if !state.quotas.readable.isEmpty || state.quotas.unreadableCount > 0 {
+                panelSection(L10n.text("配额")) { quotas }
+            }
+            if !state.prefs.menubarPorts.isEmpty {
+                panelSection(L10n.text("运行中的端口")) {
+                    PanelPorts(model: state.ports, pinned: state.prefs.menubarPorts, actions: actions)
+                        .onAppear { state.ports.beginWatching() }
+                        .onDisappear { state.ports.endWatching() }
+                }
+            }
+            if !state.recentSessions.isEmpty {
+                panelSection(L10n.text("最近会话")) { sessions }
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
     }
 
     // ------------------------------------------------------------ 今日 ----
@@ -210,117 +179,9 @@ struct MenuBarPanelView: View {
         return UIFormat.cost(today.cost) + " · " + L10n.text("含估算，非订阅账单")
     }
 
-    // ------------------------------------------------------------ 实时 ----
-
-    private var liveList: some View {
-        let shown = Array(state.liveSessions.prefix(2))
-        let hasRunning = shown.contains(where: \.isInProgress)
-        return VStack(alignment: .leading, spacing: 4) {
-            if hasRunning {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    liveRows(shown, now: context.date)
-                }
-            } else {
-                liveRows(shown, now: Date())
-            }
-            if state.liveSessions.count > shown.count {
-                Text(L10n.text("另有 \(state.liveSessions.count - shown.count) 个活跃会话"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 1)
-            }
-        }
-    }
-
-    private func liveRows(_ shown: [LiveSessionSnapshot], now: Date) -> some View {
-        VStack(spacing: 4) {
-            ForEach(shown) { session in
-                Button { actions.openLiveSession(session) } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(session.isInProgress ? Color.green : toolColor(session.tool))
-                                .frame(width: 6.5, height: 6.5)
-                            Text(session.title)
-                                .font(.callout.weight(.medium))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 6)
-                            if session.isInProgress, let startMs = session.stepStartedAtMs {
-                                let sec = max(0, now.timeIntervalSince1970 - Double(startMs) / 1000.0)
-                                Text(UIFormat.elapsedSeconds(sec))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        HStack(spacing: 5) {
-                            Text(livePhaseLabel(session.phase))
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(livePhaseTint(session.phase))
-                                .lineLimit(1)
-                            Text("·")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                            Text(toolDisplayName(session.tool))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 6)
-                            if session.recentTokens > 0 {
-                                Text(UIFormat.compact(session.recentTokens, yi: yi))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .padding(.vertical, 5)
-                    .padding(.horizontal, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(session.isInProgress ? 0.05 : 0.03))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(
-                                session.isInProgress
-                                    ? toolColor(session.tool).opacity(0.24)
-                                    : Color.primary.opacity(0.06),
-                                lineWidth: 0.5)
-                    )
-                    .hoverHighlight()
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private func livePhaseLabel(_ phase: LiveSessionPhase) -> String {
-        switch phase {
-        case .waitingFirstToken: return L10n.text("等待首帧")
-        case .generating: return L10n.text("生成中")
-        case .runningTool(let name): return L10n.text("执行 \(name)")
-        case .recentlyActive: return L10n.text("刚完成")
-        }
-    }
-
-    private func livePhaseTint(_ phase: LiveSessionPhase) -> Color {
-        switch phase {
-        case .waitingFirstToken: return .orange
-        case .generating: return .green
-        case .runningTool: return .accentColor
-        case .recentlyActive: return .secondary
-        }
-    }
-
     // ------------------------------------------------------------ 风险 ----
 
-    private var riskList: some View {
+    private func riskList(_ risks: [RiskNotice]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(risks.prefix(3)) { risk in
                 Label(L10n.label(risk.title) + " · " + UIFormat.riskDetail(risk),
@@ -335,8 +196,9 @@ struct MenuBarPanelView: View {
     // ------------------------------------------------------------ 配额 ----
 
     private var quotas: some View {
-        let groups = quotaGroups
-        let disambiguated = QuotaPresentation.disambiguatedProviders(in: groups)
+        let groups = state.quotas.readable
+        let unreadableCount = state.quotas.unreadableCount
+        let disambiguated = state.quotas.disambiguated
         return VStack(alignment: .leading, spacing: 6) {
             ForEach(groups.prefix(3)) { group in
                 QuotaSummaryCard(
@@ -371,11 +233,11 @@ struct MenuBarPanelView: View {
 
     private var sessions: some View {
         VStack(spacing: 0) {
-            ForEach(state.recentSessions.prefix(3), id: \.sessionID) { session in
+            ForEach(state.recentSessions.prefix(3), id: \.sessionKey) { session in
                 Button { actions.openSession(session.tool, session.sessionID) } label: {
                     HStack(spacing: 7) {
                         Circle().fill(toolColor(session.tool)).frame(width: 7, height: 7)
-                        Text(SessionRowModel(row: session).title)
+                        Text(session.displayTitle)
                             .font(.callout)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -443,6 +305,123 @@ struct MenuBarPanelView: View {
     }
 }
 
+@MainActor
+private func panelSection<Content: View>(_ title: String? = nil,
+                                         @ViewBuilder content: () -> Content) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+        Divider().padding(.bottom, 4)
+        if let title {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        content()
+    }
+    .padding(.horizontal, 14)
+    .padding(.bottom, 10)
+}
+
+/// 只有这块面板订阅实时会话，时长更新不影响用量、风险和配额。
+private struct PanelLiveSessions: View {
+    @ObservedObject private var language = LanguageManager.shared
+    let state: AppState
+    let open: (LiveSessionSnapshot) -> Void
+
+    var body: some View {
+        let sessions = state.liveSessions
+        if !sessions.isEmpty {
+            panelSection(L10n.text("实时读取")) { liveList(sessions) }
+        }
+    }
+
+    private func liveList(_ sessions: [LiveSessionSnapshot]) -> some View {
+        let shown = sessions.prefix(2)
+        let hasRunning = shown.contains(where: \.isInProgress)
+        return VStack(alignment: .leading, spacing: 4) {
+            if hasRunning {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    liveRows(shown, now: context.date)
+                }
+            } else {
+                liveRows(shown, now: Date())
+            }
+            if sessions.count > shown.count {
+                Text(L10n.text("另有 \(sessions.count - shown.count) 个活跃会话"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 1)
+            }
+        }
+    }
+
+    private func liveRows(_ shown: ArraySlice<LiveSessionSnapshot>, now: Date) -> some View {
+        VStack(spacing: 4) {
+            ForEach(shown) { session in
+                Button { open(session) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(session.isInProgress ? Color.green : toolColor(session.tool))
+                                .frame(width: 6.5, height: 6.5)
+                            Text(session.title)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            if let elapsed = LiveSessionPresentation.elapsedText(for: session, now: now) {
+                                Text(elapsed)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            Text(LiveSessionPresentation.phaseLabel(session.phase))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(LiveSessionPresentation.phaseTint(session.phase))
+                                .lineLimit(1)
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Text(toolDisplayName(session.tool))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            if session.recentTokens > 0 {
+                                Text(UIFormat.compact(session.recentTokens, yi: state.prefs.unitYi))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(session.isInProgress ? 0.05 : 0.03))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                session.isInProgress
+                                    ? toolColor(session.tool).opacity(0.24)
+                                    : Color.primary.opacity(0.06),
+                                lineWidth: 0.5)
+                    )
+                    .hoverHighlight()
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
 /// 速览面板里的单个账号微卡片：品牌色点 + 平台名 + 周期正序窗口（多模型池纵向分块）或右对齐余额。
 private struct QuotaSummaryCard: View {
     let group: SubscriptionCardGroup
@@ -455,22 +434,19 @@ private struct QuotaSummaryCard: View {
     private var stale: Bool { card.snapshot.status == .stale }
     private var tooltip: String { QuotaPresentation.accountTooltip(for: group) }
 
-    private var groupedWindows: [SubscriptionWindowGroup]? {
-        let valid = card.snapshot.windows.filter { $0.usedPercent != nil }
-        return SubscriptionWindowGroup.groups(from: valid)
-    }
+    private let groupedWindows: [SubscriptionWindowGroup]?
+    private let flatWindows: [SubscriptionWindow]
+    private let labelWidth: CGFloat
 
-    private var flatWindows: [SubscriptionWindow] {
-        QuotaPresentation.panelWindows(from: card.snapshot.windows, limit: 2)
-    }
-
-    /// 进度条左侧标签列宽：纯周期名紧凑对齐，消除中文多余空白；含自定义池名或英文时适当加宽。
-    private var labelWidth: CGFloat {
-        let hasNamedRow = groupedWindows == nil && flatWindows.contains { $0.name?.isEmpty == false }
-        if hasNamedRow {
-            return L10n.isEnglish ? 96 : 84
-        }
-        return L10n.isEnglish ? 82 : 52
+    init(group: SubscriptionCardGroup, showAccountLabel: Bool, onSelect: @escaping () -> Void) {
+        self.group = group
+        self.showAccountLabel = showAccountLabel
+        self.onSelect = onSelect
+        let valid = group.primary.snapshot.windows.filter { $0.usedPercent != nil }
+        groupedWindows = SubscriptionWindowGroup.groups(from: valid)
+        flatWindows = groupedWindows == nil ? QuotaPresentation.panelWindows(from: valid) : []
+        let named = flatWindows.contains { $0.name?.isEmpty == false }
+        labelWidth = L10n.isEnglish ? (named ? 96 : 82) : (named ? 84 : 52)
     }
 
     var body: some View {
@@ -495,9 +471,7 @@ private struct QuotaSummaryCard: View {
                         ForEach(flatWindows) { window in
                             barRow(label: SubscriptionText.window(window), window: window)
                         }
-                        if let reset = QuotaPresentation.resetSummary(for: flatWindows, grouped: false) {
-                            resetLine(reset)
-                        }
+                        resetLine(flatWindows, grouped: false)
                     }
                 }
             }
@@ -563,9 +537,7 @@ private struct QuotaSummaryCard: View {
             ForEach(pool.windows) { window in
                 barRow(label: SubscriptionText.windowInGroup(window), window: window)
             }
-            if let reset = QuotaPresentation.resetSummary(for: pool.windows, grouped: true) {
-                resetLine(reset)
-            }
+            resetLine(pool.windows, grouped: true)
         }
     }
 
@@ -589,12 +561,16 @@ private struct QuotaSummaryCard: View {
         .help(detail.isEmpty ? tooltip : detail)
     }
 
-    private func resetLine(_ text: String) -> some View {
-        Text(text)
+    @ViewBuilder private func resetLine(_ windows: [SubscriptionWindow], grouped: Bool) -> some View {
+        if windows.contains(where: { $0.resetsAt != nil }) {
+            QuotaTimeLabel(updates: true) { now in
+                QuotaPresentation.resetSummary(for: windows, grouped: grouped, now: now)
+            }
             .font(.caption2)
             .foregroundStyle(.tertiary)
             .lineLimit(1)
             .padding(.top, 1)
+        }
     }
 }
 
@@ -833,7 +809,7 @@ private struct TodayHeatStrip: View {
 
 /// 面板里的端口：只显示设置里选中、且此刻正在监听的端口。
 private struct PanelPorts: View {
-    @ObservedObject var model: PortsModel
+    let model: PortsModel
     let pinned: [Int]
     let actions: MenuBarPanelActions
 

@@ -65,7 +65,12 @@ enum UIFormat {
         return CachedFormatters.shared.localizedTemplate("yyyyMMMdHHmm", date: date, locale: L10n.locale)
     }
 
-    /// 本地今日 "yyyy-MM-dd"（会话表里当天的行省略日期，只留时刻）
+    /// 与查询时间桶一致的本地年月日。
+    static func dayKey(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 1, parts.day ?? 1)
+    }
+
     static var todayString: String {
         CachedFormatters.shared.todayString()
     }
@@ -518,8 +523,7 @@ final class CachedFormatters: @unchecked Sendable {
         }
         let start = calendar.startOfDay(for: now)
         let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
-        let comps = calendar.dateComponents([.year, .month, .day], from: now)
-        let formatted = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 1, comps.day ?? 1)
+        let formatted = UIFormat.dayKey(now, calendar: calendar)
         cachedTodayValue = formatted
         cachedTodayStart = start.timeIntervalSince1970
         cachedTodayEnd = end.timeIntervalSince1970

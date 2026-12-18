@@ -4,7 +4,7 @@ import TokenTrackerCore
 
 struct BudgetSheet: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model:InsightsModel
+    let model: InsightsModel
     let projectID:String?
     @Environment(\.dismiss) private var dismiss
     @State private var amount=""
@@ -31,7 +31,7 @@ struct BudgetSheet: View {
 }
 struct AssignmentSheet: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model:InsightsModel
+    let model: InsightsModel
     let projectID:String?
     @Environment(\.dismiss) private var dismiss
     @State private var path=""
@@ -59,7 +59,7 @@ struct AssignmentSheet: View {
 }
 struct ExportSheet: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model:InsightsModel
+    let model: InsightsModel
     var diagnostics=false
     var queryOverride:UsageQuery? = nil
     @Environment(\.dismiss) private var dismiss
@@ -83,7 +83,7 @@ struct ExportSheet: View {
 }
 struct HealthView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model:InsightsModel
+    let model: InsightsModel
     let tool:String?
     let rescan:()->Void
     @State private var export=false
@@ -136,7 +136,7 @@ func costSourceName(_ source:String) -> String {
 
 struct ProjectCreateSheet: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model:InsightsModel
+    let model: InsightsModel
     @Environment(\.dismiss) private var dismiss
     @State private var name=""
     @State private var selectedID=""

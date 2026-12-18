@@ -38,6 +38,36 @@ final class UsageChartsTests: XCTestCase {
         return s
     }
 
+    func testModelSummaryKeepsWeightedTimingAndPartialPricing() {
+        var first = makeStats(tool: "codex", input: 10, output: 30, cacheRead: 10, cost: 0.25)
+        first.timedOutput = 30
+        first.timedDurationMs = 1000
+        first.timedEvents = 1
+        first.ttftSumMs = 500
+        first.ttftEvents = 1
+        var second = makeStats(tool: "claude", input: 5, output: 40, cacheWrite: 5, events: 2, unpriced: 2)
+        second.timedOutput = 40
+        second.timedDurationMs = 4000
+        second.timedEvents = 2
+        second.ttftSumMs = 4000
+        second.ttftEvents = 2
+        let summary = ModelSummary(rows: [
+            .init(tool: "codex", model: "first", stats: first),
+            .init(tool: "claude", model: "second", stats: second),
+            .init(tool: "claude", model: "empty", stats: .init())
+        ])
+        XCTAssertEqual(summary.primary?.model, "first")
+        XCTAssertEqual(summary.activeCount, 2)
+        XCTAssertEqual(summary.agentCount, 2)
+        XCTAssertEqual(summary.totals.records, 3)
+        XCTAssertEqual(summary.totals.unpriced, 2)
+        XCTAssertEqual(summary.totals.tokens, 100)
+        XCTAssertEqual(summary.totals.outputTokensPerSecond, 14)
+        XCTAssertEqual(summary.totals.averageTtftMs, 1500)
+        XCTAssertEqual(UIFormat.costLabel(summary.totals), "$0.25")
+        XCTAssertNil(ModelSummary(rows: []).totals.outputTokensPerSecond)
+    }
+
     func testProjectDonutRollsOtherOnlyWhenMoreThanOneTailItem() {
         let six: [ProjectSummary] = (1...6).map { (idx: Int) -> ProjectSummary in
             let input: Int64 = Int64(700 - idx * 100)
@@ -82,6 +112,29 @@ final class UsageChartsTests: XCTestCase {
         let emptyCost = UsageChartBuilder.projectDonut(projects: allUnpriced, metric: .cost)
         XCTAssertTrue(emptyCost.slices.isEmpty)
         XCTAssertEqual(emptyCost.unpricedItemCount, 1)
+    }
+
+    func testModelDonutKeepsToolsDistinctAndRollsUpUnpricedTail() {
+        func row(_ tool: String, _ tokens: Int64, _ cost: Double, events: Int64 = 1, unpriced: Int64 = 0) -> UsageStore.ModelRow {
+            UsageStore.ModelRow(tool: tool, model: "shared", stats: makeStats(
+                tool: tool, input: tokens, events: events, unpriced: unpriced, cost: cost))
+        }
+        let rows = [row("codex", 20, 0.5, events: 2, unpriced: 1), row("pi", 10, 0, unpriced: 1),
+                    row("claude", 40, 0), row("kimi", 5, 0, unpriced: 1), row("dsh", 0, 0)]
+        let tokens = UsageChartBuilder.modelDonut(rows: rows, metric: .tokens, maxSlices: 2)
+        XCTAssertEqual(tokens.totalTokens, 75)
+        XCTAssertEqual(tokens.slices.map(\.id), ["claude|shared", "codex|shared", "__other__"])
+        XCTAssertEqual(tokens.slices.first?.targetID, "shared")
+        XCTAssertEqual(tokens.slices.first?.costText, UIFormat.cost(0))
+        XCTAssertEqual(tokens.slices.last?.costText, L10n.text("未计价"))
+        XCTAssertEqual(tokens.unpricedItemCount, 2)
+        XCTAssertEqual(tokens.slices.map(\.share).reduce(0, +), 1.0, accuracy: 1e-9)
+        let cost = UsageChartBuilder.modelDonut(rows: rows, metric: .cost)
+        XCTAssertEqual(cost.itemCount, 1)
+        XCTAssertEqual(cost.slices.first?.id, "codex|shared")
+        XCTAssertEqual(cost.totalCost, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(UsageChartBuilder.modelMix(rows: rows, limit: 2).map(\.id),
+                       ["claude|shared", "codex|shared"])
     }
 
     func testCacheHitItemsExcludeZeroInputSideAndSortByRate() {

@@ -11,7 +11,7 @@ import SwiftUI
 struct TopTabBar: View {
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject private var sidebar = SidebarPreferences.shared
-    @ObservedObject var state: AppState
+    let state: AppState
     /// 窗口较窄时只显示图标
     var compact = false
 

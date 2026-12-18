@@ -1,10 +1,18 @@
-import Combine
+import Observation
 import XCTest
 @testable import TokenTrackerApp
 @testable import TokenTrackerCore
 
 @MainActor
 final class UsageHeatmapModelTests: XCTestCase {
+    private func refresh(_ model: UsageHeatmapModel) async {
+        let done = expectation(description: "heatmap loaded")
+        model.refresh()
+        withObservationTracking { _ = model.loading } onChange: { done.fulfill() }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertFalse(model.loading)
+    }
+
     func testCacheReuseDatabaseInvalidationAndLatestRangeWins() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -13,29 +21,22 @@ final class UsageHeatmapModelTests: XCTestCase {
         let now = Date()
         try writer.putEvent(tool: "codex", srcKey: "a", ts: Int64(now.timeIntervalSince1970 * 1000), input: 10)
         let model = UsageHeatmapModel(path: path)
-        func refresh() async {
-            let done = expectation(description: "heatmap loaded")
-            let sub = model.$loading.dropFirst().filter { !$0 }.prefix(1).sink { _ in done.fulfill() }
-            model.refresh()
-            await fulfillment(of: [done], timeout: 5)
-            sub.cancel()
-        }
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.totalTokens, 10)
         let id = model.chart?.id
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.id, id, "An unchanged database and range must reuse the compiled chart")
         try writer.putEvent(tool: "new-agent", srcKey: "b", ts: Int64(now.timeIntervalSince1970 * 1000), input: 20)
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.totalTokens, 30)
         XCTAssertNotEqual(model.chart?.id, id)
         model.request.range = "all"
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.loadedRequest?.range, "all")
         model.request.range = "day"
         model.refresh()
         model.request.range = "month"
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.loadedRequest?.range, "month")
         XCTAssertEqual(model.chart?.totalTokens, 30)
         XCTAssertFalse(model.loading)
@@ -51,28 +52,21 @@ final class UsageHeatmapModelTests: XCTestCase {
         try writer.putEvent(tool: "codex", srcKey: "a", ts: now, input: 10)
         try writer.putEvent(tool: "dsh", srcKey: "b", ts: now, input: 20)
         let model = UsageHeatmapModel(path: path)
-        func refresh() async {
-            let done = expectation(description: "heatmap loaded")
-            let sub = model.$loading.dropFirst().filter { !$0 }.prefix(1).sink { _ in done.fulfill() }
-            model.refresh()
-            await fulfillment(of: [done], timeout: 5)
-            sub.cancel()
-        }
         for range in ["week", "all"] {
             model.request = HeatmapRequest(range: range)
-            await refresh()
+            await refresh(model)
             XCTAssertEqual(model.chart?.totalTokens, 30, range)
             model.request = HeatmapRequest(range: range, tool: "dsh")
-            await refresh()
+            await refresh(model)
             XCTAssertEqual(model.chart?.totalTokens, 20, range)
             XCTAssertEqual(model.loadedRequest?.tool, "dsh")
             // 没有用量的 Agent 是空图，不是全部 Agent 的回退
             model.request = HeatmapRequest(range: range, tool: "pi")
-            await refresh()
+            await refresh(model)
             XCTAssertEqual(model.chart?.totalTokens, 0, range)
         }
         model.request = HeatmapRequest(range: "week")
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.totalTokens, 30)
     }
 
@@ -87,18 +81,11 @@ final class UsageHeatmapModelTests: XCTestCase {
         try writer.putEvent(tool: "dsh", srcKey: "yesterday", ts: Int64(yesterday.timeIntervalSince1970 * 1000), input: 20)
 
         let model = UsageHeatmapModel(path: path)
-        func refresh() async {
-            let done = expectation(description: "heatmap loaded")
-            let sub = model.$loading.dropFirst().filter { !$0 }.prefix(1).sink { _ in done.fulfill() }
-            model.refresh()
-            await fulfillment(of: [done], timeout: 5)
-            sub.cancel()
-        }
 
         // 默认「近 7 天」连续刷新两次（模拟启动 + onAppear），「今天」仍应留在主线程缓存中。
         model.request = HeatmapRequest(range: "week")
         model.refresh()
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.totalTokens, 30)
         let weekID = try XCTUnwrap(model.chart?.id)
 
@@ -108,7 +95,7 @@ final class UsageHeatmapModelTests: XCTestCase {
         let dayID = try XCTUnwrap(model.chart?.id)
 
         model.request = HeatmapRequest(range: "day")
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.id, dayID, "Warm day switch must reuse the prewarmed chart when DB is unchanged")
 
         // 「本月」同样在加载「近 7 天」时顺手预编译（零额外 SQL），直接同帧命中缓存。
@@ -118,29 +105,29 @@ final class UsageHeatmapModelTests: XCTestCase {
         let monthID = try XCTUnwrap(model.chart?.id)
 
         model.request = HeatmapRequest(range: "month")
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.id, monthID, "Warm month switch must reuse the prewarmed chart when DB is unchanged")
 
         // 切回「近 7 天」也直接复用缓存实例。
         XCTAssertTrue(model.applyCachedIfAvailable(for: HeatmapRequest(range: "week")))
         XCTAssertEqual(model.chart?.id, weekID)
         model.request = HeatmapRequest(range: "week")
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.id, weekID)
 
         // 数据库有新写入后，各范围都必须重新计算而不是停留旧快照。
         try writer.putEvent(tool: "claude", srcKey: "today-2", ts: Int64(now.timeIntervalSince1970 * 1000), input: 5)
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.totalTokens, 35)
         XCTAssertNotEqual(model.chart?.id, weekID)
 
         model.request = HeatmapRequest(range: "day")
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.totalTokens, 15)
         XCTAssertNotEqual(model.chart?.id, dayID)
 
         model.request = HeatmapRequest(range: "month")
-        await refresh()
+        await refresh(model)
         XCTAssertNotEqual(model.chart?.id, monthID)
     }
 
@@ -160,24 +147,17 @@ final class UsageHeatmapModelTests: XCTestCase {
         try writer.putEvent(tool: "claude", srcKey: "lm", ts: Int64(lastMonthDay.timeIntervalSince1970 * 1000), input: 100)
 
         let model = UsageHeatmapModel(path: path)
-        func refresh() async {
-            let done = expectation(description: "heatmap loaded")
-            let sub = model.$loading.dropFirst().filter { !$0 }.prefix(1).sink { _ in done.fulfill() }
-            model.refresh()
-            await fulfillment(of: [done], timeout: 5)
-            sub.cancel()
-        }
 
         // Loading "week" prewarms "lastMonth" on main cache
         model.request = HeatmapRequest(range: "week")
-        await refresh()
+        await refresh(model)
         XCTAssertTrue(model.applyCachedIfAvailable(for: HeatmapRequest(range: "lastMonth")))
         XCTAssertEqual(model.chart?.style, .monthCalendar)
         XCTAssertGreaterThanOrEqual(model.chart?.totalTokens ?? 0, 100)
 
         // Switching to "prevWeek" fetches hourly rows from SQLite
         model.request = HeatmapRequest(range: "prevWeek")
-        await refresh()
+        await refresh(model)
         XCTAssertEqual(model.chart?.unit, .hour)
         XCTAssertEqual(model.chart?.totalTokens, 42)
         XCTAssertEqual(model.chart?.activeHours, 1)

@@ -10,7 +10,7 @@ import TokenTrackerCore
 
 struct UsageView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    let state: AppState
 
     var body: some View {
         Group {
@@ -27,19 +27,18 @@ struct UsageView: View {
 /// 模型标签：汇总指标 + 模型列表 + 占比/Token 构成/缓存命中率可视化，点任一项带着模型筛选去看项目。
 struct ModelsView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    let state: AppState
     @Environment(\.unitYi) private var yi
     @State private var donutMetric: UsageChartMetric = .tokens
 
     private func openModelProjects(_ model: String) {
         state.insights.query.model = model
         state.usageTab = .projects
-        state.refreshVisibleData()
     }
 
     var body: some View {
         let rows = state.modelRows
-        let top = rows.map(\.stats.tokens).max() ?? 0
+        let summary = state.modelSummary
         ScrollView {
             VStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
                 if rows.isEmpty {
@@ -48,9 +47,9 @@ struct ModelsView: View {
                         .frame(maxWidth: .infinity, minHeight: 220)
                         .card()
                 } else {
-                    summaryTiles(rows)
-                    modelList(rows, top: top)
-                    modelAnalytics(rows)
+                    summaryTiles(summary, count: rows.count)
+                    modelList(rows, top: summary.primary?.stats.tokens ?? 0)
+                    modelAnalytics(rows, activeCount: summary.activeCount)
                 }
             }
             .padding(.horizontal, Metrics.pagePadding)
@@ -61,72 +60,17 @@ struct ModelsView: View {
                     subtitle: L10n.text("\(rows.count) 个模型"))
     }
 
-    @ViewBuilder
-    private func summaryTiles(_ rows: [UsageStore.ModelRow]) -> some View {
-        let totalTokens = rows.reduce(Int64(0)) { $0 + $1.stats.tokens }
-        let totalEvents = rows.reduce(Int64(0)) { $0 + $1.stats.events }
-        let totalUnpriced = rows.reduce(Int64(0)) { $0 + $1.stats.unpriced }
-        let totalCost = rows.reduce(0.0) { $0 + $1.stats.cost }
-        let totalCacheRead = rows.reduce(Int64(0)) { $0 + $1.stats.cacheRead }
-        let totalInputSide = rows.reduce(Int64(0)) { $0 + $1.stats.inputSideTokens }
-        let totalTimedOutput = rows.reduce(Int64(0)) { $0 + $1.stats.timedOutput }
-        let totalTimedDur = rows.reduce(Int64(0)) { $0 + $1.stats.timedDurationMs }
-        let totalTimedEvents = rows.reduce(Int64(0)) { $0 + $1.stats.timedEvents }
-        let totalTtftSum = rows.reduce(Int64(0)) { $0 + $1.stats.ttftSumMs }
-        let totalTtftEvents = rows.reduce(Int64(0)) { $0 + $1.stats.ttftEvents }
-        let avgSpeed: Double? = totalTimedDur > 0 && totalTimedOutput > 0
-            ? Double(totalTimedOutput) * 1000.0 / Double(totalTimedDur) : nil
-        let avgTtft: Double? = totalTtftEvents > 0 && totalTtftSum > 0
-            ? Double(totalTtftSum) / Double(totalTtftEvents) : nil
-        let hitRate: Double? = totalInputSide > 0
-            ? Double(totalCacheRead) / Double(totalInputSide) * 100 : nil
-        let agentCount = Set(rows.map(\.tool)).count
-        let primary = rows.max { $0.stats.tokens < $1.stats.tokens }
-        let primaryName = primary.map { UIFormat.modelDisplayName($0.model) } ?? "—"
-        let primaryShare = primary.map { UIFormat.share($0.stats.tokens, of: totalTokens) } ?? "—"
-        let costValue: String = {
-            if totalEvents == 0 { return "—" }
-            if totalUnpriced == totalEvents { return L10n.text("未计价") }
-            return UIFormat.cost(totalCost)
-        }()
-        let costCaption = totalUnpriced > 0 && totalUnpriced < totalEvents
-            ? L10n.text("含 \(totalUnpriced) 条未计价")
-            : L10n.text("含估算，非订阅账单")
-        let speedCaption = totalTimedEvents > 0 && totalEvents > 0
-            ? L10n.text("\(totalTimedEvents)/\(totalEvents) 样本")
-            : L10n.text("无计时样本")
-        let ttftCaption = totalTtftEvents > 0 && totalEvents > 0
-            ? L10n.text("\(totalTtftEvents)/\(totalEvents) 样本")
-            : L10n.text("无首帧样本")
-
-        let tiles = Group {
-            StatTile(title: L10n.text("活跃模型"),
-                     value: rows.count.formatted(.number),
-                     caption: L10n.text("跨 \(agentCount) 个 Agent"))
-            StatTile(title: L10n.text("主力模型"),
-                     value: primaryName,
-                     caption: L10n.text("占比 \(primaryShare)"))
-            StatTile(title: L10n.text("费用合计"),
-                     value: costValue,
-                     caption: costCaption)
-            StatTile(title: L10n.text("缓存命中率"),
-                     value: UIFormat.percent(hitRate)) {
-                MeterBar(fraction: (hitRate ?? 0) / 100).padding(.top, 5)
-            }
-            StatTile(title: L10n.text("输出速度"),
-                     value: UIFormat.tokenSpeed(avgSpeed),
-                     caption: speedCaption)
-                .help(UIFormat.speedTooltip(timedEvents: totalTimedEvents, totalEvents: totalEvents))
-            StatTile(title: L10n.text("首帧延迟"),
-                     value: UIFormat.ttft(avgTtft),
-                     caption: ttftCaption)
-                .help(UIFormat.ttftTooltip(ttftEvents: totalTtftEvents, totalEvents: totalEvents))
-        }
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-
-        AdaptiveTileGridLayout(maxColumns: 6, fallbackColumns: 2,
-                               minColumnWidth: 118, spacing: Metrics.gridSpacing) {
-            tiles
+    private func summaryTiles(_ summary: ModelSummary, count: Int) -> some View {
+        let totals = summary.totals
+        let name = summary.primary.map { UIFormat.modelDisplayName($0.model) } ?? "—"
+        let share = summary.primary.map { UIFormat.share($0.stats.tokens, of: totals.tokens) } ?? "—"
+        let costCaption = totals.unpriced > 0 && totals.unpriced < totals.records
+            ? L10n.text("含 \(totals.unpriced) 条未计价") : L10n.text("含估算，非订阅账单")
+        return UsageSummaryTiles(totals: totals) {
+            StatTile(title: L10n.text("活跃模型"), value: count.formatted(.number),
+                     caption: L10n.text("跨 \(summary.agentCount) 个 Agent"))
+            StatTile(title: L10n.text("主力模型"), value: name, caption: L10n.text("占比 \(share)"))
+            StatTile(title: L10n.text("费用合计"), value: UIFormat.costLabel(totals), caption: costCaption)
         }
     }
 
@@ -149,21 +93,19 @@ struct ModelsView: View {
                 }
                 .padding(.top, isFirst ? 6 : 0)
                 .padding(.bottom, isLast ? 6 : 0)
-                .background(CardListRowBackground(isFirst: isFirst, isLast: isLast))
-                .modifier(CardListRowClip(isFirst: isFirst, isLast: isLast))
+                .modifier(CardListRow(isFirst: isFirst, isLast: isLast))
             }
         }
         .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
-    private func modelAnalytics(_ rows: [UsageStore.ModelRow]) -> some View {
+    private func modelAnalytics(_ rows: [UsageStore.ModelRow], activeCount: Int) -> some View {
         let donutData = UsageChartBuilder.modelDonut(rows: rows, metric: donutMetric)
         let mixItems = UsageChartBuilder.modelMix(rows: rows)
         let cacheItems = UsageChartBuilder.cacheHitItems(rows: rows)
-        let activeCount = rows.filter { $0.stats.tokens > 0 }.count
 
-        AdaptiveEqualColumnsLayout(minColumnWidth: 420, spacing: Metrics.sectionSpacing, equalHeight: true) {
+        AdaptiveLayout(.row(minColumnWidth: 420, spacing: Metrics.sectionSpacing, equalHeight: true)) {
             UsageDonutCard(
                 title: L10n.text("模型占比"),
                 centerSubtitle: L10n.text("\(donutData.itemCount) 个模型"),

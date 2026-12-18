@@ -71,10 +71,11 @@ extension View {
     /// 页面标题、副标题与操作交给 RootView 的固定页面栏显示，不进窗口工具栏：
     /// 工具栏只放导航和扫描，切页时不增删项目，导航标签就不会跟着挪。
     func pageChrome<Actions: View>(title: String, subtitle: String? = nil,
+                                   compactSubtitle: String? = nil,
                                    @ViewBuilder leading: () -> some View = { EmptyView() },
                                    @ViewBuilder actions: () -> Actions) -> some View {
         preference(key: PageChromeKey.self,
-                   value: PageChrome(title: title, subtitle: subtitle ?? "",
+                   value: PageChrome(title: title, subtitle: subtitle ?? "", compactSubtitle: compactSubtitle,
                                      leading: AnyView(leading()), actions: AnyView(actions())))
     }
 
@@ -93,6 +94,7 @@ extension View {
 struct PageChrome {
     var title: String
     var subtitle: String
+    var compactSubtitle: String? = nil
     var leading: AnyView
     var actions: AnyView
 }
@@ -164,88 +166,65 @@ private struct SegmentBoundsKey<Value: Hashable>: PreferenceKey {
     }
 }
 
-private struct SegmentPressStyle: ButtonStyle {
+/// 自绘开关、分段按钮和设置分类共用按压反馈。按钮离开窗口时清除高亮。
+struct PressTrackingButtonStyle: ButtonStyle {
     @Binding var isPressed: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        BodyView(configuration: configuration, isPressed: $isPressed)
-    }
-
-    private struct BodyView: View {
-        let configuration: Configuration
-        @Binding var isPressed: Bool
-
-        var body: some View {
-            configuration.label
-                .onChange(of: configuration.isPressed) { _, value in
-                    isPressed = value
-                }
-                .onDisappear {
-                    if isPressed { isPressed = false }
-                }
-        }
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, active in isPressed = active }
+            .onDisappear { if isPressed { isPressed = false } }
     }
 }
 
-/// 胶囊分段控件：浅灰凹槽底轨 + 单一持久白色物理滑块，按压微缩反馈 + 弹簧连续滑动，无淡入淡出残影。
-struct SegmentedPillPicker<Value: Hashable>: View {
-    let accessibilityTitle: String
+/// 让滑块和悬停状态留在控件内，滑动时不需要重新构建右侧设置页。
+struct SlidingPicker<Value: Hashable, Track: InsettableShape, Label: View>: View {
     @Binding var selection: Value
     let options: [SegmentedOption<Value>]
+    let axis: Axis
+    let shape: Track
+    @ViewBuilder var label: (SegmentedOption<Value>, Bool, Bool) -> Label
 
     @State private var hovered: Value?
     @State private var pressed: Value?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var horizontal: Bool { axis == .horizontal }
+    private var pressScale: CGFloat { horizontal ? 0.96 : 0.98 }
+    private var pressAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82)
+    }
+
     var body: some View {
-        HStack(spacing: 2) {
+        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 2))
+                                : AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+        layout {
             ForEach(options) { option in
-                let selected = selection == option.value
-                let isHovered = hovered == option.value && !selected
-                let isPressed = pressed == option.value
+                let value = option.value
+                let selected = selection == value
+                let down = pressed == value
+                let over = hovered == value && !selected
                 Button {
-                    guard selection != option.value else { return }
-                    selection = option.value
+                    if !selected { selection = value }
                 } label: {
-                    // 按 medium 字重预留宽度，选中加粗不挤压相邻项
-                    Text(option.title)
-                        .font(.system(size: PageControl.fontSize, weight: .medium))
-                        .lineLimit(1)
-                        .hidden()
-                        .overlay {
-                            Text(option.title)
-                                .font(.system(size: PageControl.fontSize,
-                                              weight: selected ? .medium : .regular))
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        .foregroundStyle(selected ? Color.primary
-                                         : (isHovered || isPressed ? Color.primary.opacity(0.88) : Color.secondary))
-                        .scaleEffect(isPressed ? 0.96 : 1.0)
-                        .padding(.horizontal, 11)
-                        .frame(height: PageControl.thumbHeight)
-                        .contentShape(Capsule())
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
-                        .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82), value: isPressed)
+                    label(option, selected, over || down)
+                        .scaleEffect(down ? pressScale : 1)
+                        .contentShape(shape)
+                        .animation(reduceMotion || !horizontal ? nil : .easeOut(duration: 0.14), value: selected)
+                        .animation(reduceMotion || !horizontal ? nil : .easeOut(duration: 0.12), value: over)
+                        .animation(pressAnimation, value: down)
                 }
-                .buttonStyle(SegmentPressStyle(isPressed: Binding(
-                    get: { pressed == option.value },
+                .buttonStyle(PressTrackingButtonStyle(isPressed: Binding(
+                    get: { pressed == value },
                     set: { active in
-                        if active {
-                            pressed = option.value
-                        } else if pressed == option.value {
-                            pressed = nil
-                        }
+                        if active { pressed = value }
+                        else if pressed == value { pressed = nil }
                     }
                 )))
-                .anchorPreference(key: SegmentBoundsKey<Value>.self, value: .bounds) { [option.value: $0] }
-                .onHover { hovering in
-                    if hovering {
-                        hovered = option.value
-                    } else if hovered == option.value {
-                        hovered = nil
-                    }
+                .anchorPreference(key: SegmentBoundsKey<Value>.self, value: .bounds) { [value: $0] }
+                .onHover { active in
+                    if active { hovered = value }
+                    else if hovered == value { hovered = nil }
                 }
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -253,14 +232,12 @@ struct SegmentedPillPicker<Value: Hashable>: View {
         .backgroundPreferenceValue(SegmentBoundsKey<Value>.self) { anchors in
             GeometryReader { proxy in
                 ZStack(alignment: .topLeading) {
-                    // 悬停 / 按下底色严格位于滑块下方，各自独立淡入淡出，不干扰滑块轨迹
+                    // 滑块保持同一身份。悬停色块单独淡入淡出，不打断弹簧。
                     ZStack(alignment: .topLeading) {
-                        if let highlight = (pressed != selection ? pressed : nil)
-                            ?? (hovered != selection ? hovered : nil),
-                           let anchor = anchors[highlight] {
+                        let highlight = horizontal && pressed != selection ? pressed ?? hovered : hovered
+                        if let highlight, highlight != selection, let anchor = anchors[highlight] {
                             let rect = proxy[anchor]
-                            Capsule()
-                                .fill(Color.primary.opacity(pressed == highlight ? 0.085 : 0.045))
+                            shape.fill(Color.primary.opacity(horizontal ? (pressed == highlight ? 0.085 : 0.045) : 0.05))
                                 .frame(width: rect.width, height: rect.height)
                                 .offset(x: rect.minX, y: rect.minY)
                                 .id(highlight)
@@ -268,28 +245,50 @@ struct SegmentedPillPicker<Value: Hashable>: View {
                         }
                     }
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
+                    .animation(reduceMotion || !horizontal ? nil : .easeOut(duration: 0.10), value: pressed)
 
-                    // 单一持久物理滑块：绝不销毁重建，切换时按弹簧轨迹平滑滑动并自适应宽度
                     if let anchor = anchors[selection] {
                         let rect = proxy[anchor]
-                        let thumbPressed = pressed == selection
-                        Capsule()
-                            .fill(PageControl.pillSurface)
-                            .overlay(Capsule().strokeBorder(PageControl.pillBorder, lineWidth: 0.5))
-                            .shadow(color: PageControl.pillShadow,
-                                    radius: thumbPressed ? 1 : 2, x: 0, y: thumbPressed ? 0.5 : 1)
+                        let down = pressed == selection
+                        shape.fill(PageControl.pillSurface)
+                            .overlay(shape.strokeBorder(PageControl.pillBorder, lineWidth: 0.5))
+                            .shadow(color: PageControl.pillShadow, radius: horizontal && down ? 1 : 2,
+                                    x: 0, y: horizontal && down ? 0.5 : 1)
                             .frame(width: rect.width, height: rect.height)
-                            .scaleEffect(thumbPressed ? 0.96 : 1.0)
+                            .scaleEffect(down ? pressScale : 1)
                             .offset(x: rect.minX, y: rect.minY)
-                            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84),
-                                       value: selection)
-                            .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82),
-                                       value: thumbPressed)
+                            .animation(reduceMotion ? nil : .spring(response: horizontal ? 0.28 : 0.26,
+                                                                   dampingFraction: 0.84), value: selection)
+                            .animation(pressAnimation, value: down)
                     }
                 }
             }
             .allowsHitTesting(false)
+        }
+    }
+}
+
+struct SegmentedPillPicker<Value: Hashable>: View {
+    let accessibilityTitle: String
+    @Binding var selection: Value
+    let options: [SegmentedOption<Value>]
+
+    var body: some View {
+        SlidingPicker(selection: $selection, options: options, axis: .horizontal, shape: Capsule()) { option, selected, active in
+            // 按 medium 字重预留宽度，选中加粗不挤压相邻项。
+            Text(option.title)
+                .font(.system(size: PageControl.fontSize, weight: .medium))
+                .lineLimit(1)
+                .hidden()
+                .overlay {
+                    Text(option.title)
+                        .font(.system(size: PageControl.fontSize, weight: selected ? .medium : .regular))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .foregroundStyle(selected ? Color.primary : (active ? Color.primary.opacity(0.88) : Color.secondary))
+                .padding(.horizontal, 11)
+                .frame(height: PageControl.thumbHeight)
         }
         .padding(PageControl.thumbInset)
         .frame(height: PageControl.height)
@@ -392,6 +391,19 @@ struct PageActionDivider: View {
     }
 }
 
+extension View {
+    /// 切页和筛选本身会发起查询。只有尚未查询过的搜索词才需要额外刷新。
+    func debouncedSearch(_ query: String, requested: @escaping @MainActor () -> String,
+                         refresh: @escaping @MainActor () -> Void) -> some View {
+        task(id: query) { @MainActor in
+            guard query != requested() else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, query != requested() else { return }
+            refresh()
+        }
+    }
+}
+
 /// 页面栏里的搜索框：与筛选胶囊同高（30pt）同圆角，聚焦时显示柔和的品牌色描边。
 struct PageSearchField: View {
     @Binding var text: String
@@ -408,6 +420,7 @@ struct PageSearchField: View {
                 .foregroundStyle(focused ? Color.brand : Color.secondary)
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
+                .help(prompt)
                 .font(.system(size: PageControl.fontSize))
                 .focused($focused)
                 .onExitCommand {
@@ -465,6 +478,15 @@ enum TokenKind: String, CaseIterable, Identifiable {
         case .input: L10n.text("非缓存输入")
         case .cacheWrite: L10n.text("缓存创建")
         case .output: L10n.text("输出")
+        }
+    }
+
+    func tokens(in stats: UsageStore.ToolStats) -> Int64 {
+        switch self {
+        case .cacheRead: stats.cacheRead
+        case .input: stats.input
+        case .cacheWrite: stats.cacheWrite
+        case .output: stats.output
         }
     }
 

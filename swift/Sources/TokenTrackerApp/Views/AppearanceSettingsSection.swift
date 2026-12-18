@@ -13,7 +13,7 @@ import TokenTrackerCore
 struct AppearanceSettingsSection: View {
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject private var notch = NotchHUDPreferences.shared
-    @ObservedObject var state: AppState
+    let state: AppState
 
     @State private var showAddPort = false
     @State private var portDraft = ""
@@ -22,13 +22,6 @@ struct AppearanceSettingsSection: View {
 
     private var provider: String { state.prefs.menubarProvider }
     private var pinnedPorts: [Int] { state.prefs.menubarPorts }
-
-    private func binding(_ key: String) -> Binding<Bool> {
-        Binding(
-            get: { (state.settings[key] as? NSNumber)?.boolValue ?? false },
-            set: { state.updateSetting(key: key, value: $0) }
-        )
-    }
 
     var body: some View {
         menubarSection
@@ -103,7 +96,7 @@ struct AppearanceSettingsSection: View {
                     .padding(.bottom, 10)
             }
             SettingsDivider()
-            SettingsToggle(L10n.text("紧凑标题"), isOn: binding("menubar_compact"))
+            SettingsToggle(L10n.text("紧凑标题"), isOn: state.boolSetting("menubar_compact"))
             SettingsDivider()
             pinnedPortsRow
         }

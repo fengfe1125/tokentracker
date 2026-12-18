@@ -6,6 +6,23 @@ import Charts
 @testable import TokenTrackerApp
 
 final class TrendChartTests: XCTestCase {
+    func testTodayHighlightsUseOnlyActiveRowsAndKeepStableTies() {
+        func row(_ id: String, tokens: Int64, ts: Int64?) -> UsageStore.SessionRow {
+            var stats = UsageStore.ToolStats()
+            stats.tokens = tokens
+            return .init(tool: "codex", sessionID: id, project: "", ts: ts, model: "", stats: stats)
+        }
+        let rows = [
+            row("empty", tokens: 0, ts: 50), row("old", tokens: 10, ts: nil),
+            row("first", tokens: 10, ts: 10), row("second", tokens: 10, ts: 10),
+            row("third", tokens: 10, ts: 10), row("top", tokens: 20, ts: 7)
+        ]
+        let result = TodaySessionHighlights(rows: rows)
+        XCTAssertEqual(result.count, 5)
+        XCTAssertEqual(result.top.map(\.sessionID), ["top", "first", "second"])
+        XCTAssertTrue(TodaySessionHighlights(rows: [rows[0]]).top.isEmpty)
+    }
+
     @MainActor
     func testSubscriptionCardsHandleUnboundedHostMeasurement() async {
         // 账号页的额度区：AppKit 创建窗口时会用无限宽度来量，结果必须有限
@@ -165,7 +182,7 @@ final class TrendChartTests: XCTestCase {
             activePoints: active,
             total: total,
             yesterdaySameTimeTokens: 31_200_000,
-            sessions: [SessionRowModel(row: sessionRow)],
+            sessions: TodaySessionHighlights(rows: [sessionRow]),
             yi: true,
             onSwitchToBarChart: {},
             onSelectSession: { _ in }

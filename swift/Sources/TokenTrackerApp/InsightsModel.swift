@@ -1,75 +1,81 @@
 import AppKit
-import Combine
+import Observation
 import CryptoKit
 import SwiftUI
 import UserNotifications
 import TokenTrackerCore
 
 @MainActor
-final class InsightsModel: NSObject, ObservableObject {
+@Observable
+final class InsightsModel {
     var codexAccountID = "unknown"
     let path: String
-    @Published var registry: [ProjectIdentity] = []
-    @Published var projects: [ProjectSummary] = []
-    @Published var totals = UsageTotals()
-    @Published var health: [ScanHealth] = []
-    @Published var reports: [WeeklyReport] = []
-    @Published var risks: [RiskNotice] = []
-    @Published var budgets: [BudgetRule] = []
-    @Published var explanation: ConsumptionExplanation?
-    @Published var daily: [UsageBreakdown] = []
-    @Published var agents: [UsageBreakdown] = []
-    @Published var sessions: [UsageSessionSummary] = []
+    var registry: [ProjectIdentity] = []
+    var projects: [ProjectSummary] = []
+    var totals = UsageTotals()
+    var health: [ScanHealth] = []
+    var reports: [WeeklyReport] = []
+    var risks: [RiskNotice] = []
+    var budgets: [BudgetRule] = []
+    var explanation: ConsumptionExplanation?
+    var daily: [UsageBreakdown] = []
+    var agents: [UsageBreakdown] = []
+    var sessions: [UsageSessionSummary] = []
     var onSession: ((String,String) -> Void)?
-    @Published var breakdown: [UsageBreakdown] = []
-    @Published var query = UsageQuery.period("week")
-    @Published var search = ""
+    var breakdown: [UsageBreakdown] = []
+    var query = UsageQuery.period("week")
+    var search = ""
+    enum Focus: Sendable { case summary, projects, reports }
+    @ObservationIgnored var focus: Focus = .summary
+    @ObservationIgnored private(set) var requestedSearch = ""
     /// 项目标签里选了自定义日期：时间不跟全局范围走，直到清除
-    @Published var customRange = false
-    @Published var busy = false
-    @Published var analyticsLoading = false
-    private var analyticsScope = ""
-    @Published private var errorNotice: L10n.Template?
+    var customRange = false
+    var busy = false
+    var analyticsLoading = false
+    @ObservationIgnored private var analyticsScope = ""
+    private var errorNotice: L10n.Template?
     var error: String? { errorNotice.map(L10n.text) }
-    @Published private var backfillProgressNotice: L10n.Template?
+    private var backfillProgressNotice: L10n.Template?
     var backfillProgress: String { backfillProgressNotice.map(L10n.text) ?? "" }
-    @Published private var exportMessageNotice: L10n.Template?
+    private var exportMessageNotice: L10n.Template?
     var exportMessage: String? { exportMessageNotice.map(L10n.text) }
-    @Published var costSources: [UsageBreakdown] = []
-    @Published var exporting = false
-    @Published var notificationsEnabled = false
+    var exporting = false
+    var notificationsEnabled = false
     var onNavigate: ((String?) -> Void)?
-    private var analysisCancellation = ExportCancellation()
+    @ObservationIgnored private var analysisCancellation = ExportCancellation()
     private let analysisQueue=DispatchQueue(label:"tokentracker.insight-analysis",qos:.utility)
     private let maintenanceQueue=DispatchQueue(label:"tokentracker.insight-maintenance",qos:.utility)
     private let queue=DispatchQueue(label:"tokentracker.insights",qos:.userInitiated)
     private let backfillQueue=DispatchQueue(label:"tokentracker.project-backfill",qos:.utility)
-    private var backfillRunning=false
+    @ObservationIgnored private var backfillRunning=false
     private let exportQueue=DispatchQueue(label:"tokentracker.exports",qos:.utility)
-    private var generation=0
-    private var cancellation: ExportCancellation?
+    @ObservationIgnored private var generation=0
+    @ObservationIgnored private var cancellation: ExportCancellation?
     /// 数据健康面板的请求（RootView 以 sheet 呈现）
     struct HealthRequest: Identifiable { let id=UUID();let tool:String?;let rescan:()->Void }
-    @Published var healthRequest: HealthRequest?
-    private var pendingNotifications=Set<String>()
+    var healthRequest: HealthRequest?
+    @ObservationIgnored private var pendingNotifications=Set<String>()
     init(path:String) {
         self.path=path
-        super.init()
         notificationsEnabled=ProcessInfo.processInfo.environment["TT_UI_PREVIEW"] != "1" && UserDefaults.standard.bool(forKey:"tt.notifications.enabled")
         NotificationRouter.shared.onRisk = { [weak self] route in self?.navigateNotification(route) }
     }
-    func refresh(afterScan: Bool = false, more: Bool = false, overviewOnly: Bool = false) {
+    func refresh(afterScan: Bool = false, more: Bool = false) {
         generation += 1
         analysisCancellation.cancel();analysisCancellation=ExportCancellation()
         let cancellation=analysisCancellation
         let version=generation,path=path,query=query,search=search,offset=more ? projects.count : 0
-        let needExplanation = afterScan || explanation == nil || query.projectID != nil
-        let needHealth = afterScan || !overviewOnly || health.isEmpty
-        if !overviewOnly { busy=true }
-        analyticsLoading=true
+        let focus = self.focus
+        let needExplanation = afterScan || explanation == nil || focus == .projects
+        let needHealth = afterScan || healthRequest != nil || health.isEmpty
+        if focus == .projects {
+            requestedSearch = search
+            busy = true
+        }
+        analyticsLoading = true
         let scope="\(query.projectID ?? "")|\(query.tool ?? "")|\(query.model ?? "")|\(query.start ?? 0)|\(query.timeZoneID)"
         if scope != analyticsScope {
-            // 仅在切换具体项目时清空项目详情缓存；概览切换时间范围时保留旧的 explanation / costSources，
+            // 仅在切换具体项目时清空项目详情缓存；概览切换时间范围时保留旧的 explanation，
             // 避免依赖它们的视图塌陷再弹回造成页面跳动。
             if query.projectID != nil {
                 explanation=nil;daily=[];agents=[];sessions=[];breakdown=[]
@@ -95,7 +101,7 @@ final class InsightsModel: NSObject, ObservableObject {
                 let health=needHealth ? try store.health(now:store.nowMs()) : nil
                 let registry: [ProjectIdentity]?
                 let projects: [ProjectSummary]?
-                if overviewOnly {
+                if focus != .projects {
                     registry=nil; projects=nil
                 } else {
                     let loadedRegistry=try store.projectRegistry()
@@ -120,34 +126,32 @@ final class InsightsModel: NSObject, ObservableObject {
                     if self.busy { self.busy=false }
                     if self.errorNotice != nil { self.errorNotice=nil }
                     self.loadAnalytics(query:query,version:version,cancellation:cancellation,
-                                       overviewOnly:overviewOnly,needExplanation:needExplanation)
+                                       focus:focus,needExplanation:needExplanation)
                 }
             } catch is CancellationError { }
-            catch { DispatchQueue.main.async { guard let self,version==self.generation else { return };self.busy=false;self.errorNotice=L10n.message("分析数据读取失败，请重试") } }
+            catch { DispatchQueue.main.async { guard let self,version==self.generation else { return };self.busy=false;self.analyticsLoading=false;self.errorNotice=L10n.message("分析数据读取失败，请重试") } }
         }
     }
     private func loadAnalytics(query:UsageQuery,version:Int,cancellation:ExportCancellation,
-                               overviewOnly:Bool = false,needExplanation:Bool = true) {
+                               focus:Focus,needExplanation:Bool) {
         let path=path, account=codexAccountID
         analysisQueue.async { [weak self] in
             do {
                 try cancellation.check()
                 let store=try UsageStore(path:path)
-                let costSources=try store.breakdown(query,dimension:"cost_source")
                 let risks=try store.budgetRisks()+store.quotaRisks(now:store.nowMs(),codexAccountID:account)
                 try cancellation.check()
                 let explanation=needExplanation
                     ? try store.consumptionExplanation(projectID:query.projectID,cancellation:cancellation)
                     : nil
-                let reports=overviewOnly ? nil : try store.weeklyReports()
-                let budgets=overviewOnly ? nil : try store.budgets()
-                let breakdown=overviewOnly ? nil : try store.breakdown(query,dimension:"model")
-                let daily=(overviewOnly || query.projectID == nil) ? nil : try store.dailyBreakdown(query,cancellation:cancellation)
-                let agents=overviewOnly ? nil : try store.breakdown(query,dimension:"tool")
-                let sessions=(overviewOnly || query.projectID == nil) ? nil : try store.projectSessions(query)
+                let reports = focus == .reports ? try store.weeklyReports() : nil
+                let budgets=focus != .projects ? nil : try store.budgets()
+                let breakdown=focus != .projects ? nil : try store.breakdown(query,dimension:"model")
+                let daily=(focus != .projects || query.projectID == nil) ? nil : try store.dailyBreakdown(query,cancellation:cancellation)
+                let agents=focus != .projects ? nil : try store.breakdown(query,dimension:"tool")
+                let sessions=(focus != .projects || query.projectID == nil) ? nil : try store.projectSessions(query)
                 DispatchQueue.main.async {
                     guard let self,version==self.generation else { return }
-                    if self.costSources != costSources { self.costSources=costSources }
                     if let reports { self.reports=reports }
                     if let budgets, self.budgets != budgets { self.budgets=budgets }
                     if self.risks != risks { self.risks=risks }
@@ -282,7 +286,7 @@ final class InsightsModel: NSObject, ObservableObject {
                     content.userInfo=["route":route]
                     content.sound = .default
                     let request=UNNotificationRequest(identifier:route+":"+risk.cycle+":"+String(risk.level),content:content,trigger:nil)
-                    UNUserNotificationCenter.current().add(request) { error in
+                    UNUserNotificationCenter.current().add(request) { [weak self] error in
                         if error == nil {
                             self?.queue.async { try? UsageStore(path:path).markNotified(risk,now:Int64(Date().timeIntervalSince1970*1000)) }
                         }

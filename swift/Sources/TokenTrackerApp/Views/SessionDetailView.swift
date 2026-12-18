@@ -13,17 +13,16 @@ import TokenTrackerCore
 
 struct SessionDetailView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
-    @State private var detail: UsageStore.SessionDetail?
+    @Bindable var state: AppState
+    @State private var loaded: (id: String, detail: UsageStore.SessionDetail?)?
 
     private var yi: Bool { state.prefs.unitYi }
-
-    private var session: SessionRowModel? {
-        guard let id = state.selectedSessionID else { return nil }
-        return state.sessionRows.first { "\($0.tool)|\($0.sessionID)" == id }.map(SessionRowModel.init)
+    private var detail: UsageStore.SessionDetail? {
+        loaded?.id == state.selectedSessionID ? loaded?.detail : nil
     }
 
     var body: some View {
+        let session = state.selectedSession
         Group {
             if let session {
                 Group {
@@ -31,11 +30,9 @@ struct SessionDetailView: View {
                         SessionTimelineView(state: state, tool: session.tool, sessionID: session.sessionID)
                             .padding(Metrics.pagePadding)
                     } else if state.sessionDetailTab == "conversation" {
-                        SessionTranscriptView(
-                            session: session,
-                            filePath: (detail?.filePath.isEmpty == false ? detail?.filePath : nil) ?? session.filePath,
-                            pathResolved: detail != nil,
-                            metadata: transcriptMetadata(session))
+                        let metadata = metadata(session)
+                        SessionTranscriptView(session: session, filePath: metadata.sourcePath,
+                                              pathResolved: detail != nil, metadata: metadata)
                     } else {
                         content(session)
                     }
@@ -48,7 +45,7 @@ struct SessionDetailView: View {
             }
         }
         .pageChrome(title: session?.title ?? L10n.text("会话详情"),
-                    subtitle: session.map { toolDisplayName($0.tool) + " · " + $0.folderShort } ?? "") {
+                    subtitle: session.map { $0.toolName + " · " + $0.folderShort } ?? "") {
             HStack(spacing: 8) {
                 SegmentedPillPicker(
                     accessibilityTitle: L10n.text("详情"),
@@ -77,18 +74,18 @@ struct SessionDetailView: View {
                 }
             }
         }
-        .task(id: state.selectedSessionID) {
-            detail = nil
+        .task(id: session?.id) {
+            loaded = nil
             guard let session else { return }
-            let loaded = await state.sessionDetail(tool: session.tool,
-                                                   sessionID: session.sessionID)
-            guard state.selectedSessionID == session.id else { return }  // 选中已变，丢弃迟到结果
-            detail = loaded
+            let result = await state.sessionDetail(tool: session.tool, sessionID: session.sessionID)
+            guard !Task.isCancelled, state.selectedSessionID == session.id else { return }
+            loaded = (session.id, result)
         }
     }
 
-    /// 导出 Markdown 的抬头信息：与「会话信息」卡片同口径
-    private func transcriptMetadata(_ session: SessionRowModel) -> TranscriptMarkdown.Metadata {
+    /// 会话信息与 Markdown 导出共用同一份路径、模型和时间范围。
+    private func metadata(_ session: SessionRowModel) -> TranscriptMarkdown.Metadata {
+        let detail = self.detail
         let folder = (detail?.workspacePath.isEmpty == false ? detail?.workspacePath : nil) ?? session.workspacePath
         let models: [String] = {
             if let loaded = detail?.models.map(\.model).filter({ !$0.isEmpty }), !loaded.isEmpty { return loaded }
@@ -98,31 +95,16 @@ struct SessionDetailView: View {
                                              lastMs: detail?.lastTs ?? session.row.ts,
                                              fallbackLastSeen: session.row.lastSeen)
         return TranscriptMarkdown.Metadata(
-            title: session.title, agentName: toolDisplayName(session.tool), sessionID: session.sessionID,
+            title: session.title, agentName: session.toolName, sessionID: session.sessionID,
             workspace: folder, timeRange: time, models: models,
             sourcePath: (detail?.filePath.isEmpty == false ? detail?.filePath : nil) ?? session.filePath)
     }
 
     private func content(_ session: SessionRowModel) -> some View {
-        let effectiveStats = detail?.total ?? session.stats
-        let effectiveFolder = (detail?.workspacePath.isEmpty == false ? detail?.workspacePath : nil)
-            ?? session.workspacePath
-        let effectiveFolderExists = (detail?.workspacePath.isEmpty == false)
-            ? (detail?.workspaceExists ?? false) : session.workspaceExists
-        let effectiveFile = (detail?.filePath.isEmpty == false ? detail?.filePath : nil)
-            ?? session.filePath
-        let effectiveFileExists = (detail?.filePath.isEmpty == false)
-            ? (detail?.fileExists ?? false) : session.fileExists
-        let effectiveModels: [String] = {
-            if let loaded = detail?.models.map(\.model).filter({ !$0.isEmpty }), !loaded.isEmpty {
-                return loaded
-            }
-            return session.models
-        }()
-        let effectiveTime = UIFormat.sessionTimeRange(
-            firstMs: detail?.firstTs ?? session.firstTs,
-            lastMs: detail?.lastTs ?? session.row.ts,
-            fallbackLastSeen: session.row.lastSeen)
+        let detail = self.detail
+        let metadata = metadata(session)
+        let folderExists = detail.flatMap { $0.workspacePath.isEmpty ? nil : $0.workspaceExists } ?? session.workspaceExists
+        let fileExists = detail.flatMap { $0.filePath.isEmpty ? nil : $0.fileExists } ?? session.fileExists
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -132,15 +114,15 @@ struct SessionDetailView: View {
                 DetailCard(title: L10n.text("会话信息")) {
                     SessionMetadataRows(
                         tool: session.tool,
-                        timeText: effectiveTime,
-                        folderPath: effectiveFolder,
-                        folderExists: effectiveFolderExists,
+                        timeText: metadata.timeRange,
+                        folderPath: metadata.workspace,
+                        folderExists: folderExists,
                         fallbackProject: session.project,
                         sessionID: session.sessionID,
-                        models: effectiveModels,
-                        stats: effectiveStats,
-                        filePath: effectiveFile,
-                        fileExists: effectiveFileExists,
+                        models: metadata.models,
+                        stats: detail?.total ?? session.stats,
+                        filePath: metadata.sourcePath,
+                        fileExists: fileExists,
                         yi: yi,
                         showTool: true,
                         compact: false)

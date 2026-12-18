@@ -11,14 +11,14 @@ import TokenTrackerCore
 
 struct AccountsView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    @Bindable var state: AppState
     @State private var showPrivacy = false
     @State private var addingKey = false
     @State private var removing: SubscriptionCard?
 
     private var cards: [SubscriptionCard] { state.subscriptionCards }
     /// 同一账号的多把 API Key（余额完全相同）合并为一行。
-    private var groups: [SubscriptionCardGroup] { state.subscriptionGroups }
+    private var groups: [SubscriptionCardGroup] { state.quotas.groups }
     @State private var filter = WallFilter.all
 
     private var selected: SubscriptionCardGroup? {
@@ -56,8 +56,8 @@ struct AccountsView: View {
                             }
                             .frame(minHeight: 160)
                         } else {
-                            AdaptiveTileGridLayout(maxColumns: 3, fallbackColumns: 2,
-                                                   minColumnWidth: 278, spacing: 14) {
+                            AdaptiveLayout(.tiles(maxColumns: 3, fallbackColumns: 2,
+                                                   minColumnWidth: 278, spacing: 14)) {
                                 ForEach(visible) { group in
                                     AccountTile(group: group) { state.accountFocus = group.id }
                                 }
@@ -629,7 +629,7 @@ private func usageTint(_ used: Double) -> Color {
 
 /// 账号详情：选中账号的额度、信息与操作。
 private struct AccountDetail: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     let group: SubscriptionCardGroup
     let remove: (SubscriptionCard) -> Void
 
@@ -794,7 +794,7 @@ struct AccountQuotaView: View {
 
     var body: some View {
         if AccountStatus.hasData(card), !snapshot.balances.isEmpty {
-            AdaptiveTileGridLayout(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 215, spacing: 12) {
+            AdaptiveLayout(.tiles(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 215, spacing: 12)) {
                 ForEach(snapshot.balances) { balance in
                     BalanceView(balance: balance)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -802,7 +802,7 @@ struct AccountQuotaView: View {
             }
         } else if AccountStatus.hasData(card), !snapshot.windows.isEmpty {
             if let groups = SubscriptionWindowGroup.groups(from: snapshot.windows) {
-                AdaptiveTileGridLayout(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 230, spacing: 28) {
+                AdaptiveLayout(.tiles(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 230, spacing: 28)) {
                     ForEach(groups) { group in
                         VStack(alignment: .leading, spacing: 16) {
                             Text(group.title).font(.headline)
@@ -829,7 +829,6 @@ struct AccountQuotaView: View {
 
     private func quota(_ window: SubscriptionWindow, grouped: Bool) -> some View {
         let used = window.usedPercent
-        let detail = SubscriptionText.windowDetail(window)
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(grouped ? SubscriptionText.windowInGroup(window) : SubscriptionText.window(window))
@@ -851,9 +850,11 @@ struct AccountQuotaView: View {
                 }
                 .frame(height: 6)
             }
-            if !detail.isEmpty {
-                Text(detail)
-                    .font(.caption).foregroundStyle(.secondary)
+            if window.limit != nil || window.resetsAt != nil {
+                QuotaTimeLabel(updates: window.resetsAt != nil) { now in
+                    SubscriptionText.windowDetail(window, now: now)
+                }
+                .font(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

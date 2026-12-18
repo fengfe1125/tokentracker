@@ -3,7 +3,7 @@ import TokenTrackerCore
 
 struct SessionTimelineView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state:AppState
+    let state: AppState
     let tool:String,sessionID:String
     @State private var rows:[ActivityEvent]=[]
     @State private var before:Int64?

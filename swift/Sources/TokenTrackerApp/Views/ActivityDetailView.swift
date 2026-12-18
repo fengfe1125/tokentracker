@@ -5,7 +5,7 @@ import TokenTrackerCore
 @MainActor
 struct ActivityDetailView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    let state: AppState
 
     @State private var range: String
     @State private var agent: String?
@@ -32,9 +32,8 @@ struct ActivityDetailView: View {
         _query = State(initialValue: initialQuery ?? "")
     }
 
-    private var reloadKey: String {
-        [range, agent ?? "all", confidence, status, kind?.rawValue ?? "all", sessionID, query]
-            .joined(separator: "|")
+    private var reloadKey: [String?] {
+        [range, agent, confidence, status, kind?.rawValue, sessionID, query]
     }
 
     private var scopeTitle: String {
@@ -48,11 +47,17 @@ struct ActivityDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                filters
-                    .padding(.horizontal, Metrics.pagePadding)
-                    .padding(.vertical, 10)
+            AdaptiveLayout(.fixedLeading(leadingWidth: 530, minTrailingWidth: 327, spacing: 7,
+                                         horizontalAlignment: .center)) {
+                filters.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 7) {
+                    TextField("Session ID", text: $sessionID).frame(minWidth: 130)
+                    TextField(L10n.text("搜索 Agent / Skill / Tool"), text: $query).frame(minWidth: 190)
+                }
+                .textFieldStyle(.roundedBorder)
             }
+            .padding(.horizontal, Metrics.pagePadding)
+            .padding(.vertical, 10)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -64,8 +69,14 @@ struct ActivityDetailView: View {
         }
         .pageChrome(title: L10n.text("Agent 活动详情"),
                     subtitle: L10n.text("完整分页 · metadata-only · 不保存 Prompt、参数、输出或主机路径"))
-        .task(id: reloadKey) {
-            await reload()
+        .task(id: reloadKey) { await loadPage() }
+        // 搜索、状态和事件类型只过滤时间线，输入时无需重查所有 Agent 的 Skill 覆盖。
+        .task(id: ActivityFilter(range: range, agent: agent, confidence: confidence)) {
+            async let loadedCoverage = state.activitySkillCoverage(range: range, agent: agent)
+            async let loadedSkills = state.activitySkillSummary(range: range, agent: agent, confidence: confidence)
+            let result = await (loadedCoverage, loadedSkills)
+            guard !Task.isCancelled else { return }
+            (coverage, skillRows) = result
         }
     }
 
@@ -108,10 +119,6 @@ struct ActivityDetailView: View {
                 Text(L10n.text("未知")).tag("unknown")
             }
             .labelsHidden().frame(width: 92)
-            TextField("Session ID", text: $sessionID)
-                .textFieldStyle(.roundedBorder).frame(width: 130)
-            TextField(L10n.text("搜索 Agent / Skill / Tool"), text: $query)
-                .textFieldStyle(.roundedBorder).frame(width: 190)
         }
     }
 
@@ -188,7 +195,7 @@ struct ActivityDetailView: View {
                 }
                 if nextBefore != nil {
                     Button(L10n.text("加载更早 100 条")) {
-                        Task { await loadMore() }
+                        Task { await loadPage(more: true) }
                     }
                     .buttonStyle(.bordered)
                     .frame(maxWidth: .infinity)
@@ -207,37 +214,21 @@ struct ActivityDetailView: View {
             .stroke(Color.secondary.opacity(0.12), lineWidth: 0.5))
     }
 
-    private func reload() async {
-        rows = []
-        nextBefore = nil
-        nextBeforeID = nil
-        loading = true
-        async let page = state.activityTimelinePage(
-            range: range, agent: agent, sessionID: clean(sessionID), confidence: confidence,
-            status: status == "all" ? nil : status,
-            limit: 100, before: nil, beforeID: nil, kind: kind, query: clean(query))
-        async let loadedCoverage = state.activitySkillCoverage(range: range, agent: agent)
-        async let loadedSkills = state.activitySkillSummary(range: range, agent: agent, confidence: confidence)
-        let result = await (page, loadedCoverage, loadedSkills)
-        guard !Task.isCancelled else { return }
-        if let page = result.0 {
-            rows = page.rows
-            nextBefore = page.nextBefore
-            nextBeforeID = page.nextBeforeID
+    private func loadPage(more: Bool = false) async {
+        if more {
+            guard !loading, nextBefore != nil else { return }
+        } else {
+            rows = []
+            nextBefore = nil
+            nextBeforeID = nil
         }
-        coverage = result.1
-        skillRows = result.2
-        loading = false
-    }
-
-    private func loadMore() async {
-        guard !loading, let before = nextBefore else { return }
+        let key = reloadKey, before = nextBefore, beforeID = nextBeforeID
         loading = true
         let page = await state.activityTimelinePage(
             range: range, agent: agent, sessionID: clean(sessionID), confidence: confidence,
             status: status == "all" ? nil : status,
-            limit: 100, before: before, beforeID: nextBeforeID, kind: kind, query: clean(query))
-        guard !Task.isCancelled else { return }
+            limit: 100, before: before, beforeID: beforeID, kind: kind, query: clean(query))
+        guard !Task.isCancelled, key == reloadKey, before == nextBefore, beforeID == nextBeforeID else { return }
         if let page {
             rows.append(contentsOf: page.rows)
             nextBefore = page.nextBefore

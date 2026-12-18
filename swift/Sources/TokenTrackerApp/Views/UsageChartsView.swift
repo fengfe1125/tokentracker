@@ -2,7 +2,7 @@
 //  UsageChartsView.swift
 //  TokenTrackerApp
 //
-//  用量页可视化组件与纯聚合逻辑：
+//  用量页可视化：
 //  - UsageDonutCard：项目 / 模型占比环形图（Tokens / 费用切换，悬停高亮 + 点击下钻）
 //  - TokenMixBarCard：Top 项目 / 模型四类 Token 堆叠横条图（悬停明细 + 点击下钻）
 //  - CacheHitComparisonCard：模型输入侧缓存命中率对比图
@@ -12,409 +12,6 @@
 import Charts
 import SwiftUI
 import TokenTrackerCore
-
-// ------------------------------------------------------------------ 数据模型 ----
-
-enum UsageChartMetric: String, CaseIterable, Identifiable {
-    case tokens
-    case cost
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .tokens: "Tokens"
-        case .cost: L10n.text("费用")
-        }
-    }
-}
-
-struct UsageDonutSlice: Identifiable, Equatable {
-    let id: String
-    let label: String
-    let subtitle: String?
-    let value: Double
-    let share: Double
-    let tokens: Int64
-    let costText: String
-    /// 分类索引（0...5 为主题色板，-1 为中性灰，用于「其他」或「未归属」）。
-    let colorIndex: Int
-    let isOther: Bool
-    /// 点击时的业务目标 ID（例如项目 ID 或模型名）；nil 表示不可点击（如「其他」）。
-    let targetID: String?
-}
-
-struct UsageDonutData: Equatable {
-    let slices: [UsageDonutSlice]
-    let totalValue: Double
-    let totalTokens: Int64
-    let totalCost: Double
-    let itemCount: Int
-    let unpricedItemCount: Int
-}
-
-struct TokenMixItem: Identifiable, Equatable {
-    let id: String
-    let label: String
-    let subtitle: String?
-    let input: Int64
-    let output: Int64
-    let cacheRead: Int64
-    let cacheWrite: Int64
-    let costText: String
-    let targetID: String?
-
-    var tokens: Int64 { input + output + cacheRead + cacheWrite }
-    var inputSideTokens: Int64 { input + cacheRead + cacheWrite }
-    var cacheHitRate: Double? {
-        guard inputSideTokens > 0 else { return nil }
-        return Double(cacheRead) / Double(inputSideTokens) * 100
-    }
-
-    func value(for kind: TokenKind) -> Int64 {
-        switch kind {
-        case .cacheRead: cacheRead
-        case .input: input
-        case .cacheWrite: cacheWrite
-        case .output: output
-        }
-    }
-}
-
-struct CacheHitItem: Identifiable, Equatable {
-    let id: String
-    let label: String
-    let subtitle: String?
-    let tool: String
-    let hitRate: Double
-    let cacheRead: Int64
-    let inputSideTokens: Int64
-    let targetID: String?
-}
-
-struct SessionAgentSlice: Identifiable, Equatable {
-    let tool: String
-    let sessions: Int
-    let tokens: Int64
-    let share: Double
-    var id: String { tool }
-}
-
-// ------------------------------------------------------------------ 纯聚合逻辑 ----
-
-enum UsageChartBuilder {
-    /// 项目占比环形图数据。费用口径严格排除全未计价项目，不伪造 $0 扇区。
-    static func projectDonut(projects: [ProjectSummary],
-                             metric: UsageChartMetric,
-                             maxSlices: Int = 5) -> UsageDonutData {
-        let nonEmpty = projects.filter { $0.totals.tokens > 0 }
-        let unpricedCount = nonEmpty.filter {
-            $0.totals.records > 0 && $0.totals.unpriced == $0.totals.records
-        }.count
-
-        struct Entry {
-            let id: String
-            let label: String
-            let subtitle: String
-            let value: Double
-            let tokens: Int64
-            let cost: Double
-            let costText: String
-            let isUnassigned: Bool
-        }
-
-        let entries: [Entry]
-        switch metric {
-        case .tokens:
-            entries = nonEmpty
-                .sorted { $0.totals.tokens > $1.totals.tokens }
-                .map { project in
-                    Entry(id: project.id,
-                          label: projectDisplayName(project),
-                          subtitle: L10n.text("\(project.totals.sessions) 个会话"),
-                          value: Double(project.totals.tokens),
-                          tokens: project.totals.tokens,
-                          cost: project.totals.cost,
-                          costText: UIFormat.costLabel(project.totals),
-                          isUnassigned: project.id == "unassigned")
-                }
-        case .cost:
-            entries = nonEmpty
-                .filter { !($0.totals.records > 0 && $0.totals.unpriced == $0.totals.records) && $0.totals.cost > 0 }
-                .sorted { $0.totals.cost > $1.totals.cost }
-                .map { project in
-                    Entry(id: project.id,
-                          label: projectDisplayName(project),
-                          subtitle: L10n.text("\(project.totals.sessions) 个会话"),
-                          value: project.totals.cost,
-                          tokens: project.totals.tokens,
-                          cost: project.totals.cost,
-                          costText: UIFormat.costLabel(project.totals),
-                          isUnassigned: project.id == "unassigned")
-                }
-        }
-
-        return buildDonutData(
-            entries: entries.map { ($0.id, $0.label, $0.subtitle as String?, $0.value, $0.tokens, $0.cost, $0.costText, $0.isUnassigned, $0.id) },
-            totalItemCount: metric == .tokens ? nonEmpty.count : entries.count,
-            unpricedItemCount: unpricedCount,
-            maxSlices: maxSlices
-        )
-    }
-
-    /// 模型占比环形图数据。费用口径严格排除全未计价模型。
-    static func modelDonut(rows: [UsageStore.ModelRow],
-                           metric: UsageChartMetric,
-                           maxSlices: Int = 5) -> UsageDonutData {
-        let nonEmpty = rows.filter { $0.stats.tokens > 0 }
-        let unpricedCount = nonEmpty.filter {
-            $0.stats.events > 0 && $0.stats.unpriced == $0.stats.events
-        }.count
-
-        struct Entry {
-            let id: String
-            let label: String
-            let subtitle: String
-            let value: Double
-            let tokens: Int64
-            let cost: Double
-            let costText: String
-            let modelKey: String
-        }
-
-        let entries: [Entry]
-        switch metric {
-        case .tokens:
-            entries = nonEmpty
-                .sorted { $0.stats.tokens > $1.stats.tokens }
-                .map { row in
-                    Entry(id: "\(row.tool)|\(row.model)",
-                          label: UIFormat.modelDisplayName(row.model),
-                          subtitle: toolDisplayName(row.tool),
-                          value: Double(row.stats.tokens),
-                          tokens: row.stats.tokens,
-                          cost: row.stats.cost,
-                          costText: UIFormat.sessionCost(row.stats),
-                          modelKey: row.model)
-                }
-        case .cost:
-            entries = nonEmpty
-                .filter { !($0.stats.events > 0 && $0.stats.unpriced == $0.stats.events) && $0.stats.cost > 0 }
-                .sorted { $0.stats.cost > $1.stats.cost }
-                .map { row in
-                    Entry(id: "\(row.tool)|\(row.model)",
-                          label: UIFormat.modelDisplayName(row.model),
-                          subtitle: toolDisplayName(row.tool),
-                          value: row.stats.cost,
-                          tokens: row.stats.tokens,
-                          cost: row.stats.cost,
-                          costText: UIFormat.sessionCost(row.stats),
-                          modelKey: row.model)
-                }
-        }
-
-        return buildDonutData(
-            entries: entries.map { ($0.id, $0.label, $0.subtitle as String?, $0.value, $0.tokens, $0.cost, $0.costText, false, $0.modelKey) },
-            totalItemCount: metric == .tokens ? nonEmpty.count : entries.count,
-            unpricedItemCount: unpricedCount,
-            maxSlices: maxSlices
-        )
-    }
-
-    private static func buildDonutData(
-        entries: [(id: String, label: String, subtitle: String?, value: Double, tokens: Int64, cost: Double, costText: String, neutral: Bool, targetID: String)],
-        totalItemCount: Int,
-        unpricedItemCount: Int,
-        maxSlices: Int
-    ) -> UsageDonutData {
-        let totalValue = entries.reduce(0.0) { $0 + $1.value }
-        let totalTokens = entries.reduce(Int64(0)) { $0 + $1.tokens }
-        let totalCost = entries.reduce(0.0) { $0 + $1.cost }
-        guard totalValue > 0, !entries.isEmpty else {
-            return UsageDonutData(slices: [], totalValue: 0, totalTokens: totalTokens,
-                                  totalCost: totalCost, itemCount: 0,
-                                  unpricedItemCount: unpricedItemCount)
-        }
-
-        // 只剩 1 项时不合并成「其他」，直接完整展示（最多 maxSlices + 1 项）。
-        let shouldRollOther = entries.count > maxSlices + 1
-        let head = shouldRollOther ? Array(entries.prefix(maxSlices)) : entries
-        let tail = shouldRollOther ? Array(entries.dropFirst(maxSlices)) : []
-
-        var paletteCursor = 0
-        var slices: [UsageDonutSlice] = head.map { item in
-            let colorIdx: Int
-            if item.neutral {
-                colorIdx = -1
-            } else {
-                colorIdx = paletteCursor
-                paletteCursor += 1
-            }
-            return UsageDonutSlice(
-                id: item.id,
-                label: item.label,
-                subtitle: item.subtitle,
-                value: item.value,
-                share: item.value / totalValue,
-                tokens: item.tokens,
-                costText: item.costText,
-                colorIndex: colorIdx,
-                isOther: false,
-                targetID: item.targetID
-            )
-        }
-
-        if !tail.isEmpty {
-            let otherValue = tail.reduce(0.0) { $0 + $1.value }
-            let otherTokens = tail.reduce(Int64(0)) { $0 + $1.tokens }
-            let otherCost = tail.reduce(0.0) { $0 + $1.cost }
-            let allTailUnpriced = tail.allSatisfy { $0.costText == L10n.text("未计价") || $0.costText == "—" }
-            slices.append(UsageDonutSlice(
-                id: "__other__",
-                label: L10n.text("其他 (\(tail.count))"),
-                subtitle: nil,
-                value: otherValue,
-                share: otherValue / totalValue,
-                tokens: otherTokens,
-                costText: allTailUnpriced ? L10n.text("未计价") : UIFormat.cost(otherCost),
-                colorIndex: -1,
-                isOther: true,
-                targetID: nil
-            ))
-        }
-
-        return UsageDonutData(slices: slices, totalValue: totalValue, totalTokens: totalTokens,
-                              totalCost: totalCost, itemCount: totalItemCount,
-                              unpricedItemCount: unpricedItemCount)
-    }
-
-    static func projectMix(projects: [ProjectSummary], limit: Int = 6) -> [TokenMixItem] {
-        projects
-            .filter { $0.totals.tokens > 0 }
-            .sorted { $0.totals.tokens > $1.totals.tokens }
-            .prefix(limit)
-            .map { project in
-                TokenMixItem(
-                    id: project.id,
-                    label: projectDisplayName(project),
-                    subtitle: L10n.text("\(project.totals.sessions) 个会话"),
-                    input: project.totals.input,
-                    output: project.totals.output,
-                    cacheRead: project.totals.cacheRead,
-                    cacheWrite: project.totals.cacheWrite,
-                    costText: UIFormat.costLabel(project.totals),
-                    targetID: project.id
-                )
-            }
-    }
-
-    static func modelMix(rows: [UsageStore.ModelRow], limit: Int = 6) -> [TokenMixItem] {
-        rows
-            .filter { $0.stats.tokens > 0 }
-            .sorted { $0.stats.tokens > $1.stats.tokens }
-            .prefix(limit)
-            .map { row in
-                TokenMixItem(
-                    id: "\(row.tool)|\(row.model)",
-                    label: UIFormat.modelDisplayName(row.model),
-                    subtitle: toolDisplayName(row.tool),
-                    input: row.stats.input,
-                    output: row.stats.output,
-                    cacheRead: row.stats.cacheRead,
-                    cacheWrite: row.stats.cacheWrite,
-                    costText: UIFormat.sessionCost(row.stats),
-                    targetID: row.model
-                )
-            }
-    }
-
-    /// 仅包含存在输入侧 Token 的模型；缺失输入侧的模型不伪造 0% 命中率。
-    static func cacheHitItems(rows: [UsageStore.ModelRow], limit: Int = 6) -> [CacheHitItem] {
-        rows
-            .filter { $0.stats.inputSideTokens > 0 }
-            .sorted { $0.stats.tokens > $1.stats.tokens }
-            .prefix(limit)
-            .compactMap { row -> CacheHitItem? in
-                guard let rate = row.stats.cacheHitRate else { return nil }
-                return CacheHitItem(
-                    id: "\(row.tool)|\(row.model)",
-                    label: UIFormat.modelDisplayName(row.model),
-                    subtitle: toolDisplayName(row.tool),
-                    tool: row.tool,
-                    hitRate: rate,
-                    cacheRead: row.stats.cacheRead,
-                    inputSideTokens: row.stats.inputSideTokens,
-                    targetID: row.model
-                )
-            }
-            .sorted { $0.hitRate > $1.hitRate }
-    }
-
-    /// 按顺时针 12 点起始的极坐标命中测试（匹配 Swift Charts SectorMark）。
-    static func sliceID(at point: CGPoint, in size: CGSize,
-                        slices: [UsageDonutSlice],
-                        innerRatio: CGFloat = 0.56) -> String? {
-        guard !slices.isEmpty, size.width > 0, size.height > 0 else { return nil }
-        let radius = min(size.width, size.height) / 2
-        let dx = point.x - size.width / 2
-        let dy = point.y - size.height / 2
-        let dist = hypot(dx, dy)
-        guard dist >= radius * innerRatio, dist <= radius else { return nil }
-
-        let total = slices.reduce(0.0) { $0 + max($1.value, 0) }
-        guard total > 0 else { return nil }
-
-        var angle = atan2(dy, dx) + .pi / 2
-        if angle < 0 { angle += 2 * .pi }
-        let fraction = Double(angle / (2 * .pi))
-
-        var cursor = 0.0
-        for slice in slices {
-            let next = cursor + max(slice.value, 0) / total
-            if fraction < next || slice.id == slices.last?.id {
-                return slice.id
-            }
-            cursor = next
-        }
-        return slices.last?.id
-    }
-
-    /// 会话页按 Agent 汇总占比。
-    static func sessionAgentSummary(rows: [SessionRowModel]) -> [SessionAgentSlice] {
-        var counts: [String: (sessions: Int, tokens: Int64)] = [:]
-        var totalTokens: Int64 = 0
-        for row in rows {
-            let cur = counts[row.tool] ?? (0, 0)
-            counts[row.tool] = (cur.sessions + 1, cur.tokens + row.tokens)
-            totalTokens += row.tokens
-        }
-        let totalSessions = max(rows.count, 1)
-        return counts.map { tool, agg in
-            let share = totalTokens > 0
-                ? Double(agg.tokens) / Double(totalTokens)
-                : Double(agg.sessions) / Double(totalSessions)
-            return SessionAgentSlice(tool: tool, sessions: agg.sessions, tokens: agg.tokens, share: share)
-        }
-        .sorted { $0.tokens != $1.tokens ? $0.tokens > $1.tokens : $0.sessions > $1.sessions }
-    }
-
-    /// 会话页汇总指标，严格区分未计价与零值。
-    static func sessionTotals(rows: [SessionRowModel]) -> (tokens: Int64, costText: String) {
-        let tokens = rows.reduce(Int64(0)) { $0 + $1.tokens }
-        let events = rows.reduce(Int64(0)) { $0 + $1.stats.events }
-        let unpriced = rows.reduce(Int64(0)) { $0 + $1.stats.unpriced }
-        let cost = rows.reduce(0.0) { $0 + $1.cost }
-        let costText: String
-        if events == 0 {
-            costText = "—"
-        } else if unpriced == events {
-            costText = L10n.text("未计价")
-        } else {
-            costText = UIFormat.cost(cost)
-        }
-        return (tokens, costText)
-    }
-}
 
 // ------------------------------------------------------------------ 通用配色与切换 ----
 
@@ -492,14 +89,14 @@ struct UsageDonutCard: View {
             if data.slices.isEmpty {
                 emptyMetricState
             } else {
-                AdaptiveLeadingFixedLayout(
+                AdaptiveLayout(.fixedLeading(
                     leadingWidth: 162,
                     minTrailingWidth: 180,
                     spacing: 18,
                     verticalSpacing: 14,
                     horizontalAlignment: .center,
                     stackCenterLeading: true
-                ) {
+                )) {
                     donutCanvas
                     legendList.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -802,15 +399,11 @@ struct TokenMixBarCard: View {
                     }
                 }
                 .chartOverlay { proxy in
-                    GeometryReader { geo in
-                        TokenMixHoverOverlay(
-                            proxy: proxy,
-                            geo: geo,
-                            itemMap: itemMap,
-                            yi: yi,
-                            hoveredID: $hoveredID,
-                            onSelect: onSelect
-                        )
+                    BarChartOverlay(proxy: proxy, selection: $hoveredID,
+                                    cardSize: CGSize(width: 196, height: 152), select: { id in
+                                        if let target = itemMap[id]?.targetID { onSelect?(target) }
+                                    }) { id in
+                        if let item = itemMap[id] { TokenMixTooltip(item: item, yi: yi, locale: language.locale).equatable() }
                     }
                 }
                 .frame(height: chartHeight)
@@ -826,63 +419,64 @@ struct TokenMixBarCard: View {
     }
 }
 
-/// 独立悬停与浮卡层：hoverLocation 只在此子视图内更新，避免鼠标微移或滚动时 120Hz 重建 Swift Charts。
-private struct TokenMixHoverOverlay: View {
+/// 横条图统一拾取 Y 轴上的行。只有换行才更新图表，光标位置只影响浮层。
+private struct BarChartOverlay<Tooltip: View>: View {
     let proxy: ChartProxy
-    let geo: GeometryProxy
-    let itemMap: [String: TokenMixItem]
-    let yi: Bool
-    @Binding var hoveredID: String?
-    let onSelect: ((String) -> Void)?
+    @Binding var selection: String?
+    var cardSize: CGSize? = nil
+    let select: (String) -> Void
+    @ViewBuilder let tooltip: (String) -> Tooltip
 
-    @State private var hoverLocation: CGPoint = .zero
-    @State private var tokenBox = HoverTokenBox()
+    @State private var location = CGPoint.zero
+    @State private var token = HoverTokenBox()
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Rectangle()
-                .fill(.clear)
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let location):
-                        guard !ScrollActivity.shared.isScrolling else { return }
-                        guard let frame = proxy.plotFrame.map({ geo[$0] }) else { return }
-                        let next = proxy.value(atY: location.y - frame.origin.y, as: String.self)
-                        if hoveredID != next { hoveredID = next }
-                        if next != nil {
-                            if abs(location.x - hoverLocation.x) >= 1 || abs(location.y - hoverLocation.y) >= 1 {
-                                hoverLocation = location
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                Color.clear.contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let point):
+                            guard !ScrollActivity.shared.isScrolling,
+                                  let frame = proxy.plotFrame.map({ geo[$0] }) else { return }
+                            let next = proxy.value(atY: point.y - frame.minY, as: String.self)
+                            if next != selection { selection = next }
+                            if cardSize != nil, next != nil,
+                               abs(point.x - location.x) >= 1 || abs(point.y - location.y) >= 1 {
+                                location = point
                             }
-                            tokenBox.setActive(true) {
-                                if hoveredID != nil { hoveredID = nil }
-                            }
-                        } else {
-                            tokenBox.unregister()
+                            token.setActive(next != nil) { selection = nil }
+                        case .ended:
+                            token.unregister()
+                            if selection != nil { selection = nil }
                         }
-                    case .ended:
-                        tokenBox.unregister()
-                        if hoveredID != nil { hoveredID = nil }
                     }
+                    .onTapGesture { if let selection { select(selection) } }
+                    .onDisappear { token.unregister() }
+                if let id = selection, let cardSize {
+                    let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    tooltip(id)
+                        .padding(9)
+                        .frame(width: cardSize.width, alignment: .leading)
+                        .background(.regularMaterial, in: shape)
+                        .overlay(shape.strokeBorder(Color.cardBorder))
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                        .offset(x: min(max(location.x + 14, 4), max(geo.size.width - cardSize.width - 4, 4)),
+                                y: min(max(location.y - cardSize.height / 2, 4), max(geo.size.height - cardSize.height - 4, 4)))
+                        .allowsHitTesting(false)
                 }
-                .onTapGesture {
-                    if let hoveredID, let target = itemMap[hoveredID]?.targetID {
-                        onSelect?(target)
-                    }
-                }
-                .onDisappear { tokenBox.unregister() }
-            if let hoveredID, let item = itemMap[hoveredID] {
-                tooltip(for: item, in: geo.size)
             }
         }
     }
+}
 
-    private func tooltip(for item: TokenMixItem, in size: CGSize) -> some View {
-        let cardWidth: CGFloat = 196
-        let cardHeight: CGFloat = 152
-        let x = min(max(hoverLocation.x + 14, 4), max(size.width - cardWidth - 4, 4))
-        let y = min(max(hoverLocation.y - cardHeight / 2, 4), max(size.height - cardHeight - 4, 4))
-        return VStack(alignment: .leading, spacing: 4) {
+private struct TokenMixTooltip: View, Equatable {
+    let item: TokenMixItem
+    let yi: Bool
+    let locale: Locale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(item.label)
                     .font(.caption.weight(.semibold))
@@ -918,13 +512,6 @@ private struct TokenMixHoverOverlay: View {
                     .font(.caption2.monospacedDigit().weight(.medium))
             }
         }
-        .padding(9)
-        .frame(width: cardWidth, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.cardBorder))
-        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
-        .offset(x: x, y: y)
-        .allowsHitTesting(false)
     }
 }
 
@@ -1000,15 +587,11 @@ struct CacheHitComparisonCard: View {
                 }
             }
             .chartOverlay { proxy in
-                GeometryReader { geo in
-                    CacheHitHoverOverlay(
-                        proxy: proxy,
-                        geo: geo,
-                        itemMap: itemMap,
-                        yi: yi,
-                        hoveredID: $hoveredID,
-                        onSelect: onSelect
-                    )
+                BarChartOverlay(proxy: proxy, selection: $hoveredID,
+                                cardSize: CGSize(width: 200, height: 86), select: { id in
+                                    if let target = itemMap[id]?.targetID { onSelect?(target) }
+                                }) { id in
+                    if let item = itemMap[id] { CacheHitTooltip(item: item, yi: yi, locale: language.locale).equatable() }
                 }
             }
             .frame(height: chartHeight)
@@ -1023,62 +606,13 @@ struct CacheHitComparisonCard: View {
     }
 }
 
-private struct CacheHitHoverOverlay: View {
-    let proxy: ChartProxy
-    let geo: GeometryProxy
-    let itemMap: [String: CacheHitItem]
+private struct CacheHitTooltip: View, Equatable {
+    let item: CacheHitItem
     let yi: Bool
-    @Binding var hoveredID: String?
-    let onSelect: ((String) -> Void)?
-
-    @State private var hoverLocation: CGPoint = .zero
-    @State private var tokenBox = HoverTokenBox()
+    let locale: Locale
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Rectangle()
-                .fill(.clear)
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let location):
-                        guard !ScrollActivity.shared.isScrolling else { return }
-                        guard let frame = proxy.plotFrame.map({ geo[$0] }) else { return }
-                        let next = proxy.value(atY: location.y - frame.origin.y, as: String.self)
-                        if hoveredID != next { hoveredID = next }
-                        if next != nil {
-                            if abs(location.x - hoverLocation.x) >= 1 || abs(location.y - hoverLocation.y) >= 1 {
-                                hoverLocation = location
-                            }
-                            tokenBox.setActive(true) {
-                                if hoveredID != nil { hoveredID = nil }
-                            }
-                        } else {
-                            tokenBox.unregister()
-                        }
-                    case .ended:
-                        tokenBox.unregister()
-                        if hoveredID != nil { hoveredID = nil }
-                    }
-                }
-                .onTapGesture {
-                    if let hoveredID, let target = itemMap[hoveredID]?.targetID {
-                        onSelect?(target)
-                    }
-                }
-                .onDisappear { tokenBox.unregister() }
-            if let hoveredID, let item = itemMap[hoveredID] {
-                cacheTooltip(for: item, in: geo.size)
-            }
-        }
-    }
-
-    private func cacheTooltip(for item: CacheHitItem, in size: CGSize) -> some View {
-        let cardWidth: CGFloat = 200
-        let cardHeight: CGFloat = 86
-        let x = min(max(hoverLocation.x + 14, 4), max(size.width - cardWidth - 4, 4))
-        let y = min(max(hoverLocation.y - cardHeight / 2, 4), max(size.height - cardHeight - 4, 4))
-        return VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(toolColor(item.tool)).frame(width: 6, height: 6)
                 Text(item.label)
@@ -1105,13 +639,6 @@ private struct CacheHitHoverOverlay: View {
                     .font(.caption2.monospacedDigit())
             }
         }
-        .padding(9)
-        .frame(width: cardWidth, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.cardBorder))
-        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
-        .offset(x: x, y: y)
-        .allowsHitTesting(false)
     }
 }
 
@@ -1119,14 +646,11 @@ private struct CacheHitHoverOverlay: View {
 
 struct SessionSummaryDock: View {
     @ObservedObject private var language = LanguageManager.shared
-    @Environment(\.colorScheme) private var colorScheme
     let rows: [SessionRowModel]
     let yi: Bool
     let onSelectSession: (String) -> Void
 
     @AppStorage("tt.sessions.summaryCollapsed") private var collapsed = true
-    @State private var hoveredSessionID: String?
-    @State private var hoverToken = HoverTokenBox()
 
     var body: some View {
         let totals = UsageChartBuilder.sessionTotals(rows: rows)
@@ -1170,23 +694,22 @@ struct SessionSummaryDock: View {
                 let topSessions = Array(rows.filter { $0.tokens > 0 }
                     .sorted { $0.tokens > $1.tokens }
                     .prefix(4))
-                AdaptiveDividedPairLayout(
+                AdaptiveLayout(.divided(
                     minFirstWidth: 260,
                     minSecondWidth: 320,
                     horizontalSpacing: 20,
                     verticalSpacing: 14
-                ) {
+                )) {
                     agentShareColumn(agents: agents)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Divider().frame(height: 112)
-                    topSessionsColumn(topSessions: topSessions)
+                    TopSessionsChart(topSessions: topSessions, yi: yi, onSelectSession: onSelectSession)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(padding: collapsed ? 10 : 14)
-        .onDisappear { hoverToken.unregister() }
     }
 
     private func agentShareColumn(agents: [SessionAgentSlice]) -> some View {
@@ -1226,9 +749,17 @@ struct SessionSummaryDock: View {
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func topSessionsColumn(topSessions: [SessionRowModel]) -> some View {
+private struct TopSessionsChart: View {
+    @ObservedObject private var language = LanguageManager.shared
+    @Environment(\.colorScheme) private var colorScheme
+    let topSessions: [SessionRowModel]
+    let yi: Bool
+    let onSelectSession: (String) -> Void
+    @State private var hoveredSessionID: String?
+
+    var body: some View {
         let topVal = TrendScale.niceCeiling(Double(topSessions.map(\.tokens).max() ?? 0))
         let domain = topSessions.map(\.id)
         let rowMap = Dictionary(uniqueKeysWithValues: topSessions.map { ($0.id, $0) })
@@ -1283,30 +814,8 @@ struct SessionSummaryDock: View {
                     }
                 }
                 .chartOverlay { proxy in
-                    GeometryReader { geo in
-                        Rectangle()
-                            .fill(.clear)
-                            .contentShape(Rectangle())
-                            .onContinuousHover { phase in
-                                switch phase {
-                                case .active(let location):
-                                    guard !ScrollActivity.shared.isScrolling else { return }
-                                    guard let frame = proxy.plotFrame.map({ geo[$0] }) else { return }
-                                    let next = proxy.value(atY: location.y - frame.origin.y, as: String.self)
-                                    if hoveredSessionID != next { hoveredSessionID = next }
-                                    hoverToken.setActive(next != nil) {
-                                        if hoveredSessionID != nil { hoveredSessionID = nil }
-                                    }
-                                case .ended:
-                                    hoverToken.unregister()
-                                    if hoveredSessionID != nil { hoveredSessionID = nil }
-                                }
-                            }
-                            .onTapGesture {
-                                if let hoveredSessionID {
-                                    onSelectSession(hoveredSessionID)
-                                }
-                            }
+                    BarChartOverlay(proxy: proxy, selection: $hoveredSessionID, select: onSelectSession) { _ in
+                        EmptyView()
                     }
                 }
                 .frame(height: max(84, CGFloat(topSessions.count) * 23 + 4))

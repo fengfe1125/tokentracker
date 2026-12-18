@@ -6,9 +6,51 @@ import XCTest
 
 @MainActor
 final class ScrollPerformanceTests: XCTestCase {
-    override func tearDown() {
-        ScrollActivity.shared.setScrollingForTesting(nil)
-        super.tearDown()
+    override func tearDown() async throws {
+        await MainActor.run { ScrollActivity.shared.setScrollingForTesting(nil) }
+        try await super.tearDown()
+    }
+
+    func testGridMeasuresEachItemOnceAndKeepsIncompleteRowsAligned() {
+        let layout = AdaptiveLayout(.grid(minColumnWidth: 180, maxColumns: 3, spacing: 10))
+        let heights: [CGFloat] = [10, 45, 32, 58, 17]
+        var measured: [Int] = []
+        let result = layout.measure(width: 620, count: heights.count) { index, width in
+            measured.append(index)
+            return CGSize(width: width, height: heights[index])
+        }
+        XCTAssertEqual(measured, Array(heights.indices))
+        XCTAssertEqual(result.size, CGSize(width: 620, height: 113))
+        XCTAssertEqual(result.frames[0], CGRect(x: 0, y: 0, width: 200, height: 45))
+        XCTAssertEqual(result.frames[4], CGRect(x: 210, y: 55, width: 200, height: 58))
+    }
+
+    func testSplitCentersDonutAndDropsDividerBelowThreshold() {
+        let donut = AdaptiveLayout(.fixedLeading(leadingWidth: 162, minTrailingWidth: 180, spacing: 18,
+                                               verticalSpacing: 14, horizontalAlignment: .center, stackCenterLeading: true))
+        let size: (Int, CGFloat) -> CGSize = { index, width in CGSize(width: width, height: index == 0 ? 160 : 80) }
+        let stacked = donut.measure(width: 320, count: 2, size: size)
+        XCTAssertEqual(stacked.frames[0].minX, 79)
+        XCTAssertEqual(stacked.frames[1].minY, 174)
+        XCTAssertEqual(donut.measure(width: 360, count: 2, size: size).frames[1].minY, 40)
+        let pair = AdaptiveLayout(.divided(minFirstWidth: 260, minSecondWidth: 320, horizontalSpacing: 20, verticalSpacing: 14))
+        XCTAssertEqual(pair.measure(width: 620, count: 3, size: size).frames[1], .zero)
+        XCTAssertEqual(pair.measure(width: 621, count: 3, size: size).frames[1].width, 1)
+    }
+
+    func testGridInvalidatesMeasuredHeightAfterContentAndWidthChanges() {
+        func view(width: CGFloat, height: CGFloat) -> some View {
+            AdaptiveLayout(.tiles(maxColumns: 2, fallbackColumns: 1, minColumnWidth: 150, spacing: 12)) {
+                Color.red.frame(height: height)
+                Color.blue.frame(height: 40)
+            }.frame(width: width)
+        }
+        let host = NSHostingView(rootView: view(width: 400, height: 100))
+        XCTAssertEqual(host.fittingSize.height, 100, accuracy: 1)
+        host.rootView = view(width: 400, height: 166)
+        XCTAssertEqual(host.fittingSize.height, 166, accuracy: 1)
+        host.rootView = view(width: 280, height: 166)
+        XCTAssertEqual(host.fittingSize.height, 218, accuracy: 1)
     }
 
     func testScrollActivityClearsRegisteredHoversOnScrollStart() {
@@ -37,25 +79,25 @@ final class ScrollPerformanceTests: XCTestCase {
     }
 
     func testAdaptiveLayoutsSwitchBetweenHorizontalAndVerticalWithFiniteSizes() {
-        let splitWide = NSHostingView(rootView: AdaptiveSplitLayout(
+        let splitWide = NSHostingView(rootView: AdaptiveLayout(.fixedTrailing(
             minLeadingWidth: 480, trailingWidth: 300, spacing: 12
-        ) {
+        )) {
             Color.red.frame(height: 120)
             Color.blue.frame(height: 80)
         }.frame(width: 900))
         XCTAssertEqual(splitWide.fittingSize.height, 120, accuracy: 1)
 
-        let splitNarrow = NSHostingView(rootView: AdaptiveSplitLayout(
+        let splitNarrow = NSHostingView(rootView: AdaptiveLayout(.fixedTrailing(
             minLeadingWidth: 480, trailingWidth: 300, spacing: 12
-        ) {
+        )) {
             Color.red.frame(height: 120)
             Color.blue.frame(height: 80)
         }.frame(width: 600))
         XCTAssertEqual(splitNarrow.fittingSize.height, 212, accuracy: 1)
 
-        let splitUnbounded = NSHostingView(rootView: AdaptiveSplitLayout(
+        let splitUnbounded = NSHostingView(rootView: AdaptiveLayout(.fixedTrailing(
             minLeadingWidth: 480, trailingWidth: 300, spacing: 12
-        ) {
+        )) {
             Color.red.frame(height: 100)
             Color.blue.frame(height: 60)
         })
@@ -63,25 +105,25 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertTrue(splitUnbounded.fittingSize.height.isFinite)
         XCTAssertEqual(splitUnbounded.fittingSize.height, 100, accuracy: 1)
 
-        let equalWide = NSHostingView(rootView: AdaptiveEqualColumnsLayout(
+        let equalWide = NSHostingView(rootView: AdaptiveLayout(.row(
             minColumnWidth: 300, spacing: 16, equalHeight: true
-        ) {
+        )) {
             Color.red.frame(height: 140)
             Color.blue.frame(height: 90)
         }.frame(width: 800))
         XCTAssertEqual(equalWide.fittingSize.height, 140, accuracy: 1)
 
-        let equalNarrow = NSHostingView(rootView: AdaptiveEqualColumnsLayout(
+        let equalNarrow = NSHostingView(rootView: AdaptiveLayout(.row(
             minColumnWidth: 300, spacing: 16, equalHeight: true
-        ) {
+        )) {
             Color.red.frame(height: 140)
             Color.blue.frame(height: 90)
         }.frame(width: 500))
         XCTAssertEqual(equalNarrow.fittingSize.height, 246, accuracy: 1)
 
-        let tilesWide = NSHostingView(rootView: AdaptiveTileGridLayout(
+        let tilesWide = NSHostingView(rootView: AdaptiveLayout(.tiles(
             maxColumns: 4, fallbackColumns: 2, minColumnWidth: 118, spacing: 12
-        ) {
+        )) {
             Color.red.frame(height: 70)
             Color.green.frame(height: 80)
             Color.blue.frame(height: 65)
@@ -89,9 +131,9 @@ final class ScrollPerformanceTests: XCTestCase {
         }.frame(width: 600))
         XCTAssertEqual(tilesWide.fittingSize.height, 80, accuracy: 1)
 
-        let tilesNarrow = NSHostingView(rootView: AdaptiveTileGridLayout(
+        let tilesNarrow = NSHostingView(rootView: AdaptiveLayout(.tiles(
             maxColumns: 4, fallbackColumns: 2, minColumnWidth: 118, spacing: 12
-        ) {
+        )) {
             Color.red.frame(height: 70)
             Color.green.frame(height: 80)
             Color.blue.frame(height: 65)
@@ -99,18 +141,18 @@ final class ScrollPerformanceTests: XCTestCase {
         }.frame(width: 400))
         XCTAssertEqual(tilesNarrow.fittingSize.height, 80 + 12 + 75, accuracy: 1)
 
-        let dividedWide = NSHostingView(rootView: AdaptiveDividedPairLayout(
+        let dividedWide = NSHostingView(rootView: AdaptiveLayout(.divided(
             minFirstWidth: 260, minSecondWidth: 320, horizontalSpacing: 20, verticalSpacing: 14
-        ) {
+        )) {
             Color.red.frame(height: 100)
             Divider().frame(height: 112)
             Color.blue.frame(height: 90)
         }.frame(width: 760))
         XCTAssertEqual(dividedWide.fittingSize.height, 112, accuracy: 1)
 
-        let dividedNarrow = NSHostingView(rootView: AdaptiveDividedPairLayout(
+        let dividedNarrow = NSHostingView(rootView: AdaptiveLayout(.divided(
             minFirstWidth: 260, minSecondWidth: 320, horizontalSpacing: 20, verticalSpacing: 14
-        ) {
+        )) {
             Color.red.frame(height: 100)
             Divider().frame(height: 112)
             Color.blue.frame(height: 90)
@@ -192,9 +234,9 @@ final class ScrollPerformanceTests: XCTestCase {
 
     func testAdaptiveSplitAndLeadingFixedEqualHeight() {
         var splitTrailingHeight: CGFloat = 0
-        let splitWide = NSHostingView(rootView: AdaptiveSplitLayout(
+        let splitWide = NSHostingView(rootView: AdaptiveLayout(.fixedTrailing(
             minLeadingWidth: 480, trailingWidth: 300, spacing: 12, equalHeight: true
-        ) {
+        )) {
             VStack {
                 Color.red.frame(height: 220)
             }
@@ -213,9 +255,9 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertEqual(splitTrailingHeight, 220, accuracy: 1)
 
         // 窄屏纵排时 equalHeight 不应拉出无限高度，仍按自然高度堆叠
-        let splitNarrow = NSHostingView(rootView: AdaptiveSplitLayout(
+        let splitNarrow = NSHostingView(rootView: AdaptiveLayout(.fixedTrailing(
             minLeadingWidth: 480, trailingWidth: 300, spacing: 12, equalHeight: true
-        ) {
+        )) {
             VStack { Color.red.frame(height: 220) }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             VStack {
@@ -227,9 +269,9 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertEqual(splitNarrow.fittingSize.height, 322, accuracy: 1)
 
         var leadingFixedHeight: CGFloat = 0
-        let leadingWide = NSHostingView(rootView: AdaptiveLeadingFixedLayout(
+        let leadingWide = NSHostingView(rootView: AdaptiveLayout(.fixedLeading(
             leadingWidth: 300, minTrailingWidth: 480, spacing: 12, equalHeight: true
-        ) {
+        )) {
             VStack {
                 Color.blue.frame(height: 110)
                 Spacer(minLength: 0)
@@ -247,18 +289,18 @@ final class ScrollPerformanceTests: XCTestCase {
     }
 
     func testAdaptiveAutoGridBreakpointsAndRowHeights() {
-        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 748, minColumnWidth: 260, maxColumns: 4, spacing: 10), 2)
-        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 828, minColumnWidth: 260, maxColumns: 4, spacing: 10), 3)
-        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 1008, minColumnWidth: 260, maxColumns: 4, spacing: 10), 3)
-        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 1128, minColumnWidth: 260, maxColumns: 4, spacing: 10), 4)
-        XCTAssertEqual(AdaptiveAutoGridLayout.maxColumnsFitting(width: 1328, minColumnWidth: 260, maxColumns: 4, spacing: 10), 4)
-        XCTAssertEqual(AdaptiveAutoGridLayout.columns(for: 1008, itemCount: 2, minColumnWidth: 260, maxColumns: 4, spacing: 10), 2)
+        XCTAssertEqual(AdaptiveLayout.maxColumnsFitting(width: 748, minColumnWidth: 260, maxColumns: 4, spacing: 10), 2)
+        XCTAssertEqual(AdaptiveLayout.maxColumnsFitting(width: 828, minColumnWidth: 260, maxColumns: 4, spacing: 10), 3)
+        XCTAssertEqual(AdaptiveLayout.maxColumnsFitting(width: 1008, minColumnWidth: 260, maxColumns: 4, spacing: 10), 3)
+        XCTAssertEqual(AdaptiveLayout.maxColumnsFitting(width: 1128, minColumnWidth: 260, maxColumns: 4, spacing: 10), 4)
+        XCTAssertEqual(AdaptiveLayout.maxColumnsFitting(width: 1328, minColumnWidth: 260, maxColumns: 4, spacing: 10), 4)
+        XCTAssertEqual(AdaptiveLayout.columns(for: 1008, itemCount: 2, minColumnWidth: 260, maxColumns: 4, spacing: 10), 2)
 
         // 8 个卡片在 1008pt 下为 3 列（3+3+2 共 3 行），每行取该行最高子视图
         let heights: [CGFloat] = [80, 92, 84, 70, 88, 76, 82, 95]
-        let grid3Col = NSHostingView(rootView: AdaptiveAutoGridLayout(
+        let grid3Col = NSHostingView(rootView: AdaptiveLayout(.grid(
             minColumnWidth: 260, maxColumns: 4, spacing: 10
-        ) {
+        )) {
             ForEach(heights.indices, id: \.self) { idx in
                 Color.blue.frame(height: heights[idx])
             }
@@ -267,9 +309,9 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertEqual(grid3Col.fittingSize.height, 92 + 88 + 95 + 20, accuracy: 1)
 
         // 同样 8 个卡片在 1208pt 下为 4 列（4+4 共 2 行）
-        let grid4Col = NSHostingView(rootView: AdaptiveAutoGridLayout(
+        let grid4Col = NSHostingView(rootView: AdaptiveLayout(.grid(
             minColumnWidth: 260, maxColumns: 4, spacing: 10
-        ) {
+        )) {
             ForEach(heights.indices, id: \.self) { idx in
                 Color.blue.frame(height: heights[idx])
             }

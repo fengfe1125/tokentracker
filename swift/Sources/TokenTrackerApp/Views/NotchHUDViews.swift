@@ -11,7 +11,7 @@ private func notchColor(_ role: String) -> Color {
 }
 
 struct NotchHUDStripView: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     @ObservedObject var preferences: NotchHUDPreferences
     @ObservedObject private var tasks = TaskReminderModel.shared
     let onHover: (String, Bool) -> Void
@@ -63,7 +63,7 @@ private struct NotchHUDRing: View {
 }
 
 struct NotchHUDTooltipView: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     @ObservedObject var preferences: NotchHUDPreferences
     let provider: String
     var body: some View {
@@ -86,7 +86,7 @@ struct NotchHUDTooltipView: View {
 }
 
 struct NotchHUDDetailView: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     @ObservedObject var model: NotchHUDDetailModel
     @ObservedObject var preferences: NotchHUDPreferences
     let provider: String

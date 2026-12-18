@@ -6,7 +6,7 @@
 //  滚动输出速度（tok/s）与首帧延迟（TTFT）。
 //  - 0 个会话：由 OverviewView 隐藏（0pt）；
 //  - 1 个会话：左侧指标与右侧详细速度曲线；
-//  - 2+ 个会话：单遍自适应多列网格（AdaptiveAutoGridLayout，2–4 列等高），
+//  - 2+ 个会话：单遍自适应多列网格（AdaptiveLayout.grid，2–4 列等高），
 //    默认折叠为 1 整行并支持一键「展开全部 / 收起列表」。
 //
 
@@ -29,14 +29,6 @@ struct LiveActivityCard: View {
     @State private var collapsedColumns = 3
     @State private var isExpanded = false
 
-    private var hasInProgress: Bool {
-        sessions.contains(where: \.isInProgress)
-    }
-
-    private var runningCount: Int {
-        sessions.filter(\.isInProgress).count
-    }
-
     private var canExpand: Bool {
         sessions.count > 1 && sessions.count > collapsedColumns
     }
@@ -45,18 +37,13 @@ struct LiveActivityCard: View {
         isExpanded && canExpand
     }
 
-    private var visibleSessions: [LiveSessionSnapshot] {
-        guard sessions.count > 1 else { return sessions }
-        let limit = effectiveExpanded ? Self.expandedLimit : collapsedColumns
-        return Array(sessions.prefix(limit))
-    }
-
     var body: some View {
+        let runningCount = sessions.count(where: \.isInProgress)
         VStack(alignment: .leading, spacing: 10) {
             CardHeader(title: L10n.text("实时读取")) {
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
-                        LivePulseDot(active: hasInProgress, reduceMotion: reduceMotion)
+                        LivePulseDot(active: runningCount > 0, reduceMotion: reduceMotion)
                         Text(runningCount > 0
                              ? L10n.text("\(runningCount) 个进行中")
                              : L10n.text("刚刚活跃"))
@@ -73,7 +60,7 @@ struct LiveActivityCard: View {
                 }
             }
 
-            if hasInProgress {
+            if runningCount > 0 {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     sessionContent(now: context.date)
                 }
@@ -89,7 +76,7 @@ struct LiveActivityCard: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: Int.self) { proxy in
-            AdaptiveAutoGridLayout.maxColumnsFitting(
+            AdaptiveLayout.maxColumnsFitting(
                 width: proxy.size.width,
                 minColumnWidth: Self.minTileWidth,
                 maxColumns: Self.maxColumns,
@@ -113,12 +100,12 @@ struct LiveActivityCard: View {
         if sessions.count == 1, let single = sessions.first {
             singleSessionButton(single, now: now)
         } else {
-            AdaptiveAutoGridLayout(
+            AdaptiveLayout(.grid(
                 minColumnWidth: Self.minTileWidth,
                 maxColumns: Self.maxColumns,
                 spacing: Self.gridSpacing
-            ) {
-                ForEach(visibleSessions) { session in
+            )) {
+                ForEach(sessions.prefix(effectiveExpanded ? Self.expandedLimit : collapsedColumns)) { session in
                     tileSessionButton(session, now: now)
                 }
             }

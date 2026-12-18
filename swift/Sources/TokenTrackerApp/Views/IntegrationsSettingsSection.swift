@@ -14,7 +14,7 @@ struct IntegrationsSettingsSection: View {
     @ObservedObject private var language = LanguageManager.shared
     @ObservedObject private var preferences = TaskReminderPreferences.shared
     @ObservedObject private var model = TaskReminderModel.shared
-    @ObservedObject var state: AppState
+    @Bindable var state: AppState
 
     enum HookPreview: Identifiable {
         case task(provider: TaskProvider, config: TaskHookConfiguration, installing: Bool)

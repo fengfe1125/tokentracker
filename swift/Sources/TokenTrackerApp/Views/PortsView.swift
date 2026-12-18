@@ -12,8 +12,8 @@ import TokenTrackerCore
 
 struct PortsView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var model: PortsModel
-    @ObservedObject var state: AppState
+    @Bindable var model: PortsModel
+    let state: AppState
 
     var body: some View {
         ScrollView {
@@ -122,9 +122,10 @@ struct PortsView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
             } else {
+                let visible = model.visiblePorts
                 ownershipBar
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: 8)], spacing: 8) {
-                    ForEach(model.visiblePorts) { port in
+                    ForEach(visible) { port in
                         PortTile(port: port, tint: tint(port), owner: owner(port),
                                  pinned: model.isPinned(port.port, state: state),
                                  selected: model.selectedPort == port.port) {
@@ -133,7 +134,7 @@ struct PortsView: View {
                         .transition(.scale(scale: 0.9).combined(with: .opacity))
                     }
                 }
-                if model.visiblePorts.isEmpty {
+                if visible.isEmpty {
                     Text(L10n.text("没有符合筛选的端口。")).font(.caption).foregroundStyle(.secondary)
                 }
                 if let port = model.selected {
@@ -463,8 +464,8 @@ private struct PortTile: View {
 
 /// 开发项目的一行：状态、启动命令、可点选端口、启动 / 重启 / 停止。
 private struct ProjectPortRow: View {
-    @ObservedObject var model: PortsModel
-    @ObservedObject var state: AppState
+    let model: PortsModel
+    let state: AppState
     let project: PortsModel.Project
     @State private var draft = ""
 

@@ -56,8 +56,7 @@ struct ActivityView: View, @MainActor Equatable {
             .padding(Metrics.pagePadding)
         }
         .pageChrome(title: L10n.text("Agent 活动")) { filters }
-        .onChange(of: state.range) { _, _ in refresh() }
-        .onChange(of: state.agent) { _, _ in refresh() }
+        // 全局时间和 Agent 筛选已由 AppState 刷新。这里只处理本页的证据筛选。
         .onChange(of: state.confidence) { _, _ in refresh() }
     }
 
@@ -86,7 +85,7 @@ struct ActivityView: View, @MainActor Equatable {
 
     @ViewBuilder
     private var activityBreakdown: some View {
-        AdaptiveEqualColumnsLayout(minColumnWidth: 300, spacing: Metrics.sectionSpacing) {
+        AdaptiveLayout(.row(minColumnWidth: 300, spacing: Metrics.sectionSpacing)) {
             rankingCard(title: L10n.text("工具榜"), rows: snapshot.toolRows, skill: false)
             rankingCard(title: L10n.text("Skill 榜"), rows: snapshot.skillRows, skill: true)
         }

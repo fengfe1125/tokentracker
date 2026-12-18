@@ -9,7 +9,7 @@
 //
 
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 import TokenTrackerCore
 
@@ -20,7 +20,6 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     private static let healBackoff = 30.0    // 自愈失败后的重试退避
     private static let nudgeInterval = 60.0  // 无条件重排轻推间隔
     private unowned let appState: AppState
-    private var cancellables: [AnyCancellable] = []
 
     private var statusItem: NSStatusItem?
     /// 右键菜单。不挂在 statusItem.menu 上：挂上后左键也会弹菜单，面板就出不来。
@@ -57,12 +56,20 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
     init(appState: AppState) {
         self.appState = appState
         super.init()
-        appState.$today
-            .combineLatest(appState.$quotaEntries, appState.$scanning, appState.$settings)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _, _, _ in self?.animTick() }
-            .store(in: &cancellables)
+        observeDisplay()
         appState.onTokensChanged = { [weak self] in self?.flashStart = Date() }
+    }
+
+    /// Observation 在写入前通知。下一轮只用最终快照渲染一次，动画计时器仍独立运行。
+    private func observeDisplay() {
+        withObservationTracking {
+            _ = (appState.today, appState.quotaEntries, appState.scanning, appState.settings)
+        } onChange: { [weak self] in
+            DispatchQueue.main.async {
+                self?.observeDisplay()
+                self?.animTick()
+            }
+        }
     }
 
     // ------------------------------------------------------------ 偏好 ----
@@ -270,8 +277,12 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
             },
             openTasks: { [weak self] in self?.closePanel(); self?.onOpenTasks?() },
             quit: { [weak self] in self?.onQuit?() })
+        // 按状态栏所在屏幕的可用高度为弹窗箭头和边缘留白，操作栏始终可见。
+        let maxHeight = (button.window?.screen ?? NSScreen.main).map { $0.visibleFrame.height - 32 }
         let hosting = NSHostingController(
-            rootView: MenuBarPanelView(state: appState, actions: actions).appLanguage())
+            rootView: MenuBarPanelView(state: appState, actions: actions)
+                .frame(maxHeight: maxHeight)
+                .appLanguage())
         hosting.sizingOptions = [.preferredContentSize]   // 面板高度跟随内容
         let popover = NSPopover()
         popover.behavior = .transient                     // 点面板外即关闭
@@ -290,9 +301,11 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 
     /// 渲染状态栏标题（整段一张图，样式见 MenuBarStyleRenderer）。动画参数为 nil 时用静态值。
     /// macOS 26 Tahoe 缺陷：重复设置相同内容会导致图标消失，因此只在缓存键变化时才写 button。
-    func render(spin: Int? = nil, flash: Double? = nil, pulse: Double? = nil) {
+    func render() { render(currentDisplay) }
+
+    private func render(_ display: MenuBarDisplay, spin: Int? = nil, flash: Double? = nil, pulse: Double? = nil) {
         guard let button = statusItem?.button else { return }
-        let display = currentDisplay
+        let style = self.style, compact = self.compact
         let anim = MenuBarAnimation(scanning: appState.scanning && !display.tokensOnly,
                                     spin: spin ?? 0, flash: flash, pulse: pulse)
         let labels = Self.labels
@@ -344,9 +357,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
         }
         if active && animTimer == nil {
             animTimer = Timer.scheduledTimer(withTimeInterval: Self.animInterval,
-                                             repeats: true) { _ in
-                // Timer 在主 runloop 上触发（调度时处于主线程）
-                MainActor.assumeIsolated { [weak self] in self?.animTick() }
+                                             repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.animTick() }
             }
         } else if !active {
             stopAnim()
@@ -360,17 +372,18 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 
     private func animTick() {
         let now = Date()
-        let scanning = appState.scanning && currentDisplay.quota != nil
+        let display = currentDisplay
+        let scanning = appState.scanning && display.quota != nil
         scanStarted = scanning ? (scanStarted ?? now) : nil
         let spin = scanStarted.map { Int(now.timeIntervalSince($0) / Self.animInterval) }
         let flash = flashProgress
-        let pulse = !scanning && currentDisplay.quota?.urgency == .crit
+        let pulse = !scanning && display.quota?.urgency == .crit
             ? MenuBarFmt.pulseAlpha(now.timeIntervalSince1970) : nil
         syncAnim(active: scanning || flash != nil || pulse != nil)
         if reduceMotion {
-            render()
+            render(display)
         } else {
-            render(spin: spin, flash: flash, pulse: pulse)
+            render(display, spin: spin, flash: flash, pulse: pulse)
         }
     }
 

@@ -11,10 +11,11 @@ import TokenTrackerCore
 
 struct RootView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    @Bindable var state: AppState
     @ObservedObject private var sidebar = SidebarPreferences.shared
 
     @State private var windowWidth: CGFloat = 1080
+    @State private var alternateToolbarID = false
 
     private var yi: Bool { state.prefs.unitYi }
 
@@ -44,12 +45,11 @@ struct RootView: View {
         .toolbarBackground(.hidden, for: .windowToolbar)
         .background(Color.windowCanvas.ignoresSafeArea())
         .tint(.brand)
-        .background {
-            GeometryReader { proxy in
-                Color.clear
-                    .onAppear { windowWidth = proxy.size.width }
-                    .onChange(of: proxy.size.width) { _, width in windowWidth = width }
-            }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            // 贴靠或还原窗口时，AppKit 可能用上一帧的宽度把整排导航收进溢出菜单。
+            // 只在宽度大幅跳变时让原生工具栏重新测量，正常拖动和切页保持同一组控件。
+            if abs(width - windowWidth) >= 64 { alternateToolbarID.toggle() }
+            windowWidth = width
         }
         .background { HealthSheetHost(model: state.insights, yi: yi) }
         .frame(minWidth: 820, minHeight: 520)
@@ -67,9 +67,7 @@ struct RootView: View {
             .opacity(0)
             .allowsHitTesting(false)
         }
-        .onChange(of: state.selection) { _, _ in state.refreshVisibleData() }
-        .onChange(of: state.usageTab) { _, _ in state.refreshVisibleData() }
-        .onAppear { state.refreshVisibleData() }
+        .onChange(of: state.page, initial: true) { _, _ in state.refreshOnNavigation() }
     }
 
     @ViewBuilder
@@ -106,25 +104,20 @@ struct RootView: View {
 
     @ToolbarContentBuilder
     private var principalToolbarItem: some ToolbarContent {
+        let item = ToolbarItem(id: alternateToolbarID ? "navigation-2" : "navigation", placement: .principal) {
+            topBar
+        }
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
-            ToolbarItem(placement: .principal) {
-                topBar.frame(width: max(windowWidth - 2 * Self.titlebarInset, 480))
-            }
-            .sharedBackgroundVisibility(.hidden)
+            item.sharedBackgroundVisibility(.hidden)
         } else {
-            ToolbarItem(placement: .principal) {
-                topBar.frame(width: max(windowWidth - 2 * Self.titlebarInset, 480))
-            }
+            item
         }
         #else
-        ToolbarItem(placement: .principal) {
-            topBar.frame(width: max(windowWidth - 2 * Self.titlebarInset, 480))
-        }
+        item
         #endif
     }
 
-    /// 顶栏：标签居中、扫描控件靠右。左边放一份隐藏的扫描控件占位，保证标签正好在中间；
     /// 放不下时依次去掉更新时间、把标签收成图标。
     private var topBar: some View {
         ViewThatFits(in: .horizontal) {
@@ -132,24 +125,14 @@ struct RootView: View {
             topBarRow(compact: false, showTime: false)
             topBarRow(compact: true, showTime: false)
         }
+        .frame(width: max(windowWidth - 2 * Self.titlebarInset, 480))
     }
 
     private func topBarRow(compact: Bool, showTime: Bool) -> some View {
-        HStack(spacing: 0) {
-            scanControls(showTime: showTime).hidden().accessibilityHidden(true)
-            Spacer(minLength: 12)
+        CenteredToolbarLayout {
             TopTabBar(state: state, compact: compact)
-            Spacer(minLength: 12)
-            scanControls(showTime: showTime)
+            ScanControls(state: state, showTime: showTime)
         }
-    }
-
-    private func scanControls(showTime: Bool) -> some View {
-        HStack(spacing: 2) {
-            scanStatus(showTime: showTime)
-            scanMenu
-        }
-        .fixedSize()
     }
 
     /// 只有带筛选或返回的页面才显示页面栏；端口、设置、报告不显示
@@ -189,11 +172,17 @@ struct RootView: View {
                 // 左边是固定筛选与视角，右边是当前页自己的搜索与操作
                 Spacer(minLength: 8)
                 if let subtitle = chrome?.subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .layoutPriority(-1)
+                    Group {
+                        if let compact = chrome?.compactSubtitle, windowWidth < 1000 {
+                            Text(compact).fixedSize()
+                        } else {
+                            Text(subtitle).layoutPriority(-1)
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(subtitle)
                 }
                 if let period = UsagePeriod(key: state.range), period.offset > 0 {
                     Text(ScopeRange.title(for: state.range))
@@ -202,7 +191,7 @@ struct RootView: View {
                         .lineLimit(1)
                         .layoutPriority(-1)
                 }
-                PreviousPeriodButton(state: state)
+                PreviousPeriodButton(state: state, compact: state.selection == .sessions && windowWidth < 950)
             } else if let chrome, state.detail != nil || !chrome.subtitle.isEmpty {
                 // 页面名已在顶栏标签上；只有详情页或带副标题（如周报的日期）时才写标题
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -245,9 +234,39 @@ struct RootView: View {
                 .allowsHitTesting(false)
         }
     }
+}
+
+/// 导航居中，扫描控件靠右。左边只预留镜像宽度，不再构建第二排隐藏按钮。
+private struct CenteredToolbarLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let tabs = subviews[0].sizeThatFits(.unspecified)
+        let controls = subviews[1].sizeThatFits(.unspecified)
+        let minimum = tabs.width + 2 * (controls.width + 12)
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? minimum
+        return CGSize(width: max(minimum, width), height: max(tabs.height, controls.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center, proposal: .unspecified)
+        subviews[1].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
+    }
+}
+
+private struct ScanControls: View {
+    @ObservedObject private var language = LanguageManager.shared
+    let state: AppState
+    let showTime: Bool
+
+    var body: some View {
+        HStack(spacing: 2) {
+            scanStatus
+            scanMenu
+        }
+        .fixedSize()
+    }
 
     /// 扫描状态：上次更新时间；点按查看各数据源的健康状况。
-    private func scanStatus(showTime: Bool) -> some View {
+    private var scanStatus: some View {
         Button {
             state.insights.showHealth(rescan: { state.requestScan() })
         } label: {
@@ -286,15 +305,7 @@ struct RootView: View {
             .disabled(state.scanning)
             .help(state.scanning ? L10n.text("扫描中…") : L10n.text("立即扫描"))
             Menu {
-                Picker(L10n.text("刷新间隔"), selection: Binding(
-                    get: { state.scanIntervalSeconds },
-                    set: { state.updateSetting(key: "scan_interval", value: $0) })) {
-                    Text("30s").tag(30)
-                    Text(L10n.text("1分钟")).tag(60)
-                    Text(L10n.text("5分钟")).tag(300)
-                    Text(L10n.text("10分钟")).tag(600)
-                }
-                .pickerStyle(.inline)
+                ScanIntervalPicker(state: state)
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
@@ -313,7 +324,7 @@ struct RootView: View {
 
 /// 数据健康面板：附着在主窗口上。单独成一个视图是为了订阅 InsightsModel 的变化。
 private struct HealthSheetHost: View {
-    @ObservedObject var model: InsightsModel
+    @Bindable var model: InsightsModel
     let yi: Bool
 
     var body: some View {

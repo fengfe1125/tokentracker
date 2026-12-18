@@ -12,27 +12,7 @@ import TokenTrackerCore
 
 struct SessionsView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
-
-    /// nil = 本视图还没发过查询（首次 .task 只记账不重查，避免和 RootView 的刷新撞车）
-    @State private var lastQueriedSearch: String?
-    @State private var cachedSortedRows: [SessionRowModel]
-
-    init(state: AppState) {
-        self.state = state
-        let initialOrder = state.sessionSortOrder
-        _cachedSortedRows = State(initialValue: Self.buildSortedRows(state.sessionRows, order: initialOrder))
-    }
-
-    private static func buildSortedRows(_ raw: [UsageStore.SessionRow],
-                                        order: [KeyPathComparator<SessionRowModel>]) -> [SessionRowModel] {
-        let today = UIFormat.todayString
-        return raw.map { SessionRowModel(row: $0, today: today) }.sorted(using: order)
-    }
-
-    private func rebuildSortedRows() {
-        cachedSortedRows = Self.buildSortedRows(state.sessionRows, order: state.sessionSortOrder)
-    }
+    @Bindable var state: AppState
 
     private var removed: Bool { state.showingRemovedSessions }
     @State private var pendingRemoval: SessionRowModel?
@@ -44,30 +24,31 @@ struct SessionsView: View {
         state.agentFilter.map { L10n.text("\(toolDisplayName($0)) 的会话") } ?? L10n.text("会话记录")
     }
 
-    private var subtitle: String {
-        let n = sortedRows.count
+    private func subtitle(count n: Int) -> String {
         if state.sessionRows.count >= AppState.sessionLimit { return L10n.text("仅显示最近 300 个查询结果中的会话") }
         return state.sessionSearch.isEmpty ? L10n.text("共 \(n) 个会话") : L10n.text("匹配 \(n) 个会话")
     }
 
     var body: some View {
+        let rows = state.visibleSessionRows
         VStack(spacing: 0) {
-            tableView
-            if let selected = selectedRow {
+            tableView(rows)
+            if let id = state.selectedSessionID, let selected = rows.first(where: { $0.id == id }) {
                 Divider()
                 selectedSessionCard(selected)
                     .padding(.horizontal, Metrics.pagePadding)
                     .padding(.vertical, 10)
-            } else if !sortedRows.isEmpty && !removed {
+            } else if !rows.isEmpty && !removed {
                 Divider()
-                SessionSummaryDock(rows: sortedRows, yi: yi) { id in
+                SessionSummaryDock(rows: rows, yi: yi) { id in
                     state.selectedSessionID = id
                 }
                 .padding(.horizontal, Metrics.pagePadding)
                 .padding(.vertical, 10)
             }
         }
-        .pageChrome(title: title, subtitle: subtitle) {
+        .pageChrome(title: title, subtitle: subtitle(count: rows.count),
+                    compactSubtitle: state.sessionRows.count >= AppState.sessionLimit ? L10n.text("最近 300 条") : nil) {
             Menu {
                 Button(L10n.text("时间")) { state.sessionSortOrder = [KeyPathComparator(\.sortTs, order: .reverse)] }
                 Button(L10n.text("成本")) { state.sessionSortOrder = [KeyPathComparator(\.sortCost, order: .reverse)] }
@@ -105,20 +86,7 @@ struct SessionsView: View {
         .alert(errorMessage ?? "", isPresented: Binding(
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
         )) { Button(L10n.text("确定")) {} }
-        .onChange(of: state.sessionRows) { _, _ in rebuildSortedRows() }
-        .onChange(of: state.sessionSortOrder) { _, _ in rebuildSortedRows() }
-        .onChange(of: language.locale) { _, _ in rebuildSortedRows() }
-        // 搜索防抖：refreshData 连带跑统计、detectAll 和配额（含官方 HTTP），
-        // 每敲一个字符跑一次太重
-        .task(id: state.sessionSearch) {
-            guard let last = lastQueriedSearch else {
-                lastQueriedSearch = state.sessionSearch
-                return
-            }
-            guard last != state.sessionSearch else { return }
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            lastQueriedSearch = state.sessionSearch
+        .debouncedSearch(state.sessionSearch, requested: { state.requestedSessionSearch }) {
             state.refreshSessions()
         }
         // ⌘I 打开详情面板（对齐「显示简介」的习惯用法）
@@ -132,19 +100,10 @@ struct SessionsView: View {
 
     // ------------------------------------------------------------ 表 ----
 
-    private var sortedRows: [SessionRowModel] {
-        state.visibleSessions(cachedSortedRows)
-    }
-
     private func openDetail(tab: String = "overview") {
-        let ids = sortedRows.map(\.id)
+        let ids = state.visibleSessionRows.map(\.id)
         guard let selected = state.selectedSessionID, ids.contains(selected) else { return }
         state.showSessionDetail(tab: tab, visibleIDs: ids)
-    }
-
-    private var selectedRow: SessionRowModel? {
-        guard let id = state.selectedSessionID else { return nil }
-        return sortedRows.first { $0.id == id }
     }
 
     private func selectedSessionCard(_ row: SessionRowModel) -> some View {
@@ -218,9 +177,7 @@ struct SessionsView: View {
                     openDetail()
                 }
                 .buttonStyle(.plain).font(.body.weight(.semibold))
-                Text([row.toolName, row.folderShort == row.title ? "" : row.folderShort,
-                      row.modelShort, String(row.sessionID.prefix(8))]
-                    .filter { !$0.isEmpty && $0 != "—" }.joined(separator: "  ·  "))
+                Text(row.caption)
                     .foregroundStyle(.secondary).font(.caption)
             }
             .lineLimit(1)
@@ -298,8 +255,8 @@ struct SessionsView: View {
         }
     }
 
-    private var tableView: some View {
-        Table(sortedRows, selection: $state.selectedSessionID, sortOrder: $state.sessionSortOrder) {
+    private func tableView(_ rows: [SessionRowModel]) -> some View {
+        Table(rows, selection: $state.selectedSessionID, sortOrder: $state.sessionSortOrder) {
             TableColumn(L10n.text("会话"), value: \SessionRowModel.title) { row in
                 sessionLabel(row)
             }.width(min: 155, ideal: 175)
@@ -327,15 +284,16 @@ struct SessionsView: View {
                 .help(L10n.text("最近 32 次计时输出 · 下方为区间平均速度") + "\n" +
                       UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
             }.width(84)
-            TableColumn(L10n.text("操作")) { row in rowActions(row) }.width(198)
+            TableColumn(L10n.text("操作")) { row in rowActions(row) }.width(L10n.isEnglish ? 230 : 198)
         }
-        .environment(\.defaultMinListRowHeight, 62)
+        .environment(\.defaultMinListRowHeight, SessionTableRowHeight.height)
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .scrollContentBackground(.hidden)
+        .background { SessionTableRowHeight().allowsHitTesting(false) }
         .card(padding: 4)
         .padding(.horizontal, Metrics.pagePadding)
         .contextMenu(forSelectionType: String.self) { selection in
-            if let id = selection.first, let row = cachedSortedRows.first(where: { $0.id == id }) {
+            if let id = selection.first, let row = rows.first(where: { $0.id == id }) {
                 Button(L10n.text("查看详情")) {
                     state.selectedSessionID = id
                     openDetail(tab: "overview")
@@ -372,7 +330,7 @@ struct SessionsView: View {
             }
         }
         .overlay {
-            if sortedRows.isEmpty {
+            if rows.isEmpty {
                 ContentUnavailableView(
                     state.sessionSearch.isEmpty ? L10n.text("暂无会话") : L10n.text("没有匹配的会话"),
                     systemImage: state.sessionSearch.isEmpty
@@ -385,128 +343,30 @@ struct SessionsView: View {
 
 }
 
-/// Table 需要 Identifiable + Comparable 键路径；包一层模型并预计算展示文本，
-/// 避免表格滚动复用行时重复拼接字符串或格式化日期。
-struct SessionRowModel: Identifiable {
-    let row: UsageStore.SessionRow
-    let id: String
-    let toolName: String
-    let title: String
-    let folderShort: String
-    let displayFolder: String
-    let sessionSubtitle: String
-    let sessionTooltip: String
-    let models: [String]
-    let modelShort: String
-    let modelsText: String
-    let timeText: String
-    let dateText: String?
-    let fullTimeText: String
-    let costLabel: String
-    let speedLabel: String
-    let ttftLabel: String
+/// 会话各列固定为一至两行。批量重排时，自动测量行高会重入 SwiftUI 的表格代理。
+/// 挂载后只配置与此背景重合的原生表格，空列表也生效。布局不匹配就保留系统行为。
+private struct SessionTableRowHeight: NSViewRepresentable {
+    static let height: CGFloat = 62
 
-    init(row: UsageStore.SessionRow) {
-        self.init(row: row, today: UIFormat.todayString)
-    }
-
-    init(row: UsageStore.SessionRow, today: String) {
-        self.row = row
-        self.id = "\(row.tool)|\(row.sessionID)"
-        self.toolName = toolDisplayName(row.tool)
-
-        let resolvedTitle: String
-        if let t = row.title, !t.isEmpty {
-            resolvedTitle = t
-        } else if !row.workspacePath.isEmpty {
-            resolvedTitle = (row.workspacePath as NSString).lastPathComponent
-        } else {
-            resolvedTitle = row.project.isEmpty ? row.sessionID : row.project
-        }
-        self.title = resolvedTitle
-
-        let resolvedFolderShort: String
-        if !row.workspacePath.isEmpty {
-            resolvedFolderShort = (row.workspacePath as NSString).lastPathComponent
-        } else if row.project.isEmpty {
-            resolvedFolderShort = "—"
-        } else if row.project.hasPrefix("/") {
-            resolvedFolderShort = (row.project as NSString).lastPathComponent
-        } else {
-            resolvedFolderShort = row.project
-        }
-        self.folderShort = resolvedFolderShort
-
-        let resolvedDisplayFolder = !row.workspacePath.isEmpty
-            ? abbreviateHomePath(row.workspacePath) : row.project
-        self.displayFolder = resolvedDisplayFolder
-
-        var subParts: [String] = []
-        if resolvedFolderShort != "—" { subParts.append(resolvedFolderShort) }
-        if !row.sessionID.isEmpty { subParts.append(row.sessionID) }
-        self.sessionSubtitle = subParts.isEmpty ? "—" : subParts.joined(separator: " · ")
-
-        var tipLines = [resolvedTitle]
-        if !resolvedDisplayFolder.isEmpty { tipLines.append(resolvedDisplayFolder) }
-        if !row.sessionID.isEmpty { tipLines.append(row.sessionID) }
-        self.sessionTooltip = tipLines.joined(separator: "\n")
-
-        let filteredModels = row.models.filter { !$0.isEmpty }
-        let resolvedModels = !filteredModels.isEmpty ? filteredModels : (row.model.isEmpty ? [] : [row.model])
-        self.models = resolvedModels
-        let displayModels = resolvedModels.map { UIFormat.modelDisplayName($0) }
-        if let primary = displayModels.first {
-            self.modelShort = displayModels.count > 1 ? "\(primary) +\(displayModels.count - 1)" : primary
-        } else {
-            self.modelShort = "—"
-        }
-        self.modelsText = displayModels.isEmpty ? "—" : displayModels.joined(separator: " · ")
-
-        if let s = row.lastSeen {
-            let parts = s.split(separator: " ")
-            if parts.count == 2 {
-                let d = String(parts[0])
-                self.timeText = String(parts[1].prefix(5))
-                self.dateText = d == today ? nil : d
-            } else {
-                self.timeText = "—"
-                self.dateText = nil
+    final class Anchor: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let root = window?.contentView else { return }
+                let center = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: root.superview)
+                guard let scroll = root.hitTest(center)?.enclosingScrollView,
+                      scroll.bounds.size == bounds.size,
+                      let table = scroll.documentView as? NSTableView, table.rowHeight == height,
+                      table.numberOfRows == 0 || table.rect(ofRow: 0).height <= height + table.intercellSpacing.height
+                else { return }
+                table.usesAutomaticRowHeights = false
             }
-        } else {
-            self.timeText = "—"
-            self.dateText = nil
         }
-
-        self.fullTimeText = UIFormat.sessionTimeRange(
-            firstMs: row.firstTs, lastMs: row.ts, fallbackLastSeen: row.lastSeen
-        )
-        self.costLabel = UIFormat.sessionCost(row.stats)
-        self.speedLabel = UIFormat.tokenSpeed(row.stats.outputTokensPerSecond)
-        self.ttftLabel = UIFormat.ttft(row.stats.averageTtftMs)
     }
 
-    var tool: String { row.tool }
-    var sessionID: String { row.sessionID }
-    var project: String { row.project }
-    var workspacePath: String { row.workspacePath }
-    var workspaceExists: Bool { row.workspaceExists }
-    var filePath: String { row.filePath }
-    var fileExists: Bool { row.fileExists }
-    var stats: UsageStore.ToolStats { row.stats }
-    var projectShort: String { folderShort }
-    var model: String { row.model }
-    var hasTime: Bool { row.lastSeen != nil || (row.ts ?? 0) > 0 }
-    var firstTs: Int64? { row.firstTs }
-    var sortTs: Int64 { row.ts ?? 0 }
-    var activityExact: Int64 { row.activityExact }
-    var activityDerived: Int64 { row.activityDerived }
-    var skills: Int64 { row.skills }
-    var tokens: Int64 { row.stats.tokens }
-    var cost: Double { row.stats.cost }
-    var sortCost: Double { isUnpriced ? -1 : cost }
-    var sortSpeed: Double { row.stats.outputTokensPerSecond ?? -1 }
-    var sortTtft: Double { row.stats.averageTtftMs ?? -1 }
-    var isUnpriced: Bool { row.stats.events > 0 && row.stats.unpriced == row.stats.events }
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) {}
 }
 
 private func activitySubtitle(_ row: SessionRowModel) -> String {

@@ -6,6 +6,35 @@ import XCTest
 
 @MainActor
 final class RefactorUITests: XCTestCase {
+    func testListenerSummaryTracksSnapshotAndIgnoresSearchFilters() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = PortsModel(path: root.appendingPathComponent("usage.db").path,
+                               settings: SettingsStore(path: root.appendingPathComponent("settings.json").path))
+        let system = ListeningPort(port: 5000, pids: [1], process: "system", uid: 0, user: "root",
+                                   executable: "/System/Library/example")
+        let matched = ListeningPort(port: 8080, pids: [2], process: "node", uid: 501, user: "dev",
+                                    commandLine: "npm run dev", projectID: "demo", projectName: "Demo")
+        let other = ListeningPort(port: 8081, pids: [3], process: "swift", uid: 501, user: "dev")
+        model.loadPreviewSnapshot(ports: [system, matched, other], projects: [])
+        XCTAssertEqual(model.systemCount, 1)
+        XCTAssertEqual(model.scopedPorts, [matched, other])
+        XCTAssertEqual(model.matchedCount, 1)
+        XCTAssertEqual(model.unmatchedCount, 1)
+        model.hideSystem = false
+        model.filter = .unmatched
+        XCTAssertEqual(model.visiblePorts, [system, other])
+        model.search = "  SwIFT "
+        XCTAssertEqual(model.visiblePorts, [other])
+        XCTAssertEqual(model.unmatchedCount, 2)
+        model.loadPreviewSnapshot(ports: [matched], projects: [])
+        XCTAssertTrue(model.visiblePorts.isEmpty)
+        XCTAssertEqual(model.unmatchedCount, 0)
+        XCTAssertEqual(model.systemCount, 0)
+        model.search = "npm"
+        model.filter = .all
+        XCTAssertEqual(model.visiblePorts, [matched])
+    }
+
     func testConfirmationExpiresWhenListenerChanges() {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let model = PortsModel(path: root.appendingPathComponent("usage.db").path,

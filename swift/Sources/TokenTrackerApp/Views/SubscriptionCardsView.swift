@@ -163,14 +163,18 @@ enum SubscriptionText {
         return Self.window(window)
     }
 
-    static func windowDetail(_ window: SubscriptionWindow) -> String {
+    static func reset(_ date: Date, now: Date) -> String {
+        L10n.text("\(L10n.Template(verbatim: time(date, relative: true, now: now))) 重置")
+    }
+
+    static func windowDetail(_ window: SubscriptionWindow, now: Date = Date()) -> String {
         var parts: [String] = []
         if let limit = window.limit {
             let unit = window.unit.map { ["requests": "次", "credits": "积分"][$0].map(L10n.label) ?? $0 } ?? ""
             let used = window.used.map(decimal) ?? "—"
             parts.append("\(used) / \(decimal(limit)) \(unit)".trimmingCharacters(in: .whitespaces))
         }
-        if let reset = window.resetsAt { parts.append(L10n.text("\(L10n.Template(verbatim: time(reset, relative: true))) 重置")) }
+        if let date = window.resetsAt { parts.append(reset(date, now: now)) }
         return parts.joined(separator: " · ")
     }
 
@@ -194,6 +198,24 @@ enum SubscriptionText {
         }
         let template = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "MMMdHH:mm"
         return UIFormat.localizedDate(date, template: template, locale: L10n.locale)
+    }
+}
+
+/// 用局部时钟更新重置倒计时。余额、无重置时间的周期和整张账号卡不需要定时刷新。
+struct QuotaTimeLabel: View {
+    let updates: Bool
+    let text: (Date) -> String?
+
+    var body: some View {
+        if updates {
+            TimelineView(.everyMinute) { context in label(at: context.date) }
+        } else {
+            label(at: Date())
+        }
+    }
+
+    @ViewBuilder private func label(at date: Date) -> some View {
+        if let value = text(date), !value.isEmpty { Text(value) }
     }
 }
 
@@ -243,7 +265,31 @@ struct OverviewQuotaPool: Identifiable, Equatable {
 }
 
 /// 速览面板、概览页与账号列表共用的配额排序、最紧窗口选取、重置说明与多账号区分逻辑。
-enum QuotaPresentation {
+struct QuotaPresentation {
+    let cards: [SubscriptionCard]
+    let groups: [SubscriptionCardGroup]
+    let readable: [SubscriptionCardGroup]
+    let disambiguated: Set<SubscriptionProvider>
+    let unreadableCount: Int
+
+    /// 分组与可读性只随账号快照变化。保留原始卡片计数，余额相同的多把 Key 仍只展示一组。
+    init(cards: [SubscriptionCard]) {
+        self.cards = cards
+        groups = SubscriptionCardGroup.group(cards)
+        readable = groups.filter {
+            let snapshot = $0.primary.snapshot
+            return (snapshot.status == .current || snapshot.status == .stale)
+                && !(snapshot.windows.isEmpty && snapshot.balances.isEmpty)
+        }
+        disambiguated = Self.disambiguatedProviders(in: readable)
+        unreadableCount = cards.count {
+            switch $0.snapshot.status {
+            case .signedOut, .expired, .forbidden, .failed: true
+            case .loading, .current, .stale, .unsupported: false
+            }
+        }
+    }
+
     /// 周期从短到长稳定排序（5 小时 → 每日 → 周 → 月度；无周期置后，同周期保留输入顺序）。
     static func durationComesBefore(_ lhs: Int?, _ rhs: Int?, indexA: Int, indexB: Int) -> Bool {
         switch (lhs, rhs) {
@@ -271,15 +317,6 @@ enum QuotaPresentation {
         }
         if let lr = lhs.resetsAt, let rr = rhs.resetsAt, lr != rr { return lr < rr }
         return indexA < indexB
-    }
-
-    /// 过滤有效百分比窗口并按周期从短到长排序。
-    static func orderedByDuration(_ windows: [SubscriptionWindow]) -> [SubscriptionWindow] {
-        windows.enumerated()
-            .filter { $0.element.usedPercent != nil }
-            .sorted { durationComesBefore($0.element.duration, $1.element.duration,
-                                          indexA: $0.offset, indexB: $1.offset) }
-            .map(\.element)
     }
 
     /// 速览面板非分组账号展示的窗口：超出上限时先按紧迫度筛出最关键窗口，最终统一按周期从短到长排列。
@@ -345,7 +382,7 @@ enum QuotaPresentation {
             parts.append(SubscriptionText.windowDuration(duration))
         }
         if let reset = window.resetsAt {
-            parts.append(L10n.text("\(L10n.Template(verbatim: SubscriptionText.time(reset, relative: true, now: now))) 重置"))
+            parts.append(SubscriptionText.reset(reset, now: now))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -358,7 +395,7 @@ enum QuotaPresentation {
         })?.element, let reset = chosen.resetsAt else {
             return nil
         }
-        let timeText = L10n.text("\(L10n.Template(verbatim: SubscriptionText.time(reset, relative: true, now: now))) 重置")
+        let timeText = SubscriptionText.reset(reset, now: now)
         guard windows.count > 1 else { return timeText }
         let label = grouped ? SubscriptionText.windowInGroup(chosen) : SubscriptionText.window(chosen)
         return label + " · " + timeText

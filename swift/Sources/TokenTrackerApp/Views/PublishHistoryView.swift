@@ -8,7 +8,7 @@ import TokenTrackerCore
 
 struct PublishHistoryView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
+    let state: AppState
     @State private var confirmClear = false
     @Environment(\.dismiss) private var dismiss
 

@@ -12,30 +12,26 @@ import TokenTrackerCore
 
 struct OverviewView: View {
     @ObservedObject private var language = LanguageManager.shared
-    @ObservedObject var state: AppState
-    @ObservedObject private var heatmap: UsageHeatmapModel
+    let state: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var slowLoading = false
     /// 「今天」默认常驻展示脉冲面板；用户可临时切到 24 小时柱图查看。
     @State private var forceTodayBarChart = false
 
-    init(state: AppState) {
-        self.state = state
-        self._heatmap = ObservedObject(wrappedValue: state.heatmap)
-    }
-
     private var yi: Bool { state.prefs.unitYi }
 
     var body: some View {
+        let live = filteredLiveSessions
+        let hero = OverviewHero(state: state, forceTodayBarChart: $forceTodayBarChart)
         ScrollView {
             VStack(alignment: .leading, spacing: Metrics.gridSpacing) {
                 if let error = state.dataError {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if !filteredLiveSessions.isEmpty {
+                if !live.isEmpty {
                     LiveActivityCard(
-                        sessions: filteredLiveSessions,
+                        sessions: live,
                         yi: yi,
                         onSelect: { state.openLiveSession($0) }
                     )
@@ -43,46 +39,42 @@ struct OverviewView: View {
                 }
                 switch quotaPosition {
                 case .left:
-                    AdaptiveLeadingFixedLayout(
+                    AdaptiveLayout(.fixedLeading(
                         leadingWidth: 300,
                         minTrailingWidth: 480,
                         spacing: Metrics.gridSpacing,
                         equalHeight: true
-                    ) {
-                        quotaCard(wide: false)
-                        heroCard
+                    )) {
+                        OverviewQuotaCard(state: state, wide: false)
+                        hero
                     }
                 case .top:
-                    quotaCard(wide: true)
-                    heroCard
+                    OverviewQuotaCard(state: state, wide: true)
+                    hero
                 case .right:
-                    AdaptiveSplitLayout(
+                    AdaptiveLayout(.fixedTrailing(
                         minLeadingWidth: 480,
                         trailingWidth: 300,
                         spacing: Metrics.gridSpacing,
                         equalHeight: true
-                    ) {
-                        heroCard
-                        quotaCard(wide: false)
+                    )) {
+                        hero
+                        OverviewQuotaCard(state: state, wide: false)
                     }
                 case .bottom, .hidden:
-                    heroCard
+                    hero
                 }
-                UsageHeatmapView(model: heatmap, yi: yi)
-                AdaptiveEqualColumnsLayout(minColumnWidth: 250, spacing: Metrics.gridSpacing) {
-                    compositionCard
-                    agentCard
-                    modelCard
-                }
-                if quotaPosition == .bottom { quotaCard(wide: true) }
+                UsageHeatmapView(model: state.heatmap, yi: yi)
+                OverviewDistributions(state: state)
+                if quotaPosition == .bottom { OverviewQuotaCard(state: state, wide: true) }
             }
             .padding(.horizontal, Metrics.pagePadding)
             .padding(.bottom, Metrics.pagePadding)
             .padding(.top, 10)
             // 热力图从「今天（1 行）」切到「近 7 天（7 行）」时带动下方卡片一起平滑滑动，
             // 避免子视图单独动画造成卡片间距撕裂或短暂重叠；TrendChart 与 HeatmapCanvas 已各自禁帧内插值。
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: heatmap.chart?.id)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: filteredLiveSessions.isEmpty)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: state.heatmap.chart?.id)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: live.isEmpty)
         }
         // 切换范围时旧数据留在原处，不再整页盖遮罩（那会让窗口闪一下）；
         // 读得慢（超过 0.4 秒）才在顶部浮一个小提示，读失败才盖住内容
@@ -117,17 +109,6 @@ struct OverviewView: View {
         .pageChrome(title: L10n.text("用量概览"))
     }
 
-
-
-    /// 实际展示数据的范围（与 dailyRows / statTotal 同步更新，避免切换瞬间标签和柱图 x 轴错位）
-    private var displayedRange: String { state.loadedRange ?? state.range }
-
-    private var rangeLabel: String {
-        ScopeRange.title(for: displayedRange)
-    }
-
-    // -------------------------------------------------------- 配额与实时 ----
-
     private var quotaPosition: OverviewQuotaPosition {
         OverviewQuotaPosition(rawValue: state.prefs.overviewQuotaPosition) ?? .right
     }
@@ -136,38 +117,23 @@ struct OverviewView: View {
         guard let agent = state.agentFilter else { return state.liveSessions }
         return state.liveSessions.filter { $0.tool == agent }
     }
+}
 
-    /// 有官方数据的账号；配额不随时间范围和 Agent 筛选变化。同一账号的多把 API Key 合并为一行。
-    private var quotaGroups: [SubscriptionCardGroup] {
-        state.subscriptionGroups.filter {
-            ($0.primary.snapshot.status == .current || $0.primary.snapshot.status == .stale)
-                && !($0.primary.snapshot.windows.isEmpty && $0.primary.snapshot.balances.isEmpty)
-        }
-    }
+/// 与实时会话、用量趋势独立刷新。
+private struct OverviewQuotaCard: View {
+    @ObservedObject private var language = LanguageManager.shared
+    let state: AppState
+    let wide: Bool
 
-    private var unreadableAccounts: Int {
-        state.subscriptionCards.filter {
-            switch $0.snapshot.status {
-            case .signedOut, .expired, .forbidden, .failed: return true
-            case .loading, .current, .stale, .unsupported: return false
-            }
-        }.count
-    }
-
-    /// 配额列表：每个账号一行，点一行去账号页看这个账号。
-    /// 侧栏位置（左 / 右）按行高权重截断以与主图卡片等高；页面顶部 / 底部时按宽度自适应多列。
-    private func quotaCard(wide: Bool) -> some View {
-        let groups = quotaGroups
-        let disambiguated = QuotaPresentation.disambiguatedProviders(in: groups)
-        let barCounts = groups.map { group -> Int in
-            let card = group.primary
-            let pools = QuotaPresentation.overviewPools(from: card.snapshot.windows,
-                                                        provider: card.account.provider)
-            if !pools.isEmpty { return pools.count }
-            return QuotaPresentation.tightestWindow(in: card.snapshot.windows) != nil ? 1 : 0
-        }
-        let limit = OverviewQuotaBudget.visibleCount(barCounts: barCounts, wide: wide)
-        let shown = Array(groups.prefix(limit))
+    var body: some View {
+        let groups = state.quotas.readable
+        let disambiguated = state.quotas.disambiguated
+        let unreadableAccounts = state.quotas.unreadableCount
+        // 预算与实际渲染共用同一份窗口选择。隐藏的账号不参与分池和排序。
+        let rows = groups.prefix(wide ? OverviewQuotaBudget.wideMaxRows : OverviewQuotaBudget.sidebarMaxRows)
+            .map { QuotaRow(group: $0, showAccountLabel: disambiguated.contains($0.primary.account.provider)) }
+        let limit = OverviewQuotaBudget.visibleCount(barCounts: rows.map(\.barCount), wide: wide)
+        let buttons = ForEach(rows.prefix(limit), id: \.group.id) { quotaButton($0) }
         return VStack(alignment: .leading, spacing: 4) {
             CardHeader(title: L10n.text("配额")) {
                 HStack(spacing: 10) {
@@ -191,23 +157,17 @@ struct OverviewView: View {
             if wide {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: Metrics.gridSpacing, alignment: .topLeading)],
                           alignment: .leading, spacing: 4) {
-                    ForEach(shown) { group in
-                        quotaButton(group, showAccountLabel: disambiguated.contains(group.primary.account.provider))
-                    }
+                    buttons
                 }
             } else {
-                ForEach(shown) { group in
-                    quotaButton(group, showAccountLabel: disambiguated.contains(group.primary.account.provider))
-                }
-            }
-            if !wide {
+                buttons
                 Spacer(minLength: 0)
             }
-            if groups.count > shown.count || unreadableAccounts > 0 {
+            if groups.count > limit || unreadableAccounts > 0 {
                 HStack(spacing: 8) {
-                    if groups.count > shown.count {
+                    if groups.count > limit {
                         Button { state.selection = .accounts } label: {
-                            Pill(text: L10n.text("还有 \(groups.count - shown.count) 个账号"), tint: .secondary)
+                            Pill(text: L10n.text("还有 \(groups.count - limit) 个账号"), tint: .secondary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -225,12 +185,12 @@ struct OverviewView: View {
         .card()
     }
 
-    private func quotaButton(_ group: SubscriptionCardGroup, showAccountLabel: Bool) -> some View {
+    private func quotaButton(_ row: QuotaRow) -> some View {
         Button {
-            state.accountFocus = group.id
+            state.accountFocus = row.group.id
             state.selection = .accounts
         } label: {
-            QuotaRow(group: group, showAccountLabel: showAccountLabel)
+            row
                 .padding(.vertical, 5)
                 .padding(.horizontal, 6)
                 .hoverHighlight()
@@ -244,7 +204,7 @@ struct OverviewView: View {
     private var quotaPositionMenu: some View {
         Menu {
             Picker(L10n.text("显示位置"), selection: Binding(
-                get: { quotaPosition },
+                get: { OverviewQuotaPosition(rawValue: state.prefs.overviewQuotaPosition) ?? .right },
                 set: { state.updateSetting(key: "overview_quota_position", value: $0.rawValue) }
             )) {
                 ForEach(OverviewQuotaPosition.allCases) { position in
@@ -263,16 +223,26 @@ struct OverviewView: View {
         .help(L10n.text("配额卡片显示位置"))
         .accessibilityLabel(L10n.text("配额卡片显示位置"))
     }
+}
 
-    // -------------------------------------------------------- 首屏大数字 ----
+/// 让实时探测、配额变化、热力图加载都不必重新构建趋势数据和图表。
+private struct OverviewHero: View {
+    @ObservedObject private var language = LanguageManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let state: AppState
+    @Binding var forceTodayBarChart: Bool
+
+    private var yi: Bool { state.prefs.unitYi }
+    /// 数据加载前保留原区间，避免坐标轴与柱子错位。
+    private var displayedRange: String { state.loadedRange ?? state.range }
 
     private var scopeLabel: String {
-        var parts = [L10n.text("真实消耗 Tokens"), rangeLabel]
+        var parts = [L10n.text("真实消耗 Tokens"), ScopeRange.title(for: displayedRange)]
         if let agent = state.agentFilter { parts.append(toolDisplayName(agent)) }
         return parts.joined(separator: " · ")
     }
 
-    private var heroCard: some View {
+    var body: some View {
         let total = state.statTotal
         let unpriced = total.events > 0 && total.unpriced == total.events
         let rawPoints = trendPoints
@@ -281,10 +251,10 @@ struct OverviewView: View {
         let hasData = PeriodTrendBuilder.hasActiveData(in: rawPoints)
         let todayPulseEligible = isToday && TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: rawPoints)
         let showsTodayPulse = todayPulseEligible && !forceTodayBarChart
-        let daySlots = isHourly ? TodayTrendBuilder.daySlots(from: rawPoints, completeDay: !isToday) : []
+        let now = state.updatedAt ?? Date()
         let periodSlots = isHourly
-            ? daySlots
-            : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange)
+            ? TodayTrendBuilder.daySlots(from: rawPoints, now: now, completeDay: !isToday)
+            : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange, now: now)
         let singleActive = !isHourly ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .bottom, spacing: 12) {
@@ -327,11 +297,11 @@ struct OverviewView: View {
                 )
             } else if showsTodayPulse {
                 TodayPulseView(
-                    daySlots: daySlots,
+                    daySlots: periodSlots,
                     activePoints: rawPoints,
                     total: total,
                     yesterdaySameTimeTokens: state.yesterdaySameTimeTokens,
-                    sessions: state.sessionRows.map(SessionRowModel.init),
+                    sessions: TodaySessionHighlights(rows: state.sessionRows),
                     yi: yi,
                     onSwitchToBarChart: { forceTodayBarChart = true },
                     onSelectSession: { id in
@@ -347,13 +317,13 @@ struct OverviewView: View {
                     yi: yi
                 )
             } else {
-                let currentHour = Calendar.current.component(.hour, from: Date())
+                let currentHour = Calendar.current.component(.hour, from: now)
                 let badgeOnLeading = currentHour >= 17
                 ZStack(alignment: badgeOnLeading ? .topLeading : .topTrailing) {
                     TrendChart(points: periodSlots,
                                isHourly: isHourly,
                                yi: yi,
-                               currentTimeLabel: isToday ? TodayTrendBuilder.currentTimeLabel() : nil)
+                               currentTimeLabel: isToday ? TodayTrendBuilder.currentTimeLabel(now: now) : nil)
                         .equatable()
                     if todayPulseEligible && forceTodayBarChart {
                         TodayChartModePill(title: L10n.text("切回脉冲面板"), active: true) {
@@ -383,59 +353,6 @@ struct OverviewView: View {
         }
         .help(help ?? "")
         .accessibilityElement(children: .combine)
-    }
-
-    // ------------------------------------------------------ Token 构成 ----
-
-    private func tokens(_ kind: TokenKind, in stats: UsageStore.ToolStats) -> Int64 {
-        switch kind {
-        case .cacheRead: stats.cacheRead
-        case .input: stats.input
-        case .cacheWrite: stats.cacheWrite
-        case .output: stats.output
-        }
-    }
-
-    private var compositionCard: some View {
-        let total = state.statTotal
-        let sum = TokenKind.allCases.reduce(Int64(0)) { $0 + tokens($1, in: total) }
-        return VStack(alignment: .leading, spacing: 12) {
-            CardHeader(title: L10n.text("Token 构成")) {
-                Text(rangeLabel).font(.caption).foregroundStyle(.secondary)
-            }
-            SegmentedBar(
-                segments: TokenKind.allCases.map { kind in
-                    SegmentedBarSegment(value: Double(tokens(kind, in: total)), color: kind.color, minWidth: 3)
-                },
-                height: 10
-            )
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: sum)
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading,
-                      spacing: Metrics.gridSpacing) {
-                ForEach(TokenKind.allCases) { kind in
-                    let value = tokens(kind, in: total)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Circle().fill(kind.color).frame(width: 7, height: 7)
-                            Text(kind.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Text(UIFormat.compact(value, yi: yi))
-                            .font(.system(size: 15, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                        Text(UIFormat.share(value, of: sum))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                            .contentTransition(.numericText())
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(value.formatted(.number))
-                }
-            }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: sum)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
     }
 
     // ------------------------------------------------------ 使用趋势 ----
@@ -482,6 +399,64 @@ struct OverviewView: View {
             }
             Text(name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
+    }
+}
+
+private struct OverviewDistributions: View {
+    @ObservedObject private var language = LanguageManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let state: AppState
+    private var yi: Bool { state.prefs.unitYi }
+    private var rangeLabel: String { ScopeRange.title(for: state.loadedRange ?? state.range) }
+
+    var body: some View {
+        AdaptiveLayout(.row(minColumnWidth: 250, spacing: Metrics.gridSpacing)) {
+            compositionCard
+            agentCard
+            modelCard
+        }
+    }
+
+    private var compositionCard: some View {
+        let total = state.statTotal
+        let sum = TokenKind.allCases.reduce(Int64(0)) { $0 + $1.tokens(in: total) }
+        return VStack(alignment: .leading, spacing: 12) {
+            CardHeader(title: L10n.text("Token 构成")) {
+                Text(rangeLabel).font(.caption).foregroundStyle(.secondary)
+            }
+            SegmentedBar(
+                segments: TokenKind.allCases.map { kind in
+                    SegmentedBarSegment(value: Double(kind.tokens(in: total)), color: kind.color, minWidth: 3)
+                },
+                height: 10
+            )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: sum)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading,
+                      spacing: Metrics.gridSpacing) {
+                ForEach(TokenKind.allCases) { kind in
+                    let value = kind.tokens(in: total)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Circle().fill(kind.color).frame(width: 7, height: 7)
+                            Text(kind.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Text(UIFormat.compact(value, yi: yi))
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                        Text(UIFormat.share(value, of: sum))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .contentTransition(.numericText())
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(value.formatted(.number))
+                }
+            }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: sum)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 
     // ---------------------------------------------------- Agent / 模型 ----
@@ -647,17 +622,21 @@ private struct QuotaRow: View {
     let showAccountLabel: Bool
     private var card: SubscriptionCard { group.primary }
 
-    private var pools: [OverviewQuotaPool] {
-        QuotaPresentation.overviewPools(from: card.snapshot.windows, provider: card.account.provider)
-    }
+    private let pools: [OverviewQuotaPool]
+    private let tightest: SubscriptionWindow?
+    var barCount: Int { tightest == nil ? pools.count : 1 }
 
-    private var tightest: SubscriptionWindow? {
-        QuotaPresentation.tightestWindow(in: card.snapshot.windows)
+    init(group: SubscriptionCardGroup, showAccountLabel: Bool) {
+        self.group = group
+        self.showAccountLabel = showAccountLabel
+        let card = group.primary
+        let windows = card.snapshot.windows
+        pools = QuotaPresentation.overviewPools(from: windows, provider: card.account.provider)
+        tightest = pools.isEmpty ? QuotaPresentation.tightestWindow(in: windows) : nil
     }
 
     var body: some View {
         let stale = card.snapshot.status == .stale
-        let pools = pools
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(providerColor(card.account.provider)).frame(width: 7, height: 7)
@@ -704,8 +683,11 @@ private struct QuotaRow: View {
             } else if let tightest {
                 MeterBar(fraction: (tightest.usedPercent ?? 0) / 100,
                          tint: quotaColor(tightest.usedPercent).opacity(stale ? 0.5 : 1), height: 4)
-                Text(SubscriptionText.window(tightest)
-                     + (tightest.resetsAt.map { " · " + L10n.text("\(L10n.Template(verbatim: SubscriptionText.time($0, relative: true))) 重置") } ?? ""))
+                QuotaTimeLabel(updates: tightest.resetsAt != nil) { now in
+                    let label = SubscriptionText.window(tightest)
+                    guard let reset = tightest.resetsAt else { return label }
+                    return label + " · " + SubscriptionText.reset(reset, now: now)
+                }
                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
         }
@@ -732,45 +714,12 @@ private struct QuotaRow: View {
                     .layoutPriority(1)
             }
             MeterBar(fraction: pct / 100, tint: tint.opacity(stale ? 0.5 : 1), height: 4)
-            if let subtitle = QuotaPresentation.overviewPoolSubtitle(for: pool.window) {
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+            if pool.window.duration != nil || pool.window.resetsAt != nil {
+                QuotaTimeLabel(updates: pool.window.resetsAt != nil) { now in
+                    QuotaPresentation.overviewPoolSubtitle(for: pool.window, now: now)
+                }
+                .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
-        }
-    }
-}
-
-/// 配额圆环（卡片版）：轨道 + 填充角
-struct RingView: View {
-    @ObservedObject private var language = LanguageManager.shared
-    let pct: Double?
-    let role: String
-    let hasData: Bool
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(ringColor.opacity(hasData ? 0.22 : 1), lineWidth: hasData ? 5 : 1.5)
-            if let pct, hasData {
-                Circle()
-                    .trim(from: 0, to: max(0, min(1, pct / 100)))
-                    .stroke(ringColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }
-            Text(pct.map { String(format: "%.0f", $0) } ?? "—")
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(hasData ? .primary : .tertiary)
-        }
-    }
-
-    private var ringColor: Color {
-        guard hasData else { return Color.secondary.opacity(0.5) }
-        switch role {
-        case "quota_crit": return .red
-        case "quota_warn": return .orange
-        default: return .green
         }
     }
 }

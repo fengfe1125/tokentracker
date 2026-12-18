@@ -77,7 +77,7 @@ enum MenuBarStylePreview {
 }
 
 struct MenuBarStylePicker: View {
-    @ObservedObject var state: AppState
+    let state: AppState
     @ObservedObject private var language = LanguageManager.shared
 
     @State private var scenario = MenuBarStylePreview.Scenario.normal
