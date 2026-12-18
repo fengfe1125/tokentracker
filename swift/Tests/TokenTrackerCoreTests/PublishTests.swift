@@ -327,6 +327,41 @@ final class PublishTests: XCTestCase {
         XCTAssertEqual(attempt.status, 503)
     }
 
+    func testAutomaticPublishRecoversAfterRepeatedTimeouts() throws {
+        let dir = try TempDir()
+        let settings = SettingsStore(path: dir.path("settings.json"))
+        settings.set(key: "publish_enabled", value: NSNumber(value: true))
+        settings.set(key: "publish_endpoint", value: "https://tt.example.com")
+        settings.set(key: "publish_handle", value: "tester")
+        try "tok".write(toFile: dir.path("token"), atomically: true, encoding: .utf8)
+
+        let store = try dir.store()
+        try store.putEvent(tool: "claude", srcKey: "a", sessionID: "s",
+                           ts: store.nowMs() - 86_400_000, input: 10)
+        try store.conn.commit()
+
+        let publisher = PublicStatsPublisher(
+            settings: settings, statePath: dir.path("publish_state.json"),
+            tokens: KeychainPublishTokenStore(fallbackPath: dir.path("token")),
+            history: PublishHistoryStore(path: dir.path("history.json")),
+            http: { _, _, _, _ in (200, ["ok": true]) },
+            now: { 2_000_000 })
+        var failed = PublishState()
+        failed.lastOkAt = 2_000_000 - 901
+        failed.consecutiveFailures = 13
+        failed.lastError = "HTTP 429: rate limited"
+        failed.save(path: dir.path("publish_state.json"))
+        XCTAssertEqual(publisher.publishIfNeeded(store: store).decision, .skipBackoff)
+        failed.lastError = "HTTP 0: timeout"
+        XCTAssertFalse(failed.recoveryDue(at: failed.lastOkAt + 899))
+        XCTAssertTrue(failed.recoveryDue(at: failed.lastOkAt + 900))
+        failed.save(path: dir.path("publish_state.json"))
+        let outcome = publisher.publishIfNeeded(store: store)
+        XCTAssertEqual(outcome.decision, .publish)
+        XCTAssertEqual(outcome.status, 200)
+        XCTAssertEqual(PublishState.load(path: dir.path("publish_state.json")).consecutiveFailures, 0)
+    }
+
     func testPublisherSuccessRecordsHashAndClearsError() throws {
         let dir = try TempDir()
         let settings = SettingsStore(path: dir.path("settings.json"))
