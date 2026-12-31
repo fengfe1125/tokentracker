@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // 独立私有服务。公开统计的部署脚本不会加载此配置。
+  "name": "tokentracker-cloud",
+  "main": "src/cloud.js",
+  "compatibility_date": "2026-09-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [{
+    "binding": "CLOUD_DB",
+    "database_name": "tokentracker-cloud",
+    // 只用于本机模拟。部署时在独立配置副本中替换成私有数据库 ID。
+    "database_id": "00000000-0000-0000-0000-000000000000"
+  }],
+  "send_email": [{ "name": "EMAIL" }],
+  // 用 wrangler secret put 分别设置 CLOUD_AUTH_SECRET 与 CLOUD_ALLOWED_EMAILS。
+  "vars": { "CLOUD_ORIGIN": "", "EMAIL_FROM": "" },
+  "triggers": { "crons": ["23 * * * *"] },
+  "observability": { "enabled": false }
+}

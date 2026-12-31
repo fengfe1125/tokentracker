@@ -118,7 +118,9 @@ TokenTracker has a simple default boundary: **scan locally, store locally, and n
 - Official quota cache: `~/.tokentracker/official_cache.json`
 - Local price catalog: `~/.tokentracker/prices.json`
 
-Network access is used only when querying official subscription quotas or refreshing the login state for the corresponding service. Optional public statistics are disabled by default. When explicitly enabled, the allowlisted payload contains only basic aggregate usage and cost metrics — never project paths, session IDs, titles, prompts, model names, hostnames, or account information.
+To use [cross-device sync](docs/cloud-account-sync.md), sign in under Accounts with an invited email address and a one-time code. Sync starts after sign-in and runs periodically while the app is open. There is no separate pause switch. The private account service receives your email, a random device ID, selected preferences and up to 730 days of token and cost totals by day and tool. Raw logs, chats and provider credentials stay on your Mac. To switch accounts on the same Mac, sign out and sign in with the other address. Your local history and already-applied preferences remain, and the new account receives a fresh summary of this Mac's recent 730 days. Signing out stops sync and removes the remote summaries cached on this Mac.
+
+Subscription quotas and sign-in refreshes use the corresponding provider. Public statistics are separate and off by default. When enabled, they include only aggregate usage and cost metrics. Project paths, session IDs, titles, prompts, model names, hostnames and account information are excluded.
 
 Agent Activity stores metadata such as tool name, session, timestamp, status, and evidence level. It does not store tool arguments, commands, prompts, or output content. See [Metrics](docs/metrics.md) for calculation details and [Migrations](docs/migrations.md) for database compatibility and recovery.
 

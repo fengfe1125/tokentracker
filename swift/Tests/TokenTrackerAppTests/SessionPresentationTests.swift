@@ -120,8 +120,14 @@ final class SessionPresentationTests: XCTestCase {
     @MainActor
     func testSessionListReusesUnchangedRowsAndInvalidatesFormatting() throws {
         let cache = SessionListCache()
-        let byTime = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
-        let byCost = [KeyPathComparator(\SessionRowModel.sortCost, order: .reverse)]
+        let byTime = [KeyPathComparator(\SessionListRow.sortTime, order: .reverse)]
+        let byCost = [KeyPathComparator(\SessionListRow.sortCost, order: .reverse)]
+        let scope = UsageDisplayScope(range: "all", tool: nil, search: "")
+        func rows(_ source: [UsageStore.SessionRow], sortedBy order: [KeyPathComparator<SessionListRow>],
+                  today: String = UIFormat.todayString) -> [SessionRowModel] {
+            cache.content(source, cloud: [], scope: scope, removedIDs: [], removed: false,
+                          sortedBy: order, today: today).local
+        }
         var stats = UsageStore.ToolStats()
         stats.events = 1
         stats.unpriced = 1
@@ -131,31 +137,68 @@ final class SessionPresentationTests: XCTestCase {
         b.tool = "codex"
         b.ts = 2
         let today = "2026-12-18"
-        let first = cache.rows([a, b], sortedBy: byTime, today: today)
+        let first = rows([a, b], sortedBy: byTime, today: today)
         XCTAssertEqual(first.map(\.id), ["codex|same", "claude|same"])
         XCTAssertNil(first[1].dateText)
         XCTAssertEqual(first[1].costLabel, "未计价")
-        let tied = cache.rows([a, b], sortedBy: byCost, today: today)
+        let tied = rows([a, b], sortedBy: byCost, today: today)
         XCTAssertEqual(tied.map(\.id), ["claude|same", "codex|same"])
         XCTAssertTrue(tied[0] === first[1])
         XCTAssertTrue(tied[1] === first[0])
 
         a.title = "updated"
         a.speedSamples = [12, 20]
-        let updated = cache.rows([a, b], sortedBy: byCost, today: today)
+        let updated = rows([a, b], sortedBy: byCost, today: today)
         XCTAssertFalse(updated[0] === tied[0])
         XCTAssertTrue(updated[1] === tied[1])
         XCTAssertEqual(updated[0].title, "updated")
         XCTAssertEqual(updated[0].row.speedSamples, [12, 20])
-        XCTAssertTrue(cache.rows([a, b], sortedBy: byCost, today: today)[0] === updated[0])
+        XCTAssertTrue(rows([a, b], sortedBy: byCost, today: today)[0] === updated[0])
 
-        let tomorrow = cache.rows([a, b], sortedBy: byCost, today: "2026-12-19")
+        let tomorrow = rows([a, b], sortedBy: byCost, today: "2026-12-19")
         XCTAssertEqual(tomorrow[0].dateText, today)
         L10n.setLanguage("en")
-        let english = cache.rows([a, b], sortedBy: byCost, today: "2026-12-19")
+        let english = rows([a, b], sortedBy: byCost, today: "2026-12-19")
         XCTAssertEqual(english[0].costLabel, L10n.text("未计价"))
         XCTAssertNotEqual(tomorrow[0].costLabel, english[0].costLabel)
-        XCTAssertTrue(cache.rows([], sortedBy: byCost).isEmpty)
+        XCTAssertTrue(rows([], sortedBy: byCost).isEmpty)
+    }
+
+    @MainActor
+    func testCloudRefreshReusesLocalModelsAndLimitsDetailsToVisibleLocalSessions() throws {
+        let cache = SessionListCache()
+        let today = "2026-12-18"
+        let first = UsageStore.SessionRow(tool: "codex", sessionID: "first", project: "p",
+                                          lastSeen: today + " 13:00", ts: 1, model: "m", stats: .init())
+        var second = first
+        second.sessionID = "second"
+        second.ts = 2
+        let order = [KeyPathComparator(\SessionListRow.sortTime, order: .reverse)]
+        let row = CloudUsageDay(day: today, tool: "codex", tokens: 30, cost: 0.5)
+        let other = CloudUsageDay(day: "2026-12-17", tool: "claude", tokens: 99, cost: nil)
+        func list(_ cloud: [CloudUsageDay], search: String = "", tool: String? = nil,
+                  removed: Bool = false, hide: Set<String> = []) -> SessionListContent {
+            let scope = UsageDisplayScope(range: "all", tool: tool, search: search)
+            return cache.content([first, second], cloud: cloud, scope: scope, removedIDs: hide,
+                                 removed: removed, sortedBy: order, today: today)
+        }
+        let local = list([])
+        let merged = list([row, other])
+        XCTAssertEqual(merged.rows.map(\.id), ["cloud:2026-12-18|codex", "codex|second",
+                                              "codex|first", "cloud:2026-12-17|claude"])
+        XCTAssertEqual(merged.local.map(\.id), local.local.map(\.id))
+        XCTAssertTrue(merged.local.first === local.local.first)
+        XCTAssertEqual(list([row, other], search: "claude").cloudCount, 1)
+        XCTAssertEqual(list([row, other], tool: "codex").cloudCount, 1)
+        let trash = list([row, other], removed: true, hide: [first.sessionKey])
+        XCTAssertEqual(trash.rows.map(\.id), [first.sessionKey])
+        XCTAssertEqual(trash.cloudCount, 0)
+        XCTAssertEqual(list([row], hide: [first.sessionKey]).local.map(\.id), [second.sessionKey])
+        cache.clearSummaries()
+        let signedOut = list([])
+        XCTAssertTrue(signedOut.local.first === merged.local.first)
+        XCTAssertNil(signedOut.summarySelection(merged.rows.first?.id))
+        XCTAssertEqual(signedOut.cloudCount, 0)
     }
 
     @MainActor

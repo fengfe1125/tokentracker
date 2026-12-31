@@ -648,6 +648,7 @@ struct SessionSummaryDock: View {
     @ObservedObject private var language = LanguageManager.shared
     let rows: [SessionRowModel]
     let yi: Bool
+    let includesCloudSummaries: Bool
     let onSelectSession: (String) -> Void
 
     @AppStorage("tt.sessions.summaryCollapsed") private var collapsed = true
@@ -657,7 +658,7 @@ struct SessionSummaryDock: View {
 
         VStack(alignment: .leading, spacing: collapsed ? 0 : 12) {
             HStack(spacing: 8) {
-                Text(L10n.text("会话分布"))
+                Text(includesCloudSummaries ? L10n.text("本机会话分布") : L10n.text("会话分布"))
                     .font(.subheadline.weight(.semibold))
                 Text("·")
                     .foregroundStyle(.tertiary)

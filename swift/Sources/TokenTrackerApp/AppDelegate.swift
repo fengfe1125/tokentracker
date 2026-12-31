@@ -78,7 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         taskWindows.start()
         self.taskWindows = taskWindows
         bar.onOpenTasks = { [weak taskWindows] in taskWindows?.showList() }
-        tasks.start()
+        // A preview must not refresh an installed hook or bind the user's task socket.
+        if ProcessInfo.processInfo.environment["TT_UI_PREVIEW"] != "1" {
+            tasks.start()
+        }
         dbg("statusItem installed")
 
         mainWindow = MainWindowController(appState: appState)

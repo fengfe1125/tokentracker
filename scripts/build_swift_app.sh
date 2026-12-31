@@ -30,6 +30,17 @@ VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' \
 [ -n "$VERSION" ] || { echo "!! 解析不到 TokenTrackerCore.version" >&2; exit 1; }
 echo "==> 版本 $VERSION"
 
+# 私有账号 Worker 只需配置 HTTPS 来源，服务端密钥不进入客户端。
+DEFAULT_CLOUD_URL="$(sed -n 's/.*public static let defaultOrigin = "\([^"]*\)".*/\1/p' \
+  "$PKG/Sources/TokenTrackerCore/CloudAccount.swift")"
+[ -n "$DEFAULT_CLOUD_URL" ] || { echo "!! 解析不到默认账号服务地址" >&2; exit 1; }
+# 显式提供空值可以构建纯本地版本。
+CLOUD_URL="${TOKENTRACKER_CLOUDFLARE_URL-$DEFAULT_CLOUD_URL}"
+if [[ -n "$CLOUD_URL" && ! "$CLOUD_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$ ]]; then
+  echo "!! TOKENTRACKER_CLOUDFLARE_URL 必须是 HTTPS 根地址" >&2
+  exit 2
+fi
+
 SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
 if [ -z "$SDK_VER" ]; then
   SDK_PATH="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
@@ -93,6 +104,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>TokenTrackerCloudURL</key><string>${CLOUD_URL}</string>
   <!-- 「在终端继续」要向 Terminal / iTerm 发 AppleEvent。没有这条 usage string，
        macOS 不弹授权框、直接拒绝（errAEEventNotPermitted / -1743），
        osascript 非 0 退出，UI 上表现为「终端打开失败，命令已复制到剪贴板」。

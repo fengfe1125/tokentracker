@@ -15,42 +15,66 @@ struct SessionsView: View {
     @Bindable var state: AppState
 
     private var removed: Bool { state.showingRemovedSessions }
+    @State private var selectedSummaryID: String?
     @State private var pendingRemoval: SessionRowModel?
     @State private var errorMessage: String?
     @State private var handoff: AgentHandoff?
     private var yi: Bool { state.prefs.unitYi }
 
     private var title: String {
-        state.agentFilter.map { L10n.text("\(toolDisplayName($0)) 的会话") } ?? L10n.text("会话记录")
+        state.sessionScope.tool.map { L10n.text("\(toolDisplayName($0)) 的会话") } ?? L10n.text("会话记录")
     }
 
-    private func subtitle(count n: Int) -> String {
+    private func subtitle(_ content: SessionListContent) -> String {
+        let n = content.local.count
+        if content.cloudCount > 0 {
+            if state.sessionRows.count >= AppState.sessionLimit {
+                return L10n.text("最近 \(n) 个本机会话 · \(content.cloudCount) 条云端摘要")
+            }
+            return L10n.text("\(n) 个本机会话 · \(content.cloudCount) 条云端摘要")
+        }
         if state.sessionRows.count >= AppState.sessionLimit { return L10n.text("仅显示最近 300 个查询结果中的会话") }
-        return state.sessionSearch.isEmpty ? L10n.text("共 \(n) 个会话") : L10n.text("匹配 \(n) 个会话")
+        return state.sessionScope.search.isEmpty ? L10n.text("共 \(n) 个会话") : L10n.text("匹配 \(n) 个会话")
+    }
+
+    private func compactSubtitle(_ content: SessionListContent) -> String? {
+        if content.cloudCount > 0 {
+            return L10n.text("本机 \(content.local.count) · 云端 \(content.cloudCount)")
+        }
+        return state.sessionRows.count >= AppState.sessionLimit ? L10n.text("最近 300 条") : nil
     }
 
     var body: some View {
-        let rows = state.visibleSessionRows
+        let content = state.sessionListContent
+        let rows = content.local
+        let summary = content.summarySelection(selectedSummaryID)
         VStack(spacing: 0) {
-            tableView(rows)
+            tableView(content)
             if let id = state.selectedSessionID, let selected = rows.first(where: { $0.id == id }) {
                 Divider()
                 selectedSessionCard(selected)
                     .padding(.horizontal, Metrics.pagePadding)
                     .padding(.vertical, 10)
+            } else if summary != nil {
+                Divider()
+                Label(cloudSummaryHelp, systemImage: "icloud")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Metrics.pagePadding)
+                    .padding(.vertical, 10)
             } else if !rows.isEmpty && !removed {
                 Divider()
-                SessionSummaryDock(rows: rows, yi: yi) { id in
+                SessionSummaryDock(rows: rows, yi: yi, includesCloudSummaries: content.cloudCount > 0) { id in
                     state.selectedSessionID = id
                 }
                 .padding(.horizontal, Metrics.pagePadding)
                 .padding(.vertical, 10)
             }
         }
-        .pageChrome(title: title, subtitle: subtitle(count: rows.count),
-                    compactSubtitle: state.sessionRows.count >= AppState.sessionLimit ? L10n.text("最近 300 条") : nil) {
+        .pageChrome(title: title, subtitle: subtitle(content), compactSubtitle: compactSubtitle(content)) {
             Menu {
-                Button(L10n.text("时间")) { state.sessionSortOrder = [KeyPathComparator(\.sortTs, order: .reverse)] }
+                Button(L10n.text("时间")) { state.sessionSortOrder = [KeyPathComparator(\.sortTime, order: .reverse)] }
                 Button(L10n.text("成本")) { state.sessionSortOrder = [KeyPathComparator(\.sortCost, order: .reverse)] }
                 Button(L10n.text("活动")) { state.sessionSortOrder = [KeyPathComparator(\.activityExact, order: .reverse)] }
                 Button(L10n.text("首帧")) { state.sessionSortOrder = [KeyPathComparator(\.sortTtft, order: .reverse)] }
@@ -86,6 +110,12 @@ struct SessionsView: View {
         .alert(errorMessage ?? "", isPresented: Binding(
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
         )) { Button(L10n.text("确定")) {} }
+        .onChange(of: summary) { _, current in
+            if current == nil { selectedSummaryID = nil }
+        }
+        .onChange(of: state.selectedSessionID) { _, current in
+            if current != nil { selectedSummaryID = nil }
+        }
         .debouncedSearch(state.sessionSearch, requested: { state.requestedSessionSearch }) {
             state.refreshSessions()
         }
@@ -99,6 +129,19 @@ struct SessionsView: View {
     }
 
     // ------------------------------------------------------------ 表 ----
+
+    /// 摘要只在当前列表中选中。AppState 的会话详情、上下翻页和恢复操作始终只接收本机 ID。
+    private var tableSelection: Binding<String?> {
+        Binding(get: { state.selectedSessionID ?? selectedSummaryID }, set: { id in
+            let content = state.sessionListContent
+            state.selectedSessionID = content.local.first(where: { $0.id == id })?.id
+            selectedSummaryID = content.summarySelection(id)
+        })
+    }
+
+    private var cloudSummaryHelp: String {
+        L10n.text("云端摘要仅含每日用量和费用，无法查看或继续会话")
+    }
 
     private func openDetail(tab: String = "overview") {
         let ids = state.visibleSessionRows.map(\.id)
@@ -255,36 +298,88 @@ struct SessionsView: View {
         }
     }
 
-    private func tableView(_ rows: [SessionRowModel]) -> some View {
-        Table(rows, selection: $state.selectedSessionID, sortOrder: $state.sessionSortOrder) {
-            TableColumn(L10n.text("会话"), value: \SessionRowModel.title) { row in
-                sessionLabel(row)
-            }.width(min: 155, ideal: 175)
-            TableColumn(L10n.text("时间"), value: \.sortTs) { row in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(row.timeText).monospacedDigit()
-                    Text(row.dateText.map { String($0.suffix(5)) } ?? (row.hasTime ? L10n.text("今天") : "—"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }.help(row.fullTimeText)
-            }.width(58)
-            TableColumn("Tokens", value: \.tokens) { row in
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(UIFormat.tokens(row.tokens, yi: yi)).fontWeight(.medium)
-                    Text(row.costLabel).font(.callout)
-                        .foregroundStyle(row.isUnpriced ? Color.secondary : Color.green)
-                }.monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
-                    .help(UIFormat.sessionTokenBreakdown(row.stats, yi: yi) + "\n" + row.costLabel)
-            }.width(min: 76, ideal: 78, max: 100)
-            TableColumn(L10n.text("速度"), value: \.sortSpeed) { row in
-                VStack(alignment: .trailing, spacing: 4) {
-                    SpeedTrace(samples: row.row.speedSamples).frame(width: 76, height: 18)
-                    Text(row.speedLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+    @ViewBuilder
+    private func listLabel(_ item: SessionListRow) -> some View {
+        switch item {
+        case let .local(row):
+            sessionLabel(row)
+        case .remote:
+            HStack(spacing: 8) {
+                Image(systemName: "icloud.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.teal)
+                    .frame(width: 32, height: 32)
+                    .background(.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(item.title).font(.body.weight(.semibold))
+                    Text(L10n.text("云端摘要") + " · " + L10n.text("其他设备"))
+                        .foregroundStyle(.secondary).font(.caption)
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .help(L10n.text("最近 32 次计时输出 · 下方为区间平均速度") + "\n" +
-                      UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
-            }.width(84)
-            TableColumn(L10n.text("操作")) { row in rowActions(row) }.width(L10n.isEnglish ? 230 : 198)
+                .lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func listTime(_ item: SessionListRow) -> some View {
+        switch item {
+        case let .local(row):
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.timeText).monospacedDigit()
+                Text(row.dateText.map { String($0.suffix(5)) } ?? (row.hasTime ? L10n.text("今天") : "—"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }.help(row.fullTimeText)
+        case let .remote(row):
+            VStack(alignment: .leading, spacing: 4) {
+                Text(String(row.day.suffix(5)))
+                Text(String(row.day.prefix(4))).font(.caption).foregroundStyle(.secondary)
+            }
+            .monospacedDigit()
+            .help(row.day)
+        }
+    }
+
+    private func listTokens(_ item: SessionListRow) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            Text(UIFormat.tokens(item.tokens, yi: yi)).fontWeight(.medium)
+            Text(item.costLabel).font(.callout)
+                .foregroundStyle(item.sortCost < 0 ? Color.secondary : Color.green)
+        }.monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+            .help(item.localSession.map { UIFormat.sessionTokenBreakdown($0.stats, yi: yi) + "\n" + $0.costLabel }
+                  ?? "\(item.tokens) Tokens · \(item.costLabel)")
+    }
+
+    @ViewBuilder
+    private func listSpeed(_ item: SessionListRow) -> some View {
+        if let row = item.localSession {
+            VStack(alignment: .trailing, spacing: 4) {
+                SpeedTrace(samples: row.row.speedSamples).frame(width: 76, height: 18)
+                Text(row.speedLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .help(L10n.text("最近 32 次计时输出 · 下方为区间平均速度") + "\n" +
+                  UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
+        } else {
+            Text("—").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    private func tableView(_ content: SessionListContent) -> some View {
+        Table(content.rows, selection: tableSelection, sortOrder: $state.sessionSortOrder) {
+            TableColumn(L10n.text("会话"), value: \SessionListRow.title) { listLabel($0) }
+                .width(min: 155, ideal: 175)
+            TableColumn(L10n.text("时间"), value: \.sortTime) { listTime($0) }.width(58)
+            TableColumn("Tokens", value: \.tokens) { listTokens($0) }
+                .width(min: 76, ideal: 78, max: 100)
+            TableColumn(L10n.text("速度"), value: \.sortSpeed) { listSpeed($0) }.width(84)
+            TableColumn(L10n.text("操作")) { item in
+                if let row = item.localSession {
+                    rowActions(row)
+                } else {
+                    Text(L10n.text("按天汇总")).font(.callout).foregroundStyle(.secondary)
+                        .help(cloudSummaryHelp)
+                }
+            }.width(L10n.isEnglish ? 230 : 198)
         }
         .environment(\.defaultMinListRowHeight, SessionTableRowHeight.height)
         .tableStyle(.inset(alternatesRowBackgrounds: false))
@@ -293,7 +388,7 @@ struct SessionsView: View {
         .card(padding: 4)
         .padding(.horizontal, Metrics.pagePadding)
         .contextMenu(forSelectionType: String.self) { selection in
-            if let id = selection.first, let row = rows.first(where: { $0.id == id }) {
+            if let id = selection.first, let row = content.local.first(where: { $0.id == id }) {
                 Button(L10n.text("查看详情")) {
                     state.selectedSessionID = id
                     openDetail(tab: "overview")
@@ -324,18 +419,18 @@ struct SessionsView: View {
                 }
             }
         } primaryAction: { selection in    // primaryAction = 双击
-            if let id = selection.first {
+            if let id = selection.first, content.local.contains(where: { $0.id == id }) {
                 state.selectedSessionID = id
                 openDetail()
             }
         }
         .overlay {
-            if rows.isEmpty {
+            if content.rows.isEmpty {
                 ContentUnavailableView(
-                    state.sessionSearch.isEmpty ? L10n.text("暂无会话") : L10n.text("没有匹配的会话"),
-                    systemImage: state.sessionSearch.isEmpty
+                    state.sessionScope.search.isEmpty ? L10n.text("暂无会话") : L10n.text("没有匹配的会话"),
+                    systemImage: state.sessionScope.search.isEmpty
                         ? "list.bullet.rectangle" : "magnifyingglass",
-                    description: Text(state.sessionSearch.isEmpty
+                    description: Text(state.sessionScope.search.isEmpty
                                       ? L10n.text("换个时间范围，或到概览点「扫描」") : L10n.text("试试清空搜索词")))
             }
         }

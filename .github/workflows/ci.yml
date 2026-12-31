@@ -58,6 +58,10 @@ jobs:
         run: |
           node --check web/worker/src/index.js
           node --check web/worker/src/validate.js
+          node --check web/worker/src/cloud.js
+          node --check web/worker/src/cloud-validate.js
           bash -n web/worker/setup.sh
       - name: 载荷校验器回归
         run: node tests/test_web.js
+      - name: 私有账号、设备隔离与同步摘要回归
+        run: node --test tests/test_cloud_worker.mjs

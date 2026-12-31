@@ -21,15 +21,30 @@ final class SessionListCache {
         let timeZone: TimeZone
     }
 
+    private struct Display: Equatable {
+        let scope: UsageDisplayScope
+        let cloud: [CloudUsageDay]
+        let removedIDs: Set<String>
+        let removed: Bool
+        let order: [KeyPathComparator<SessionListRow>]
+    }
+
     private var format: Format?
     private var source: [UsageStore.SessionRow] = []
     private var models: [SessionRowModel] = []
-    private var order: [KeyPathComparator<SessionRowModel>] = []
-    private var sorted: [SessionRowModel] = []
+    private var cached: (display: Display, content: SessionListContent)?
 
-    func rows(_ rows: [UsageStore.SessionRow], sortedBy newOrder: [KeyPathComparator<SessionRowModel>],
-              today: String = UIFormat.todayString) -> [SessionRowModel] {
+    /// 退出账号时会话页可能不在前台，立即释放组合列表中的其他设备数据。
+    func clearSummaries() {
+        cached = nil
+    }
+
+    func content(_ rows: [UsageStore.SessionRow], cloud: [CloudUsageDay], scope: UsageDisplayScope,
+                 removedIDs: Set<String>, removed: Bool, sortedBy order: [KeyPathComparator<SessionListRow>],
+                 today: String = UIFormat.todayString) -> SessionListContent {
         let current = Format(day: today, language: L10n.language, timeZone: .current)
+        let display = Display(scope: scope, cloud: removed ? [] : cloud, removedIDs: removedIDs,
+                              removed: removed, order: order)
         if format != current || source != rows {
             let previous = format == current ? Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) : [:]
             models = rows.map { row in
@@ -38,12 +53,14 @@ final class SessionListCache {
             }
             source = rows
             format = current
-        } else if order == newOrder {
-            return sorted
+        } else if let cached, cached.display == display {
+            return cached.content
         }
-        order = newOrder
-        sorted = models.sorted(using: newOrder)
-        return sorted
+        let filtered = scope.summaries(display.cloud).matching(scope.search)
+        let result = SessionListContent(models: models, cloud: filtered, removedIDs: removedIDs,
+                                        removed: removed, order: order)
+        cached = (display, result)
+        return result
     }
 }
 
@@ -62,6 +79,7 @@ final class SessionRowModel: Identifiable, Sendable {
     let modelsText: String
     let timeText: String
     let dateText: String?
+    let sortDay: String
     let fullTimeText: String
     let costLabel: String
     let speedLabel: String
@@ -95,8 +113,16 @@ final class SessionRowModel: Identifiable, Sendable {
 
         if let parts = row.lastSeen?.split(separator: " "), parts.count == 2 {
             timeText = String(parts[1].prefix(5))
-            dateText = parts[0] == today ? nil : String(parts[0])
+            sortDay = String(parts[0])
+            dateText = parts[0] == today ? nil : sortDay
         } else {
+            if let s = row.lastSeen, s.count >= 10 {
+                sortDay = String(s.prefix(10))
+            } else if let ts = row.ts, ts > 0 {
+                sortDay = String(UIFormat.sessionDateTime(ms: ts).prefix(10))
+            } else {
+                sortDay = ""
+            }
             timeText = "—"
             dateText = nil
         }

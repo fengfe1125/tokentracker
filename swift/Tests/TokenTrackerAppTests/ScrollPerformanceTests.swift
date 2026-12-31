@@ -352,6 +352,48 @@ final class ScrollPerformanceTests: XCTestCase {
         XCTAssertEqual(LiveSessionPresentation.ttftText(for: session), "≈920ms")
         session.isTtftEstimated = false
         XCTAssertEqual(LiveSessionPresentation.ttftText(for: session), "920ms")
+        session.isTtftEstimated = true
+        session.lastTtftMs = .nan
+        XCTAssertEqual(LiveSessionPresentation.ttftText(for: session), "—")
+    }
+
+    func testLiveCardUsesCurrentTurnBeforeAverageAndNeverShowsStaleSpeedAsLive() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_120)
+        var session = LiveSessionSnapshot(
+            tool: "codex", sessionID: "recent", title: "TokenTracker", project: "", model: "",
+            phase: .generating, lastActivityAtMs: 0, lastSpeedTokPerSec: 87, speedHistory: [25, 41],
+            intervals: [.init(endMs: 1_700_000_120_000, durationMs: 5_000, tokens: 300)])
+        let metric = try XCTUnwrap(LiveSessionPresentation.speedMetric(for: session, now: now))
+        XCTAssertEqual(metric.label, L10n.text("实时速度"))
+        XCTAssertEqual(metric.value, 60)
+        let later = now.addingTimeInterval(11)
+        XCTAssertNil(LiveSessionPresentation.speedMetric(for: session, now: later))
+        XCTAssertFalse(LiveSessionPresentation.tooltip(for: session, yi: false, now: later).contains("tok/s"))
+        session.avgSpeedTokPerSec = 43.3
+        let average = try XCTUnwrap(LiveSessionPresentation.speedMetric(for: session, now: later))
+        XCTAssertEqual(average.label, L10n.text("加权均速"))
+        XCTAssertEqual(average.value, 43.3)
+        session.phase = .recentlyActive
+        let latest = try XCTUnwrap(LiveSessionPresentation.speedMetric(for: session, now: later))
+        XCTAssertEqual(latest.label, L10n.text("最近速度"))
+        XCTAssertEqual(latest.value, 87)
+        for invalid in [0.0, -.infinity, .nan, -2.0] {
+            session.lastSpeedTokPerSec = invalid
+            XCTAssertEqual(LiveSessionPresentation.speedMetric(for: session, now: later)?.value, 43.3)
+            session.avgSpeedTokPerSec = invalid
+            XCTAssertNil(LiveSessionPresentation.speedMetric(for: session, now: later))
+            session.avgSpeedTokPerSec = 43.3
+        }
+        session.phase = .generating
+        session.recentTokens = 18_660_000
+        session.lastTtftMs = 2870
+        for width in [CGFloat(760), 1040] {
+            let host = NSHostingView(rootView: LiveActivityCard(
+                sessions: [session], yi: true, onSelect: { _ in }
+            ).frame(width: width))
+            XCTAssertLessThan(host.fittingSize.height, 130)
+            XCTAssertGreaterThan(host.fittingSize.height, 60)
+        }
     }
 
     func testLiveSessionPresentationDeduplicatesProjectAndRendersCard() {

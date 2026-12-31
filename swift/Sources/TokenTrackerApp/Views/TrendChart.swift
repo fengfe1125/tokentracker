@@ -16,15 +16,20 @@ import TokenTrackerCore
 struct TrendPoint: Identifiable, Equatable {
     let id: String
     let day: String
-    let input: Double, output: Double
-    let cacheRead: Double, cacheWrite: Double
-    let cost: Double
+    var input: Double, output: Double
+    var cacheRead: Double, cacheWrite: Double
+    var cost: Double
+    /// 云端仅给出当天总量，单独堆叠，不计入四种本机 Token 的任一种。
+    var otherDeviceTokens: Double? = nil
+    var costIncomplete = false
     /// 「今天」24 小时固定槽中尚未到来的小时。非小时图恒为 false。
     var isFuture: Bool = false
     /// 「今天」24 小时固定槽中当前正在进行的小时。非小时图恒为 false。
     var isCurrent: Bool = false
 
-    var tokens: Double { input + output + cacheRead + cacheWrite }
+    var localTokens: Double { input + output + cacheRead + cacheWrite }
+    var tokens: Double { localTokens + (otherDeviceTokens ?? 0) }
+    var showsLocalBreakdown: Bool { otherDeviceTokens == nil || localTokens > 0 }
 
     func value(_ kind: TokenKind) -> Double {
         switch kind {
@@ -33,6 +38,35 @@ struct TrendPoint: Identifiable, Equatable {
         case .cacheWrite: cacheWrite
         case .output: output
         }
+    }
+
+    /// Swift Charts 会在每个桶内对折线与圆点的绘图坐标求均值。读屏只使用原始用量与美元费用。
+    func accessibilitySummary(isHourly: Bool) -> String {
+        let label = isHourly ? TodayTrendBuilder.hourRangeLabel(id) : id
+        if isFuture { return label + " · " + L10n.text("未到") }
+        func count(_ value: Double) -> String {
+            let number = value.formatted(.number.precision(.fractionLength(0)).locale(L10n.locale))
+            return L10n.text("\(number) Token")
+        }
+        var details = [label, count(tokens)]
+        if costIncomplete {
+            details.append(L10n.text("未计价"))
+        } else if tokens == 0 && cost == 0 && otherDeviceTokens == nil {
+            details.append(L10n.text("无已记录用量"))
+        } else {
+            let amount = cost.formatted(.number.grouping(.never).precision(.fractionLength(2...8)).locale(L10n.locale))
+            let dollars = cost > 0 && cost < 1e-8 ? "<$0.00000001" : "$" + amount
+            details.append(L10n.text("成本") + " " + dollars)
+        }
+        if let remote = otherDeviceTokens {
+            details.append(L10n.text("其他设备") + " " + count(remote))
+            if tokens > 0 {
+                let percent = remote / tokens * 100
+                let share = percent > 0 && percent < 0.1 ? "<0.1%" : String(format: "%.1f%%", percent)
+                details.append(L10n.text("占比 \(share)"))
+            }
+        }
+        return details.joined(separator: " · ")
     }
 }
 
@@ -47,15 +81,10 @@ enum TodayTrendBuilder {
         let byID = Dictionary(points.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         return (0..<24).map { hour in
             let id = String(format: "%02d:00", hour)
-            if let existing = byID[id] {
-                return TrendPoint(
-                    id: id, day: id,
-                    input: existing.input, output: existing.output,
-                    cacheRead: existing.cacheRead, cacheWrite: existing.cacheWrite,
-                    cost: existing.cost,
-                    isFuture: false,
-                    isCurrent: hour == currentHour
-                )
+            if var existing = byID[id] {
+                existing.isFuture = false
+                existing.isCurrent = hour == currentHour
+                return existing
             }
             return TrendPoint(
                 id: id, day: id,
@@ -175,6 +204,11 @@ enum PeriodTrendBuilder {
 
 /// 坐标轴取整与刻度文字（纯函数，便于测试）。
 enum TrendScale {
+    /// 对图表数值直接使用紧凑格式。Double(Int64.max) 向上舍入，转回 Int64 会越界。
+    static func compactTokens(_ value: Double, yi: Bool) -> String {
+        MenuBarFmt.fmtTokens(value, yi: yi && !L10n.isEnglish)
+    }
+
     /// 向上取到 4 等分后仍是整齐数字的上限。
     static func niceCeiling(_ value: Double) -> Double {
         guard value > 0, value.isFinite else { return 1 }
@@ -212,6 +246,32 @@ enum TrendScale {
     }
 }
 
+/// 缺价日期不画成零，前后两段折线也不跨过它。独立可计价的日子保留圆点。
+struct TrendCostSeries {
+    struct Sample: Identifiable {
+        let id: String
+        let cost: Double
+        let group: Int
+    }
+    private(set) var lines = [Sample]()
+    private(set) var dots = [Sample]()
+    private(set) var maximum: Double = 0
+
+    init(points: [TrendPoint], fixedDay: Bool) {
+        for (group, run) in points.split(whereSeparator: \.costIncomplete).enumerated() {
+            let drawLine = fixedDay ? run.lazy.filter { $0.tokens > 0 }.prefix(2).count > 1 : run.count > 1
+            for point in run {
+                maximum = max(maximum, point.cost)
+                let sample = Sample(id: point.id, cost: point.cost, group: group)
+                if drawLine { lines.append(sample) }
+                if fixedDay ? point.tokens > 0 : (points.count <= 31 || !drawLine) {
+                    dots.append(sample)
+                }
+            }
+        }
+    }
+}
+
 struct TrendChart: View, Equatable {
     @ObservedObject private var language = LanguageManager.shared
     let points: [TrendPoint]
@@ -233,7 +293,7 @@ struct TrendChart: View, Equatable {
     private struct Segment: Identifiable {
         let id: String
         let bucket: String
-        let kind: TokenKind
+        let color: Color
         let value: Double
     }
 
@@ -275,10 +335,23 @@ struct TrendChart: View, Equatable {
         let fixedDay = isFixedDayTimeline
         if !fixedDay && !PeriodTrendBuilder.hasActiveData(in: points) {
             EmptyTrendPanel(title: L10n.text("暂无数据"), slots: points)
-        } else if !fixedDay, let only = PeriodTrendBuilder.singleActivePoint(in: points) {
-            SingleBucketTrendView(point: only, periodSlots: points, unpriced: false, yi: yi)
+        } else if !fixedDay, let only = PeriodTrendBuilder.singleActivePoint(in: points),
+                  only.otherDeviceTokens == nil {
+            SingleBucketTrendView(point: only, periodSlots: points, unpriced: only.costIncomplete, yi: yi)
         } else {
             chartBody(fixedDay: fixedDay)
+                .accessibilityRepresentation {
+                    // 一根柱对应一个辅助功能元素，位置与时间顺序一致。仅替换语义树，保留原图和悬停区域。
+                    HStack(spacing: 0) {
+                        ForEach(points) { point in
+                            Rectangle()
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text(verbatim: point.accessibilitySummary(isHourly: isHourly)))
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(Text(L10n.text("使用趋势")))
+                }
         }
     }
 
@@ -287,19 +360,20 @@ struct TrendChart: View, Equatable {
         let elapsed = fixedDay ? points.filter { !$0.isFuture } : points
         let segSource = fixedDay ? elapsed.filter { $0.tokens > 0 } : points
         let segments: [Segment] = segSource.flatMap { point in
-            TokenKind.allCases.map {
+            var values = TokenKind.allCases.map {
                 Segment(id: "\(point.id)|\($0.rawValue)", bucket: point.id,
-                        kind: $0, value: point.value($0))
+                        color: $0.color, value: point.value($0))
             }
+            if let remote = point.otherDeviceTokens {
+                values.append(Segment(id: "\(point.id)|cloud", bucket: point.id,
+                                      color: .teal, value: remote))
+            }
+            return values
         }
         let top = TrendScale.niceCeiling(elapsed.map(\.tokens).max() ?? 0)
-        let costTop = TrendScale.niceCeiling(elapsed.map(\.cost).max() ?? 0)
-        let hasCost = elapsed.contains { $0.cost > 0 }
-        let costPoints = fixedDay ? elapsed : points
-        let costDotPoints = fixedDay
-            ? elapsed.filter { $0.tokens > 0 }
-            : (points.count <= 31 ? points : [])
-        let shouldDrawCostLine = fixedDay ? costDotPoints.count > 1 : costPoints.count > 1
+        let costs = TrendCostSeries(points: elapsed, fixedDay: fixedDay)
+        let costTop = TrendScale.niceCeiling(costs.maximum)
+        let hasCost = costs.maximum > 0
         let axisValues = axisBuckets
         let visibleAxisSet = Set(axisValues)
         let domain = points.map(\.id)
@@ -311,24 +385,22 @@ struct TrendChart: View, Equatable {
                 BarMark(x: .value("bucket", segment.bucket),
                         y: .value("tokens", segment.value),
                         width: barWidth)
-                    .foregroundStyle(segment.kind.color.opacity(
+                    .foregroundStyle(segment.color.opacity(
                         hoverID == nil || hoverID == segment.bucket ? 0.9 : 0.42))
             }
             if hasCost {
-                if shouldDrawCostLine {
-                    ForEach(costPoints) { point in
-                        LineMark(x: .value("bucket", point.id),
-                                 y: .value("cost", point.cost / costTop * top),
-                                 series: .value("series", "cost"))
-                            .foregroundStyle(Color.costSeries)
-                            .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                    }
+                ForEach(costs.lines) { sample in
+                    LineMark(x: .value("bucket", sample.id),
+                             y: .value("cost", sample.cost / costTop * top),
+                             series: .value("series", sample.group))
+                        .foregroundStyle(Color.costSeries)
+                        .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                 }
-                ForEach(costDotPoints) { point in
+                ForEach(costs.dots) { point in
                     PointMark(x: .value("bucket", point.id),
                               y: .value("cost", point.cost / costTop * top))
                         .foregroundStyle(Color.costSeries)
-                        .symbolSize(hoverID == point.id ? 46 : (costDotPoints.count == 1 ? 34 : 18))
+                        .symbolSize(hoverID == point.id ? 46 : (costs.dots.count == 1 ? 34 : 18))
                 }
             }
         }
@@ -528,7 +600,7 @@ private struct TrendChartHoverOverlay: View {
 
     private func tooltip(for point: TrendPoint, in size: CGSize) -> some View {
         let cardWidth: CGFloat = 176
-        let cardHeight: CGFloat = 138
+        let cardHeight: CGFloat = point.otherDeviceTokens == nil ? 138 : 158
         let x = min(max(hoverLocation.x + 14, 4), max(size.width - cardWidth - 4, 4))
         let y = min(max(hoverLocation.y - cardHeight - 10, 4),
                     max(size.height - cardHeight - 4, 4))
@@ -537,16 +609,21 @@ private struct TrendChartHoverOverlay: View {
                 Text(isHourly ? TodayTrendBuilder.hourRangeLabel(point.id) : label(point.id))
                     .font(.caption.weight(.semibold))
                 Spacer(minLength: 8)
-                Text(UIFormat.compact(Int64(point.tokens), yi: yi))
+                Text(TrendScale.compactTokens(point.tokens, yi: yi))
                     .font(.caption.monospacedDigit().weight(.semibold))
             }
             Divider()
-            ForEach(TokenKind.allCases) { kind in
-                tooltipRow(kind.title, color: kind.color,
-                           value: UIFormat.compact(Int64(point.value(kind)), yi: yi))
+            if point.showsLocalBreakdown {
+                ForEach(TokenKind.allCases) { kind in
+                    tooltipRow(kind.title, color: kind.color,
+                               value: TrendScale.compactTokens(point.value(kind), yi: yi))
+                }
+            }
+            if let remote = point.otherDeviceTokens {
+                tooltipRow(L10n.text("其他设备"), color: .teal, value: TrendScale.compactTokens(remote, yi: yi))
             }
             tooltipRow(L10n.text("成本"), color: .costSeries,
-                       value: UIFormat.costPrecise(point.cost))
+                       value: point.costIncomplete ? L10n.text("未计价") : UIFormat.costPrecise(point.cost))
         }
         .padding(9)
         .frame(width: cardWidth, alignment: .leading)

@@ -1056,6 +1056,44 @@ public final class UsageStore {
             }
     }
 
+    /// 生成跨设备同步用的脱敏按天摘要。
+    /// 不包含项目路径、会话 ID、标题、模型名、prompt 或原始日志内容。
+    public func cloudUsageSnapshot(sinceMs: Int64? = nil, beforeMs: Int64? = nil) throws -> [CloudUsageDay] {
+        // 与 daily() 一致。跨日观察区间没有可靠的归属日期，不能把全部用量挪到结束日。
+        var whereSQL = bucketFilter("day")
+        var args: [Any?] = []
+        if let sinceMs {
+            whereSQL += " AND ts>=?"
+            args.append(sinceMs)
+        }
+        if let beforeMs {
+            whereSQL += " AND ts<?"
+            args.append(beforeMs)
+        }
+        let tools = ScannerRegistry.all
+        whereSQL += " AND tool IN (" + tools.map { _ in "?" }.joined(separator: ",") + ")"
+        args.append(contentsOf: tools)
+        let tokensExpression = UsageStore.tokensExpr
+        let rows = try conn.query("""
+            SELECT date(ts/1000,'unixepoch','localtime') AS day,
+                   tool,
+                   SUM(\(tokensExpression)) AS tokens,
+                   SUM(cost) AS cost,
+                   COUNT(*) AS event_count,
+                   COUNT(cost) AS priced_count
+            FROM usage_events
+            WHERE \(whereSQL)
+            GROUP BY day,tool
+            ORDER BY day,tool
+            """, args)
+        return rows.map { row in
+            let cost: Double? = row.int("event_count") == row.int("priced_count")
+                ? row.double("cost") : nil
+            return CloudUsageDay(day: row.string("day"), tool: row.string("tool"),
+                                 tokens: row.int("tokens"), cost: cost)
+        }
+    }
+
     /// Local calendar hours in [start, end), including both occurrences of a repeated DST hour.
     /// Reuses the same containment rule as daily(): never spread observed intervals.
     /// Each row's `day` is the hour's start in epoch milliseconds.

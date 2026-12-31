@@ -47,6 +47,7 @@ final class AppState {
     private(set) var subscriptionLogin: SubscriptionLoginState?
     private var subscriptionNoticeTemplate: L10n.Template?
     var subscriptionNotice: String? { subscriptionNoticeTemplate.map(L10n.text) }
+    private(set) var cloudSyncRemoteUsage: [CloudUsageDay] = []
     var scanning = false
     var lastScan: ScanSchedulerStatus.Last?
 
@@ -101,7 +102,16 @@ final class AppState {
     var yesterdaySameTimeTokens: Int64?
     let heatmap: UsageHeatmapModel
     private(set) var dataLoading = false
-    private(set) var loadedRange: String?
+    private(set) var loadedOverviewScope: UsageDisplayScope?
+    private(set) var loadedSessionScope: UsageDisplayScope?
+    var loadedRange: String? { loadedOverviewScope?.range }
+    var loadedAgentFilter: String? { loadedOverviewScope?.tool }
+    var overviewScope: UsageDisplayScope {
+        loadedOverviewScope ?? UsageDisplayScope(range: range, tool: agentFilter, search: "")
+    }
+    var sessionScope: UsageDisplayScope {
+        loadedSessionScope ?? UsageDisplayScope(range: range, tool: agentFilter, search: sessionSearch)
+    }
     private var dataErrorTemplate: L10n.Template?
     var dataError: String? { dataErrorTemplate.map(L10n.text) }
     var modelRows: [UsageStore.ModelRow] = [] {
@@ -171,6 +181,7 @@ final class AppState {
     let ports: PortsModel
     let readStore: UsageStore
     let settingsStore: SettingsStore
+    let cloud: CloudAccountModel
     let scanRoots: ScanRoots
     let priceCatalogPath: String
     @ObservationIgnored private(set) var scheduler: ScanScheduler!
@@ -228,7 +239,7 @@ final class AppState {
 
     /// 数值刷新闪光（状态栏动画）；由 StatusItemController 消费。
     var onTokensChanged: (() -> Void)?
-    var sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .reverse)]
+    var sessionSortOrder = [KeyPathComparator(\SessionListRow.sortTime, order: .reverse)]
     var showingRemovedSessions = false
     private(set) var removedSessionIDs: Set<String> = []
     private static let removedKey = "tt.sessions.removed"
@@ -245,12 +256,13 @@ final class AppState {
         selectedSessionID = nil
     }
 
-    var visibleSessionRows: [SessionRowModel] {
-        let sorted = sessionList.rows(sessionRows, sortedBy: sessionSortOrder, today: sessionDay)
-        let removed = removedSessionIDs, trash = showingRemovedSessions
-        if removed.isEmpty { return trash ? [] : sorted }
-        return sorted.filter { removed.contains($0.id) == trash }
+    var sessionListContent: SessionListContent {
+        sessionList.content(sessionRows, cloud: cloudSyncRemoteUsage, scope: sessionScope,
+                            removedIDs: removedSessionIDs, removed: showingRemovedSessions,
+                            sortedBy: sessionSortOrder, today: sessionDay)
     }
+
+    var visibleSessionRows: [SessionRowModel] { sessionListContent.local }
 
     var selectedSession: SessionRowModel? {
         guard let id = selectedSessionID else { return nil }
@@ -327,8 +339,12 @@ final class AppState {
 
     init(dbPath: String? = nil) {
         let env = ProcessInfo.processInfo.environment
-        let path = dbPath ?? env["TOKENTRACKER_DB"]
-            ?? NSHomeDirectory() + "/.tokentracker/usage.db"
+        let preview = env["TT_UI_PREVIEW"] == "1"
+        let home = NSHomeDirectory() + "/.tokentracker"
+        let requested = dbPath ?? env["TOKENTRACKER_DB"]
+        let path = preview
+            ? CloudLocalFiles.previewDatabase(requested: requested, productionHome: home)
+            : (requested ?? home + "/usage.db")
         do {
             readStore = try UsageStore(path: path)
         } catch {
@@ -339,17 +355,26 @@ final class AppState {
         queryLoader = OverviewQueryLoader(path: path)
         insights = InsightsModel(path: path)
         heatmap = UsageHeatmapModel(path: path)
-        priceCatalogPath = env["TOKENTRACKER_PRICES"] ?? PriceCatalogStore.sharedPath
-        let preview = env["TT_UI_PREVIEW"] == "1"
         if !preview, let data = UserDefaults.standard.data(forKey: Self.removedKey) {
             removedSessionIDs = (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
         }
         claudeLocalQuotaEnabled = !preview && UserDefaults.standard.bool(forKey: Self.localQuotaKey)
         let previewHome = (path as NSString).deletingLastPathComponent
+        priceCatalogPath = env["TOKENTRACKER_PRICES"]
+            ?? (preview ? previewHome + "/prices.json" : PriceCatalogStore.sharedPath)
         // A development run can isolate preferences (e.g. disable publishing)
         // while still using the real usage database and normal official login.
         let settingsStore = SettingsStore(path: env["TOKENTRACKER_SETTINGS"]
             ?? (preview ? previewHome + "/settings.json" : nil))
+        let files = CloudLocalFiles(directory: preview || requested != nil ? previewHome : home,
+                                    development: !preview && Bundle.main.bundleIdentifier != "com.tokentracker.desktop.v2",
+                                    databasePath: path)
+        let configuration = CloudSyncConfiguration.current
+        // Preview builds use simulated mail and a loopback Worker only.
+        let client = CloudSyncClient(configuration: preview && configuration.baseURL?.host() != "127.0.0.1"
+                                     ? .init() : configuration)
+        cloud = CloudAccountModel(path: path, store: CloudAccountStore(path: files.sessionPath),
+                                  client: client, deviceID: files.deviceID)
         let tokenStore = KeychainPublishTokenStore()
         let historyStore = PublishHistoryStore(path: preview ? previewHome + "/publish_history.json" : NSHomeDirectory() + "/.tokentracker/publish_history.json")
         self.settingsStore = settingsStore
@@ -381,6 +406,13 @@ final class AppState {
         publishHistory = historyStore.load()
         let handle = prefs.publishHandle
         publishTokenConfigured = !preview && tokenStore.read(handle: handle) != nil
+        cloud.readSettings = { [weak self] in self?.cloudSettingsSnapshot ?? .init() }
+        cloud.applySettings = { [weak self] in self?.applyCloudSettings($0) ?? false }
+        cloud.showUsage = { [weak self] rows in
+            guard let self, self.cloudSyncRemoteUsage != rows else { return }
+            self.sessionList.clearSummaries()
+            self.cloudSyncRemoteUsage = rows
+        }
         codex.onActiveChanged = { [weak self] active in
             guard let self else { return }
             let next = active ?? "unknown"
@@ -494,11 +526,16 @@ final class AppState {
         }
         // 60s 数据刷新
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshVisibleData(); self?.refreshQuotas() }
+            Task { @MainActor in
+                self?.refreshVisibleData()
+                self?.refreshQuotas()
+                self?.cloud.syncIfDue()
+            }
         }
         refreshVisibleData(afterScan: isPreview)
         refreshQuotas()
         configurePriceSyncTimer(enabled: prefs.priceSyncEnabled)
+        cloud.syncIfDue()
 
         // 更新检查：启动后延迟 30s 的后台一次性请求（对齐 updatecheck.py 注释），
         // 网络失败静默，绝不阻塞启动
@@ -708,6 +745,47 @@ final class AppState {
                 if enabled != wasPriceSyncEnabled { configurePriceSyncTimer(enabled: enabled) }
             }
         }
+    }
+
+    // --------------------------------------------------------- TokenTracker 账号 ----
+
+    private var cloudSettingsSnapshot: CloudSyncedSettings {
+        CloudSyncedSettings(
+            unitYi: prefs.unitYi,
+            menubarProvider: prefs.menubarProvider,
+            menubarCompact: prefs.menubarCompact,
+            menubarStyle: prefs.menubarStyle.rawValue,
+            terminalApp: prefs.terminalApp,
+            scanInterval: prefs.scanInterval,
+            priceSyncEnabled: prefs.priceSyncEnabled,
+            updateBeta: prefs.updateBeta,
+            overviewQuotaPosition: prefs.overviewQuotaPosition,
+            language: LanguageManager.shared.selection.rawValue)
+    }
+
+    private func applyCloudSettings(_ value: CloudSyncedSettings) -> Bool {
+        let values: [String: Any] = [
+            "unit_yi": value.unitYi,
+            "menubar_provider": value.menubarProvider,
+            "menubar_compact": value.menubarCompact,
+            "menubar_style": value.menubarStyle,
+            "terminal_app": value.terminalApp,
+            "scan_interval": value.scanInterval,
+            "price_sync_enabled": value.priceSyncEnabled,
+            "update_beta": value.updateBeta,
+            "overview_quota_position": value.overviewQuotaPosition,
+        ]
+        guard let language = AppLanguage(rawValue: value.language),
+              settingsStore.set(values: values) else { return false }
+        // The legacy settings writer reports validation only. Check persistence before
+        // marking the sync successful and before applying the language change.
+        let saved = settingsStore.load() as NSDictionary
+        guard values.allSatisfy({ key, value in
+            (saved[key] as? NSObject)?.isEqual(value) == true
+        }) else { return false }
+        reloadSettingsIfChanged()
+        if LanguageManager.shared.selection != language { LanguageManager.shared.selection = language }
+        return true
     }
 
     private func configurePriceSyncTimer(enabled: Bool) {
@@ -945,10 +1023,12 @@ final class AppState {
             yesterdaySameTimeTokens = snapshot.yesterdaySameTimeTokens
         }
         if modelRows != snapshot.models { modelRows = snapshot.models }
-        if search == sessionSearch, sessionRows != snapshot.sessions {
-            sessionRows = snapshot.sessions
+        let scope = UsageDisplayScope(range: range, tool: agentFilter, search: search, now: cachedScopeHour ?? Date())
+        if search == sessionSearch {
+            if sessionRows != snapshot.sessions { sessionRows = snapshot.sessions }
+            if loadedSessionScope != scope { loadedSessionScope = scope }
         }
-        if loadedRange != range { loadedRange = range }
+        if loadedOverviewScope != scope { loadedOverviewScope = scope }
     }
 
     func refreshData(scopeOnly: Bool = false) {
@@ -1243,12 +1323,14 @@ final class AppState {
         let tool = agentFilter, roots = scanRoots
         detailQueue.async { [weak self] in
             do {
+                let scope = UsageDisplayScope(range: range, tool: tool, search: search)
                 let rows = try UsageStore(path: path).sessions(rangeKey: range, tool: tool,
                     limit: Self.sessionLimit, query: search.isEmpty ? nil : search, roots: roots, includeSpeedSamples: true)
                 DispatchQueue.main.async {
                     guard let self, generation == self.sessionsGeneration,
                           search == self.sessionSearch, range == self.range, tool == self.agentFilter else { return }
                     if self.sessionRows != rows { self.sessionRows = rows }
+                    if self.loadedSessionScope != scope { self.loadedSessionScope = scope }
                 }
             } catch { }
         }

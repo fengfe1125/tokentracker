@@ -22,7 +22,6 @@ struct OverviewView: View {
 
     var body: some View {
         let live = filteredLiveSessions
-        let hero = OverviewHero(state: state, forceTodayBarChart: $forceTodayBarChart)
         ScrollView {
             VStack(alignment: .leading, spacing: Metrics.gridSpacing) {
                 if let error = state.dataError {
@@ -37,36 +36,7 @@ struct OverviewView: View {
                     )
                     .transition(.opacity)
                 }
-                switch quotaPosition {
-                case .left:
-                    AdaptiveLayout(.fixedLeading(
-                        leadingWidth: 300,
-                        minTrailingWidth: 480,
-                        spacing: Metrics.gridSpacing,
-                        equalHeight: true
-                    )) {
-                        OverviewQuotaCard(state: state, wide: false)
-                        hero
-                    }
-                case .top:
-                    OverviewQuotaCard(state: state, wide: true)
-                    hero
-                case .right:
-                    AdaptiveLayout(.fixedTrailing(
-                        minLeadingWidth: 480,
-                        trailingWidth: 300,
-                        spacing: Metrics.gridSpacing,
-                        equalHeight: true
-                    )) {
-                        hero
-                        OverviewQuotaCard(state: state, wide: false)
-                    }
-                case .bottom, .hidden:
-                    hero
-                }
-                UsageHeatmapView(model: state.heatmap, yi: yi)
-                OverviewDistributions(state: state)
-                if quotaPosition == .bottom { OverviewQuotaCard(state: state, wide: true) }
+                OverviewContent(state: state, forceTodayBarChart: $forceTodayBarChart)
             }
             .padding(.horizontal, Metrics.pagePadding)
             .padding(.bottom, Metrics.pagePadding)
@@ -79,7 +49,7 @@ struct OverviewView: View {
         // 切换范围时旧数据留在原处，不再整页盖遮罩（那会让窗口闪一下）；
         // 读得慢（超过 0.4 秒）才在顶部浮一个小提示，读失败才盖住内容
         .overlay(alignment: .top) {
-            if slowLoading && state.loadedRange != state.range {
+            if slowLoading && scopeChanged {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(L10n.text("正在读取用量…")).font(.callout)
@@ -92,7 +62,7 @@ struct OverviewView: View {
             }
         }
         .overlay {
-            if state.loadedRange != state.range && !state.dataLoading && state.dataError != nil {
+            if scopeChanged && !state.dataLoading && state.dataError != nil {
                 ZStack {
                     Rectangle().fill(.regularMaterial)
                     ContentUnavailableView(L10n.text("用量读取失败，请重新扫描后重试"),
@@ -109,13 +79,66 @@ struct OverviewView: View {
         .pageChrome(title: L10n.text("用量概览"))
     }
 
-    private var quotaPosition: OverviewQuotaPosition {
-        OverviewQuotaPosition(rawValue: state.prefs.overviewQuotaPosition) ?? .right
+    private var scopeChanged: Bool {
+        state.loadedRange != state.range || state.loadedAgentFilter != state.agentFilter
     }
 
     private var filteredLiveSessions: [LiveSessionSnapshot] {
         guard let agent = state.agentFilter else { return state.liveSessions }
         return state.liveSessions.filter { $0.tool == agent }
+    }
+}
+
+/// 只在区间或云端数据变化时筛选摘要，实时会话每秒刷新时无需重算。
+private struct OverviewContent: View {
+    @ObservedObject private var language = LanguageManager.shared
+    let state: AppState
+    @Binding var forceTodayBarChart: Bool
+
+    private var quotaPosition: OverviewQuotaPosition {
+        OverviewQuotaPosition(rawValue: state.prefs.overviewQuotaPosition) ?? .right
+    }
+
+    var body: some View {
+        let scope = state.overviewScope
+        let cloud = scope.summaries(state.cloudSyncRemoteUsage)
+        let hero = OverviewHero(state: state, scope: scope, cloud: cloud, forceTodayBarChart: $forceTodayBarChart)
+        switch quotaPosition {
+        case .left:
+            AdaptiveLayout(.fixedLeading(
+                leadingWidth: 300,
+                minTrailingWidth: 480,
+                spacing: Metrics.gridSpacing,
+                equalHeight: true
+            )) {
+                OverviewQuotaCard(state: state, wide: false)
+                hero
+            }
+        case .top:
+            OverviewQuotaCard(state: state, wide: true)
+            hero
+        case .right:
+            AdaptiveLayout(.fixedTrailing(
+                minLeadingWidth: 480,
+                trailingWidth: 300,
+                spacing: Metrics.gridSpacing,
+                equalHeight: true
+            )) {
+                hero
+                OverviewQuotaCard(state: state, wide: false)
+            }
+        case .bottom, .hidden:
+            hero
+        }
+        if cloud.rows.isEmpty || state.statTotal.events > 0 {
+            if !cloud.rows.isEmpty {
+                Label(L10n.text("本机明细"), systemImage: "desktopcomputer")
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            }
+            UsageHeatmapView(model: state.heatmap, yi: state.prefs.unitYi)
+            OverviewDistributions(state: state)
+        }
+        if quotaPosition == .bottom { OverviewQuotaCard(state: state, wide: true) }
     }
 }
 
@@ -230,66 +253,86 @@ private struct OverviewHero: View {
     @ObservedObject private var language = LanguageManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let state: AppState
+    let scope: UsageDisplayScope
+    let cloud: RemoteUsagePresentation
     @Binding var forceTodayBarChart: Bool
 
     private var yi: Bool { state.prefs.unitYi }
     /// 数据加载前保留原区间，避免坐标轴与柱子错位。
-    private var displayedRange: String { state.loadedRange ?? state.range }
+    private var displayedRange: String { scope.range }
 
     private var scopeLabel: String {
         var parts = [L10n.text("真实消耗 Tokens"), ScopeRange.title(for: displayedRange)]
-        if let agent = state.agentFilter { parts.append(toolDisplayName(agent)) }
+        if let agent = scope.tool { parts.append(toolDisplayName(agent)) }
         return parts.joined(separator: " · ")
     }
 
     var body: some View {
         let total = state.statTotal
-        let unpriced = total.events > 0 && total.unpriced == total.events
-        let rawPoints = trendPoints
+        let hasRemote = !cloud.rows.isEmpty
+        let remoteTokens = cloud.tokens
+        let allTokens = cloud.combinedTokens(local: total.tokens)
+        let cost = cloud.combinedCost(local: total)
+        let rawPoints = cloud.trendPoints(local: state.dailyRows)
         let isToday = displayedRange == "day"
-        let isHourly = UsagePeriod(key: displayedRange)?.span == .day
+        let isHourly = cloud.isHourly
         let hasData = PeriodTrendBuilder.hasActiveData(in: rawPoints)
         let todayPulseEligible = isToday && TodayTrendBuilder.shouldUsePulsePanel(activeHourPoints: rawPoints)
         let showsTodayPulse = todayPulseEligible && !forceTodayBarChart
         let now = state.updatedAt ?? Date()
         let periodSlots = isHourly
-            ? TodayTrendBuilder.daySlots(from: rawPoints, now: now, completeDay: !isToday)
-            : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange, now: now)
-        let singleActive = !isHourly ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
+            ? TodayTrendBuilder.daySlots(from: rawPoints, now: now, calendar: scope.calendar, completeDay: !isToday)
+            : PeriodTrendBuilder.calendarDaySlots(from: rawPoints, rangeKey: displayedRange,
+                                                  now: scope.day, calendar: scope.calendar)
+        let singleActive = !isHourly && !hasRemote ? PeriodTrendBuilder.singleActivePoint(in: periodSlots) : nil
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(scopeLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    Text(UIFormat.compact(total.tokens, yi: yi))
+                    Text(TrendScale.compactTokens(Double(allTokens), yi: yi))
                         .font(.system(size: 44, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .contentTransition(.numericText())
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
-                        .help(total.tokens.formatted(.number))
+                        .help(allTokens.formatted(.number))
                 }
                 Spacer(minLength: 8)
-                trendLegend
-                    .opacity(hasData ? 1 : 0.65)
+                if hasRemote {
+                    HStack(alignment: .bottom, spacing: 18) {
+                        kpi(L10n.text("本机"), UIFormat.compact(total.tokens, yi: yi),
+                            help: total.tokens.formatted(.number))
+                        kpi(displayedRange == "all"
+                            ? L10n.text("其他设备 · 近 \(CloudSyncPlan.historyDays) 天")
+                            : L10n.text("其他设备"), UIFormat.compact(remoteTokens, yi: yi),
+                            help: remoteTokens.formatted(.number))
+                        kpi(L10n.text("费用合计"), cost.map(UIFormat.cost) ?? L10n.text("未计价"),
+                            help: cost == nil ? L10n.text("部分用量未计价，无法计算完整费用") : L10n.text("含估算，非订阅账单"))
+                    }
                     .padding(.bottom, 6)
+                } else {
+                    trendLegend(includeLocal: true, includeRemote: false)
+                        .opacity(hasData ? 1 : 0.65)
+                        .padding(.bottom, 6)
+                }
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
-            HStack(alignment: .top, spacing: 22) {
-                kpi(L10n.text("费用合计"), unpriced ? L10n.text("未计价") : UIFormat.cost(total.cost),
-                    help: L10n.text("含估算，非订阅账单"))
-                kpi(L10n.text("用量记录数"), total.events.formatted(.number))
-                kpi(L10n.text("会话"), total.sessions.formatted(.number))
-                kpi(L10n.text("缓存命中率"), UIFormat.percent(total.cacheHitRate))
-                kpi(L10n.text("输出速度"), UIFormat.tokenSpeed(total.outputTokensPerSecond),
-                    dimWhenUnavailable: total.outputTokensPerSecond == nil,
-                    help: UIFormat.speedTooltip(timedEvents: total.timedEvents, totalEvents: total.events))
-                kpi(L10n.text("首帧延迟"), UIFormat.ttft(total.averageTtftMs),
-                    dimWhenUnavailable: total.averageTtftMs == nil,
-                    help: UIFormat.ttftTooltip(ttftEvents: total.ttftEvents, totalEvents: total.events))
-                Spacer(minLength: 0)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: allTokens)
+            if !hasRemote || total.events > 0 {
+                localMetrics(total: total, includeCost: !hasRemote)
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
-            if !hasData {
+            if hasRemote && hasData {
+                if isHourly {
+                    Label(L10n.text("其他设备仅同步日汇总，小时图和会话明细来自本机"), systemImage: "icloud")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !showsTodayPulse {
+                    trendLegend(includeLocal: total.events > 0, includeRemote: !isHourly,
+                                includeCost: rawPoints.contains { !$0.costIncomplete && $0.cost > 0 })
+                }
+            }
+            if !hasData && hasRemote && isHourly {
+                RemoteDayBreakdown(rows: cloud.rows, yi: yi)
+            } else if !hasData {
                 EmptyTrendPanel(
                     title: L10n.text("暂无数据"),
                     description: L10n.text("点右上角「扫描」"),
@@ -313,17 +356,17 @@ private struct OverviewHero: View {
                 SingleBucketTrendView(
                     point: only,
                     periodSlots: periodSlots,
-                    unpriced: unpriced,
+                    unpriced: cost == nil,
                     yi: yi
                 )
             } else {
-                let currentHour = Calendar.current.component(.hour, from: now)
+                let currentHour = scope.calendar.component(.hour, from: now)
                 let badgeOnLeading = currentHour >= 17
                 ZStack(alignment: badgeOnLeading ? .topLeading : .topTrailing) {
                     TrendChart(points: periodSlots,
                                isHourly: isHourly,
                                yi: yi,
-                               currentTimeLabel: isToday ? TodayTrendBuilder.currentTimeLabel(now: now) : nil)
+                               currentTimeLabel: isToday ? TodayTrendBuilder.currentTimeLabel(now: now, calendar: scope.calendar) : nil)
                         .equatable()
                     if todayPulseEligible && forceTodayBarChart {
                         TodayChartModePill(title: L10n.text("切回脉冲面板"), active: true) {
@@ -339,6 +382,29 @@ private struct OverviewHero: View {
         .onChange(of: displayedRange) { _, next in
             if next != "day" { forceTodayBarChart = false }
         }
+    }
+
+    private func localMetrics(total: UsageStore.ToolStats, includeCost: Bool) -> some View {
+        HStack(alignment: .top, spacing: includeCost ? 22 : 16) {
+            if includeCost {
+                let unpriced = total.events > 0 && total.unpriced == total.events
+                kpi(L10n.text("费用合计"), unpriced ? L10n.text("未计价") : UIFormat.cost(total.cost),
+                    help: L10n.text("含估算，非订阅账单"))
+            } else {
+                Pill(text: L10n.text("仅本机"), tint: .secondary)
+            }
+            kpi(L10n.text("用量记录数"), total.events.formatted(.number))
+            kpi(L10n.text("会话"), total.sessions.formatted(.number))
+            kpi(L10n.text("缓存命中率"), UIFormat.percent(total.cacheHitRate))
+            kpi(L10n.text("输出速度"), UIFormat.tokenSpeed(total.outputTokensPerSecond),
+                dimWhenUnavailable: total.outputTokensPerSecond == nil,
+                help: UIFormat.speedTooltip(timedEvents: total.timedEvents, totalEvents: total.events))
+            kpi(L10n.text("首帧延迟"), UIFormat.ttft(total.averageTtftMs),
+                dimWhenUnavailable: total.averageTtftMs == nil,
+                help: UIFormat.ttftTooltip(ttftEvents: total.ttftEvents, totalEvents: total.events))
+            Spacer(minLength: 0)
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: total.tokens)
     }
 
     private func kpi(_ title: String, _ value: String, dimWhenUnavailable: Bool = false, help: String? = nil) -> some View {
@@ -357,36 +423,17 @@ private struct OverviewHero: View {
 
     // ------------------------------------------------------ 使用趋势 ----
 
-    /// 每个时间桶跨工具聚合后的用量点（dailyRows 是 分桶×工具 粒度）
-    private var trendPoints: [TrendPoint] {
-        var order: [String] = []
-        var acc: [String: (i: Double, o: Double, cr: Double, cw: Double, c: Double)] = [:]
-        for row in state.dailyRows {
-            if acc[row.day] == nil {
-                order.append(row.day)
-                acc[row.day] = (0, 0, 0, 0, 0)
-            }
-            let a = acc[row.day]!
-            acc[row.day] = (a.i + Double(row.stats.input),
-                            a.o + Double(row.stats.output),
-                            a.cr + Double(row.stats.cacheRead),
-                            a.cw + Double(row.stats.cacheWrite),
-                            a.c + row.stats.cost)
-        }
-        return order.map {
-            TrendPoint(id: $0, day: $0,
-                       input: acc[$0]!.i, output: acc[$0]!.o,
-                       cacheRead: acc[$0]!.cr, cacheWrite: acc[$0]!.cw,
-                       cost: acc[$0]!.c)
-        }
-    }
-
-    private var trendLegend: some View {
+    private func trendLegend(includeLocal: Bool, includeRemote: Bool, includeCost: Bool = true) -> some View {
         HStack(spacing: 12) {
-            ForEach(TokenKind.allCases) { kind in
-                legendItem(kind.title, color: kind.color, line: false)
+            if includeLocal {
+                ForEach(TokenKind.allCases) { kind in
+                    legendItem(kind.title, color: kind.color, line: false)
+                }
             }
-            legendItem(L10n.text("成本"), color: .costSeries, line: true)
+            if includeRemote {
+                legendItem(L10n.text("其他设备"), color: .teal, line: false)
+            }
+            if includeCost { legendItem(L10n.text("成本"), color: .costSeries, line: true) }
         }
     }
 
@@ -399,6 +446,34 @@ private struct OverviewHero: View {
             }
             Text(name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
+    }
+}
+
+/// 仅有跨设备日汇总时，展示可用的工具分布，替代没有本机小时样本的 24 小时图。
+struct RemoteDayBreakdown: View {
+    let rows: [CloudUsageDay]
+    let yi: Bool
+
+    var body: some View {
+        let peak = max(1, rows.map(\.tokens).max() ?? 0)
+        VStack(alignment: .leading, spacing: 12) {
+            Label(L10n.text("其他设备 · 按天汇总"), systemImage: "icloud")
+                .font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            ForEach(rows.sorted { $0.tokens > $1.tokens }) { row in
+                HStack(spacing: 12) {
+                    Text(toolDisplayName(row.tool)).frame(width: 95, alignment: .leading)
+                    MeterBar(fraction: Double(row.tokens) / Double(peak), tint: toolColor(row.tool), height: 6)
+                    Text(UIFormat.compact(row.tokens, yi: yi)).fontWeight(.semibold)
+                        .frame(minWidth: 64, alignment: .trailing)
+                    Text(row.cost.map(UIFormat.cost) ?? L10n.text("未计价"))
+                        .foregroundStyle(.secondary).frame(minWidth: 60, alignment: .trailing)
+                }
+                .font(.callout.monospacedDigit()).lineLimit(1)
+                .help(row.tokens.formatted(.number) + " Tokens")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sunkPanel(padding: 14, radius: 12)
     }
 }
 

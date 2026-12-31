@@ -339,6 +339,9 @@ final class OverviewRefreshTests: XCTestCase {
         try state.readStore.putEvent(tool: "codex", srcKey: "a", sessionID: "s-codex", ts: now, input: 10)
         try state.readStore.putEvent(tool: "dsh", srcKey: "b", sessionID: "s-dsh", ts: now, input: 20)
 
+        let remote = [CloudUsageDay(day: UIFormat.todayString, tool: "codex", tokens: 4, cost: nil),
+                      CloudUsageDay(day: UIFormat.todayString, tool: "dsh", tokens: 6, cost: nil)]
+        state.cloud.showUsage(remote)
         let filtered = expectUpdate(state, "Only the selected agent is counted")
         state.agentFilter = "dsh"
         // 同一次赋值同步到项目查询和活动页，不需要各页再选一遍
@@ -348,16 +351,40 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertEqual(state.statTotal.tokens, 20)
         XCTAssertEqual(state.sessionRows.map(\.sessionID), ["s-dsh"])
         XCTAssertEqual(state.dailyRows.map(\.tool), ["dsh"])
+        XCTAssertEqual(state.loadedAgentFilter, "dsh")
+        XCTAssertEqual(state.overviewScope.summaries(state.cloudSyncRemoteUsage).tokens, 6)
         // 菜单栏的今日量不受筛选影响
         XCTAssertEqual(state.today?.tokens, 30)
         XCTAssertEqual(state.todayHours.reduce(0, +), 30)
 
         let cleared = expectUpdate(state, "Clearing the filter restores every agent")
         state.agentFilter = nil
+        // 查询尚未完成时，旧本机统计只能搭配同一范围的云端摘要。
+        XCTAssertEqual(state.statTotal.tokens, 20)
+        XCTAssertEqual(state.overviewScope.summaries(state.cloudSyncRemoteUsage).tokens, 6)
+        XCTAssertEqual(state.sessionScope.summaries(state.cloudSyncRemoteUsage).rows, [remote[1]])
         await fulfillment(of: [cleared], timeout: 3)
         XCTAssertEqual(state.statTotal.tokens, 30)
+        XCTAssertNil(state.loadedAgentFilter)
+        XCTAssertEqual(state.overviewScope.summaries(state.cloudSyncRemoteUsage).tokens, 10)
+        XCTAssertEqual(state.sessionScope.summaries(state.cloudSyncRemoteUsage).rows, remote)
         XCTAssertNil(state.insights.query.tool)
         XCTAssertNil(state.activityPage.agent)
+
+        let searched = expectation(description: "Search and remote summaries switch together")
+        withObservationTracking { _ = state.loadedSessionScope } onChange: { searched.fulfill() }
+        state.sessionSearch = "codex"
+        XCTAssertEqual(state.sessionScope.search, "")
+        state.refreshSessions()
+        XCTAssertEqual(state.sessionScope.search, "")
+        await fulfillment(of: [searched], timeout: 3)
+        XCTAssertEqual(state.sessionRows.map(\.sessionID), ["s-codex"])
+        let visible = state.sessionScope.summaries(state.cloudSyncRemoteUsage).matching(state.sessionScope.search)
+        XCTAssertEqual(visible, [remote[0]])
+        XCTAssertEqual(state.overviewScope.summaries(state.cloudSyncRemoteUsage).tokens, 10)
+        state.cloud.showUsage([])
+        XCTAssertTrue(state.sessionScope.summaries(state.cloudSyncRemoteUsage).rows.isEmpty)
+        state.sessionSearch = ""
 
         // 自定义日期只覆盖时间，Agent 仍跟全局范围走；回到概览后失效
         state.selection = .usage
@@ -411,7 +438,7 @@ final class OverviewRefreshTests: XCTestCase {
         state.closeDetail()
         state.selection = .sessions
         state.setSessionRemoved("codex|middle", true)
-        state.sessionSortOrder = [KeyPathComparator(\SessionRowModel.sortTs, order: .forward)]
+        state.sessionSortOrder = [KeyPathComparator(\SessionListRow.sortTime, order: .forward)]
         let visible = state.visibleSessionRows.map(\.id)
         XCTAssertEqual(visible, ["codex|oldest", "codex|newest"])
         state.selectedSessionID = visible.first

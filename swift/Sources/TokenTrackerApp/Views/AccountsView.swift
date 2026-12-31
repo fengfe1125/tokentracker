@@ -47,6 +47,7 @@ struct AccountsView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 14) {
+                        CloudAccountCard(model: state.cloud)
                         let visible = groups.filter(filter.includes)
                         if visible.isEmpty {
                             ContentUnavailableView {

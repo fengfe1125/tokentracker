@@ -5,7 +5,7 @@
 //  首页全宽「实时读取」卡片：展示正在进行或刚刚活跃的会话进度、实时耗时、Token、
 //  滚动输出速度（tok/s）与首帧延迟（TTFT）。
 //  - 0 个会话：由 OverviewView 隐藏（0pt）；
-//  - 1 个会话：左侧指标与右侧详细速度曲线；
+//  - 1 个会话：一行会话信息和已有的速度、首帧、用量指标；
 //  - 2+ 个会话：单遍自适应多列网格（AdaptiveLayout.grid，2–4 列等高），
 //    默认折叠为 1 整行并支持一键「展开全部 / 收起列表」。
 //
@@ -116,16 +116,21 @@ struct LiveActivityCard: View {
         Button {
             onSelect(session)
         } label: {
-            HStack(spacing: 18) {
-                LiveSessionTileView(session: session, now: now, yi: yi)
-                Divider()
-                LiveSpeedDetail(session: session, now: now, yi: yi)
+            HStack(spacing: 16) {
+                LiveIdentity(session: session, now: now)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                LiveMetrics(session: session, now: now, yi: yi, compact: false)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.vertical, 9)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .liveTileChrome(session: session)
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .hoverHighlight()
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .padding(.horizontal, -6)
+            .accessibilityElement(children: .combine)
         }
         .buttonStyle(.plain)
         .help(LiveSessionPresentation.tooltip(for: session, yi: yi, now: now))
@@ -135,10 +140,9 @@ struct LiveActivityCard: View {
         Button {
             onSelect(session)
         } label: {
-            VStack(spacing: 6) {
-                LiveSessionTileView(session: session, now: now, yi: yi)
-                LiveSpeedTrace(samples: LiveSessionPresentation.trace(for: session, now: now))
-                    .frame(height: 24)
+            VStack(alignment: .leading, spacing: 10) {
+                LiveIdentity(session: session, now: now)
+                LiveMetrics(session: session, now: now, yi: yi, compact: true)
             }
             .padding(.vertical, 9)
             .padding(.horizontal, 10)
@@ -195,23 +199,30 @@ enum LiveSessionPresentation {
         return parts.joined(separator: " · ")
     }
 
-    static func trace(for session: LiveSessionSnapshot, now: Date) -> [Double?] {
-        session.isInProgress ? session.rollingTrace(atMs: Int64(now.timeIntervalSince1970 * 1000))
-            : session.speedHistory.map(Optional.some)
-    }
-
-    static func speedLabel(for session: LiveSessionSnapshot) -> String {
-        session.isInProgress ? L10n.text("实时速度") : L10n.text("最近速度")
-    }
-
     static func displayedSpeed(for session: LiveSessionSnapshot, now: Date) -> Double? {
         session.isInProgress ? session.rollingSpeed(atMs: Int64(now.timeIntervalSince1970 * 1000))
             : session.lastSpeedTokPerSec
     }
 
+    /// 进行中的会话只用本轮的 10 秒滚动速度，窗口为空时仅可另标已有的加权均速。
+    static func speedMetric(for session: LiveSessionSnapshot, now: Date) -> (label: String, value: Double)? {
+        if let value = displayedSpeed(for: session, now: now), validSpeed(value) {
+            return (session.isInProgress ? L10n.text("实时速度") : L10n.text("最近速度"), value)
+        }
+        if let average = session.avgSpeedTokPerSec, validSpeed(average) {
+            return (L10n.text("加权均速"), average)
+        }
+        return nil
+    }
+
+    private static func validSpeed(_ value: Double) -> Bool {
+        value > 0 && value < Double(Int.max)
+    }
+
     static func displayedTtft(for session: LiveSessionSnapshot) -> Double? {
         if session.tool == "claude", session.phase == .waitingFirstToken { return nil }
-        return session.lastTtftMs
+        guard let value = session.lastTtftMs, value.isFinite, value > 0 else { return nil }
+        return value
     }
 
     static func ttftText(for session: LiveSessionSnapshot) -> String {
@@ -232,22 +243,30 @@ enum LiveSessionPresentation {
         if !project.isEmpty {
             metaParts.append(project)
         }
-        var statParts = [
-            "Tokens \(tokensText(for: session, yi: yi))",
-            "\(speedLabel(for: session)) \(UIFormat.tokenSpeed(displayedSpeed(for: session, now: now)))",
-            "\(L10n.text("首帧")) \(ttftText(for: session))",
-        ]
+        var statParts: [String] = []
+        if session.recentTokens > 0 { statParts.append("Tokens \(tokensText(for: session, yi: yi))") }
+        if session.recentOutputTokens > 0 {
+            statParts.append("\(L10n.text("最近输出")) \(UIFormat.compact(session.recentOutputTokens, yi: yi))")
+        }
+        if let metric = speedMetric(for: session, now: now) {
+            statParts.append("\(metric.label) \(UIFormat.tokenSpeed(metric.value))")
+            if let average = session.avgSpeedTokPerSec, validSpeed(average), metric.value != average {
+                statParts.append("\(L10n.text("加权均速")) \(UIFormat.tokenSpeed(average))")
+            }
+        }
+        if displayedTtft(for: session) != nil {
+            statParts.append("\(L10n.text("首帧")) \(ttftText(for: session))")
+        }
         if let elapsed = elapsedText(for: session, now: now) {
             statParts.append("\(L10n.text("耗时")) \(elapsed)")
         }
         return [
-            session.title,
-            metaParts.joined(separator: " · "),
-            statParts.joined(separator: " · "),
-            session.isInProgress ? L10n.text("实时速度按最近 10 秒已记录的输出估算，每秒刷新。曲线显示最近 60 秒，空白表示暂无样本。")
-                : L10n.text("曲线按有效输出步骤绘制，≈ 表示估算首帧"),
+            session.title, metaParts.joined(separator: " · "), statParts.joined(separator: " · "),
+            session.isInProgress && displayedSpeed(for: session, now: now) != nil
+                ? L10n.text("实时速度按最近 10 秒已记录的输出估算，每秒刷新。") : "",
+            session.isTtftEstimated && displayedTtft(for: session) != nil ? L10n.text("≈ 表示估算首帧") : "",
             L10n.text("点击可看详情"),
-        ].joined(separator: "\n")
+        ].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }
 
@@ -310,7 +329,7 @@ private struct LivePhasePill: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
             .background(tint.opacity(0.13), in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: 108, alignment: .leading)
     }
 }
 
@@ -368,173 +387,78 @@ private struct LiveExpandTogglePill: View {
     }
 }
 
-private struct LiveSpeedTrace: View {
-    let samples: [Double?]
-
-    var body: some View {
-        ZStack {
-            if let peak = samples.compactMap({ $0 }).max(), peak > 0 {
-                Canvas { context, size in
-                    var path = Path()
-                    var previous: CGPoint?
-                    for (index, sample) in samples.enumerated() {
-                        guard let sample else {
-                            previous = nil
-                            continue
-                        }
-                        let x = Double(index) / Double(max(1, samples.count - 1))
-                        let point = CGPoint(x: 3 + (size.width - 6) * x,
-                                            y: 3 + (size.height - 6) * (1 - sample / peak))
-                        if previous == nil {
-                            path.move(to: point)
-                            context.fill(Path(ellipseIn: CGRect(x: point.x - 1, y: point.y - 1,
-                                                                width: 2, height: 2)), with: .color(.brand))
-                        } else {
-                            path.addLine(to: point)
-                        }
-                        previous = point
-                    }
-                    context.stroke(path, with: .color(.brand),
-                                   style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                    if let end = previous {
-                        context.fill(Path(ellipseIn: CGRect(x: end.x - 2.5, y: end.y - 2.5,
-                                                            width: 5, height: 5)), with: .color(.brand))
-                    }
-                }
-                .background(alignment: .bottom) { Divider().opacity(0.45) }
-            } else {
-                Text(L10n.text("暂无速度样本"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-}
-
-private struct LiveSpeedDetail: View {
+private struct LiveIdentity: View {
     let session: LiveSessionSnapshot
     let now: Date
-    let yi: Bool
 
     var body: some View {
-        let samples = LiveSessionPresentation.trace(for: session, now: now)
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(L10n.text("输出速度")).font(.caption.weight(.medium))
-                Spacer()
-                if session.isInProgress {
-                    Text(L10n.text("最近 60 秒")).font(.caption2).foregroundStyle(.secondary)
-                } else if !session.speedHistory.isEmpty {
-                    Text(L10n.text("最近 \(session.speedHistory.count) 步"))
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-            LiveSpeedTrace(samples: samples).frame(height: 42)
-            HStack(spacing: 8) {
-                LiveMetricCell(label: L10n.text("最近输出"),
-                               value: session.recentOutputTokens > 0
-                                   ? UIFormat.compact(session.recentOutputTokens, yi: yi) : "—",
-                               emphasize: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                LiveMetricCell(label: L10n.text("加权均速"),
-                               value: UIFormat.tokenSpeed(session.avgSpeedTokPerSec), emphasize: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                LiveMetricCell(label: L10n.text("曲线峰值"),
-                               value: UIFormat.tokenSpeed(samples.compactMap { $0 }.max()), emphasize: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-private struct LiveSessionTileView: View {
-    let session: LiveSessionSnapshot
-    let now: Date
-    let yi: Bool
-
-    var body: some View {
-        let elapsedText = LiveSessionPresentation.elapsedText(for: session, now: now)
-        let speed = LiveSessionPresentation.displayedSpeed(for: session, now: now)
-        let ttft = LiveSessionPresentation.displayedTtft(for: session)
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(toolColor(session.tool))
-                    .frame(width: 7, height: 7)
-                Text(session.title)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                Spacer(minLength: 6)
-                if let elapsedText {
-                    Text(elapsedText)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            let tint = toolColor(session.tool)
+            Image(systemName: "terminal")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 34, height: 34)
+                .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(session.title.isEmpty ? toolDisplayName(session.tool) : session.title)
+                        .font(.callout.weight(.semibold))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    LivePhasePill(phase: session.phase)
+                        .layoutPriority(1)
                 }
-            }
-
-            HStack(spacing: 6) {
-                LivePhasePill(phase: session.phase)
-                Text(LiveSessionPresentation.metaLine(for: session))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-
-            Divider().opacity(0.45)
-
-            HStack(spacing: 8) {
-                LiveMetricCell(
-                    label: "Tokens",
-                    value: LiveSessionPresentation.tokensText(for: session, yi: yi),
-                    emphasize: false
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                LiveMetricCell(
-                    label: LiveSessionPresentation.speedLabel(for: session),
-                    value: UIFormat.tokenSpeed(speed),
-                    emphasize: speed != nil
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                LiveMetricCell(
-                    label: L10n.text("首帧"),
-                    value: LiveSessionPresentation.ttftText(for: session),
-                    emphasize: ttft != nil
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    Text(LiveSessionPresentation.metaLine(for: session))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let elapsed = LiveSessionPresentation.elapsedText(for: session, now: now) {
+                        Text("· \(elapsed)").monospacedDigit().fixedSize()
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
     }
 }
 
-private struct LiveMetricCell: View {
-    let label: String
-    let value: String
-    let emphasize: Bool
+/// A shared, compact set of values for both the single session and the grid.
+/// The phase and elapsed time stand on their own while the first sample is pending.
+private struct LiveMetrics: View {
+    let session: LiveSessionSnapshot
+    let now: Date
+    let yi: Bool
+    let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label)
-                .font(.system(size: 9.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.caption.monospacedDigit().weight(emphasize ? .semibold : .medium))
-                .foregroundStyle(value == "—" ? .tertiary : .primary)
-                .minimumScaleFactor(0.82)
-                .contentTransition(.numericText())
-                .lineLimit(1)
+        let speed = LiveSessionPresentation.speedMetric(for: session, now: now)
+        let ttft = LiveSessionPresentation.ttftText(for: session)
+        HStack(spacing: compact ? 8 : 22) {
+            if session.recentTokens > 0 {
+                metric("Tokens", LiveSessionPresentation.tokensText(for: session, yi: yi))
+            }
+            if let speed {
+                metric(speed.label, UIFormat.tokenSpeed(speed.value), accent: true)
+            }
+            if ttft != "—" {
+                metric(L10n.text("首帧"), ttft)
+            }
         }
+    }
+
+    private func metric(_ label: String, _ value: String, accent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font((compact ? Font.caption : .body).monospacedDigit().weight(.semibold))
+                .foregroundStyle(accent ? Color.brand : .primary)
+                .contentTransition(.numericText())
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .frame(minWidth: compact ? nil : 70, maxWidth: compact ? .infinity : nil, alignment: .leading)
     }
 }

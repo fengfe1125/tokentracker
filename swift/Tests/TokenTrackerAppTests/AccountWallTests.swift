@@ -1,9 +1,53 @@
 import XCTest
 import Observation
+import SwiftUI
 @testable import TokenTrackerApp
 @testable import TokenTrackerCore
 
 final class AccountWallTests: XCTestCase {
+    @MainActor
+    func testVerificationCodeRequiresExactlyFourASCIIDigits() {
+        XCTAssertEqual(CloudAccountCard.verificationCode(" 0007\n"), "0007")
+        for input in ["", "123", "12345", "12345678", "12-34", "12 34", "１２３４", "x1234"] {
+            XCTAssertNil(CloudAccountCard.verificationCode(input), input)
+        }
+    }
+
+    @MainActor
+    func testNarrowCloudCardFitsBothLanguagesBeforeAndAfterRequestingCode() async throws {
+        let original = L10n.language
+        defer { L10n.setLanguage(original) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let reply = try JSONEncoder().encode(["challenge_id": String(repeating: "x", count: 43)])
+        let client = CloudSyncClient(configuration: .init(baseURL: URL(string: "https://cloud.example.test"))) { _ in
+            (202, reply, nil)
+        }
+        let model = CloudAccountModel(path: dir.appendingPathComponent("usage.db").path,
+                                      store: CloudAccountStore(path: dir.appendingPathComponent("session.json").path),
+                                      client: client, deviceID: { "fixture-device" })
+        let email = String(repeating: "a", count: 64) + "@example.test"
+        for pending in [false, true] {
+            if pending {
+                model.requestCode(email: email)
+                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                while model.phase.busy && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                XCTAssertEqual(model.pendingEmail, email)
+            }
+            for locale in ["zh-Hans", "en"] {
+                L10n.setLanguage(locale)
+                for width: CGFloat in [820, 1080] {
+                    let host = NSHostingView(rootView: CloudAccountCard(model: model)
+                        .frame(width: width - 2 * Metrics.pagePadding))
+                    let height = host.fittingSize.height
+                    XCTAssertGreaterThan(height, 48)
+                    XCTAssertLessThan(height, 144, "Unexpectedly tall card for \(locale), \(width), pending \(pending)")
+                }
+            }
+        }
+    }
+
     func testFiltersIncludeStaleExpiredAndUnsupportedAccounts() {
         let groups = SubscriptionCardGroup.group(SubscriptionCard.previewCards())
         XCTAssertEqual(groups.filter(WallFilter.attention.includes).count, 4)
