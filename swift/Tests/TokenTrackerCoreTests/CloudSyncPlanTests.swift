@@ -52,6 +52,27 @@ final class CloudSyncPlanTests: XCTestCase {
         XCTAssertEqual(noChange.settings, combined)
     }
 
+    func testCommittedInitialUploadReceiptKeepsLaterLocalEditOnNewLogin() throws {
+        let remote = record("other-device", second: 3,
+                            prefs: .init(terminalApp: "iterm"))
+        let firstUpload = record(device, second: 1,
+                                 prefs: .init(terminalApp: "auto"))
+        let local = record(device, second: 6,
+                           prefs: .init(terminalApp: "terminal"))
+        let pending = CloudPendingPreferences(
+            deviceRevision: "empty",
+            baseline: .init(terminalApp: "iterm"),
+            initialUploadAtMs: firstUpload.snapshot.updatedAtMs
+        )
+        let plan = try CloudSyncPlan(local: local.snapshot,
+                                     records: [remote, firstUpload],
+                                     newLogin: true,
+                                     range: range,
+                                     pending: pending)
+        XCTAssertEqual(plan.settings.terminalApp, "terminal")
+        XCTAssertEqual(plan.upload?.settings.terminalApp, "terminal")
+    }
+
     func testSummaryWindowHasExactly730LocalCalendarDaysAndFiltersUnallocatedUsage() throws {
         let tmp = try TempDir()
         let path = tmp.path("fixture.db")
@@ -84,6 +105,37 @@ final class CloudSyncPlanTests: XCTestCase {
         ])
         XCTAssertEqual(plan.remoteTokens, 39)
         XCTAssertEqual(try store.conn.scalarInt("SELECT COUNT(*) FROM usage_events"), 6)
+    }
+
+    func testMixedDeviceCostsKeepOnlyLatestKnownAmountsWithoutEchoingThisMac() throws {
+        func snapshot(_ id: String, _ cost: Double?, second: Int = 2) -> CloudSyncRemoteRecord {
+            record(id, second: second, usage: [.init(day: "2026-12-31", tool: "codex", tokens: 10, cost: cost)])
+        }
+        let mine = snapshot(device, 50)
+        let stale = snapshot("device-b", 100, second: 1)
+        func merge(_ a: Double?, _ b: Double?, _ c: Double?) throws -> CloudUsageDay {
+            let records = [mine, snapshot("device-b", b), snapshot("device-a", a), stale, snapshot("device-c", c)]
+            let plan = try CloudSyncPlan(local: mine.snapshot, records: records, newLogin: false, range: range)
+            XCTAssertNil(plan.upload)
+            XCTAssertEqual(plan.remoteTokens, 30)
+            XCTAssertEqual(plan.otherDevices.count, 1)
+            let row = try XCTUnwrap(plan.otherDevices.first)
+            XCTAssertEqual(row.tokens, 30)
+            return row
+        }
+
+        for row in try [merge(nil, 1, 2), merge(1, nil, 2), merge(1, 2, nil)] {
+            XCTAssertNil(row.cost)
+            XCTAssertEqual(row.knownCost, 3)
+        }
+        let free = try merge(nil, 0, nil)
+        XCTAssertNil(free.cost)
+        XCTAssertEqual(free.knownCost, 0)
+        XCTAssertNil(try merge(nil, nil, nil).knownCost)
+        let complete = try merge(1, 0, 2)
+        XCTAssertEqual(complete.cost, 3)
+        XCTAssertEqual(complete.knownCost, 3)
+        XCTAssertNil(complete.partialCost)
     }
 
     func testDuplicateDevicesAreReplacedAndOutOfRangeTotalsAreRejected() throws {

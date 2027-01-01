@@ -115,11 +115,11 @@ struct TodayPulseView: View {
                         Text(TodayTrendBuilder.hourRangeLabel(hovered.id))
                             .font(.caption.monospacedDigit().weight(.semibold))
                         if hovered.tokens > 0 {
-                            Text(UIFormat.compact(Int64(hovered.tokens), yi: yi))
+                            Text(TrendScale.compactTokens(hovered.tokens, yi: yi))
                                 .font(.caption.monospacedDigit().weight(.semibold))
                                 .foregroundStyle(Color.brand)
-                            if hovered.cost > 0 {
-                                Text(UIFormat.costPrecise(hovered.cost))
+                            if hovered.cost != nil || hovered.costIncomplete {
+                                Text(hovered.costDescription)
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }

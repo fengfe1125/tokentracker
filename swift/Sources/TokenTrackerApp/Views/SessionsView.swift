@@ -353,11 +353,11 @@ struct SessionsView: View {
     private func listSpeed(_ item: SessionListRow) -> some View {
         if let row = item.localSession {
             VStack(alignment: .trailing, spacing: 4) {
-                SpeedTrace(samples: row.row.speedSamples).frame(width: 76, height: 18)
+                SessionSpeedBars(samples: row.row.speedSamples).frame(width: 76, height: 18)
                 Text(row.speedLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .help(L10n.text("最近 32 次计时输出 · 下方为区间平均速度") + "\n" +
+            .help(L10n.text("最近 32 次计时输出，按本会话峰值缩放，最多显示 15 根柱。下方为区间平均速度。") + "\n" +
                   UIFormat.speedTooltip(timedEvents: row.stats.timedEvents, totalEvents: row.stats.events))
         } else {
             Text("—").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
@@ -384,7 +384,13 @@ struct SessionsView: View {
         .environment(\.defaultMinListRowHeight, SessionTableRowHeight.height)
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .scrollContentBackground(.hidden)
-        .background { SessionTableRowHeight().allowsHitTesting(false) }
+        .background {
+            if SessionTableRowHeight.shouldDisableAutomaticRowHeights(
+                macOSMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+            ) {
+                SessionTableRowHeight().allowsHitTesting(false)
+            }
+        }
         .card(padding: 4)
         .padding(.horizontal, Metrics.pagePadding)
         .contextMenu(forSelectionType: String.self) { selection in
@@ -440,8 +446,13 @@ struct SessionsView: View {
 
 /// 会话各列固定为一至两行。批量重排时，自动测量行高会重入 SwiftUI 的表格代理。
 /// 挂载后只配置与此背景重合的原生表格，空列表也生效。布局不匹配就保留系统行为。
-private struct SessionTableRowHeight: NSViewRepresentable {
+struct SessionTableRowHeight: NSViewRepresentable {
     static let height: CGFloat = 62
+
+    // macOS 15 上强制关闭自动行高会让多个文字列一起空白。该系统只设置 SwiftUI 的最小行高。
+    nonisolated static func shouldDisableAutomaticRowHeights(macOSMajorVersion: Int) -> Bool {
+        macOSMajorVersion != 15
+    }
 
     final class Anchor: NSView {
         override func viewDidMoveToWindow() {
@@ -469,25 +480,4 @@ private func activitySubtitle(_ row: SessionRowModel) -> String {
     if row.activityDerived > 0 { parts.append(L10n.text("推断 \(row.activityDerived)")) }
     if row.skills > 0 { parts.append("Skill \(row.skills)") }
     return parts.joined(separator: " · ")
-}
-
-struct SpeedTrace: View {
-    let samples: [Double]
-
-    var body: some View {
-        Canvas { context, size in
-            guard let peak = samples.max(), peak > 0 else { return }
-            let points = samples.enumerated().map { index, value in
-                CGPoint(x: 2 + (size.width - 4) * Double(index) / Double(max(samples.count - 1, 1)),
-                        y: size.height - 2 - (size.height - 4) * value / peak)
-            }
-            var trace = Path()
-            trace.addLines(points)
-            context.stroke(trace, with: .color(.brand), style: StrokeStyle(lineWidth: 1.6, lineJoin: .round))
-            if let end = points.last {
-                context.fill(Path(ellipseIn: CGRect(x: end.x - 2, y: end.y - 2, width: 4, height: 4)),
-                             with: .color(.brand))
-            }
-        }
-    }
 }

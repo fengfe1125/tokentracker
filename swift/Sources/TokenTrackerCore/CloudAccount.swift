@@ -116,6 +116,14 @@ public struct CloudUsageDay: Codable, Equatable, Sendable, Identifiable {
     public var tokens: Int64
     public var cost: Double?
 
+    /// 仅在本机合并多个设备时保留。部分设备缺价时，cost 仍为 nil。
+    public internal(set) var partialCost: Double?
+    public var knownCost: Double? { cost ?? partialCost }
+
+    private enum CodingKeys: String, CodingKey {
+        case day, tool, tokens, cost
+    }
+
     public init(day: String, tool: String, tokens: Int64, cost: Double?) {
         self.day = day
         self.tool = tool

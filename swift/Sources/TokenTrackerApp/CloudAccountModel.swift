@@ -55,20 +55,38 @@ struct CloudLocalFiles {
     }
 
     func deviceID() throws -> String {
-        // Create lazily, after a user has signed in. Never use the computer name,
-        // hardware serial number, home path or provider credentials as an ID.
-        let url = URL(fileURLWithPath: devicePath)
-        if !FileManager.default.fileExists(atPath: devicePath) {
-            do {
-                try Data(UUID().uuidString.lowercased().utf8).write(to: url, options: .withoutOverwriting)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: devicePath)
-            } catch CocoaError.fileWriteFileExists {
-                // Another local instance created the shared device ID first.
-            } catch { throw AccountPersistenceError.create }
+        // Never generate a replacement for an unreadable ID. That would count the
+        // same ledger twice. Open nonblocking so a FIFO cannot stall sign-in.
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var fd = open(devicePath, flags)
+        if fd < 0, errno == ENOENT {
+            try createDeviceID()
+            fd = open(devicePath, flags)
         }
-        guard let raw = try? String(contentsOf: url, encoding: .utf8),
+        guard fd >= 0 else { throw AccountPersistenceError.corrupt }
+        defer { close(fd) }
+        var info = stat()
+        var bytes = [UInt8](repeating: 0, count: 37)
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, info.st_size == 36,
+              read(fd, &bytes, 37) == 36,
+              let raw = String(bytes: bytes.prefix(36), encoding: .ascii),
               let id = UUID(uuidString: raw) else { throw AccountPersistenceError.corrupt }
         return id.uuidString.lowercased()
+    }
+
+    private func createDeviceID() throws {
+        // Publish a complete UUID once. Simultaneous app launches use the winner.
+        let temporary = devicePath + "." + UUID().uuidString
+        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw AccountPersistenceError.create }
+        defer { close(fd); unlink(temporary) }
+        let data = Data(UUID().uuidString.lowercased().utf8)
+        guard data.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == data.count,
+              fsync(fd) == 0,
+              renamex_np(temporary, devicePath, UInt32(RENAME_EXCL)) == 0 || errno == EEXIST else {
+            throw AccountPersistenceError.create
+        }
     }
 }
 
@@ -99,13 +117,13 @@ final class CloudAccountModel: ObservableObject {
     private let client: CloudSyncClient
     private let store: CloudAccountStore
     private let path: String
-    private let deviceID: () throws -> String
+    private let deviceID: @Sendable () throws -> String
     var readSettings: () -> CloudSyncedSettings = { .init() }
     var applySettings: (CloudSyncedSettings) -> Bool = { _ in true }
     var showUsage: ([CloudUsageDay]) -> Void = { _ in }
 
     init(path: String, store: CloudAccountStore, client: CloudSyncClient = CloudSyncClient(),
-         deviceID: @escaping () throws -> String) {
+         deviceID: @escaping @Sendable () throws -> String) {
         self.path = path
         self.store = store
         self.client = client
@@ -215,7 +233,10 @@ final class CloudAccountModel: ObservableObject {
         operation = Task {
             do {
                 try Task.checkCancellation()
-                let id = try deviceID()
+                let id = try await Task.detached(priority: .utility) { [deviceID] in
+                    try deviceID()
+                }.value
+                try Task.checkCancellation()
                 var renewed = account.isExpired
                 var current = renewed ? try await renew(account) : account
                 var conflicts = 0
@@ -225,22 +246,19 @@ final class CloudAccountModel: ObservableObject {
                     do {
                         let plan = try await pull(current, id: id, settings: before, pending: account.pendingPreferences)
                         try Task.checkCancellation()
-                        // Persist first. An interrupted upload must not make our old
-                        // local preferences look like edits on the next launch.
                         let local = readSettings()
                         let merged = local.merging(remote: plan.settings, since: lastApplied)
-                        if merged != local, !applySettings(merged) { throw AccountPersistenceError.replace }
-                        // On a new Mac even equal preferences were adopted from
-                        // the cloud. Track edits made after an interrupted first PUT.
-                        if plan.upload != nil, plan.revision != "empty",
-                           merged != local || current.pendingInitialSync == true || current.pendingPreferences != nil,
-                           current.pendingPreferences != plan.pendingPreferences {
-                            current.pendingPreferences = plan.pendingPreferences
-                            guard store.save(current) else {
-                                if merged != local { _ = applySettings(local) }
-                                throw AccountPersistenceError.replace
-                            }
-                            session = current
+                        if merged != local {
+                            // Recovery must handle either side of the preferences write.
+                            let staged = plan.pendingPreferences.preparingToApply(merged, over: local)
+                            try persistPending(staged, in: &current)
+                            guard applySettings(merged) else { throw AccountPersistenceError.replace }
+                        }
+                        // Once preferences are saved, even a change back to their
+                        // old value is a user edit. Record the first PUT before sending.
+                        if plan.upload != nil,
+                           current.pendingInitialSync == true || current.pendingPreferences != nil {
+                            try persistPending(plan.pendingPreferences, in: &current)
                         }
                         lastApplied = plan.settings
                         if var upload = plan.upload {
@@ -274,6 +292,15 @@ final class CloudAccountModel: ObservableObject {
                 }
             } catch { fail(error) }
         }
+    }
+
+    private func persistPending(_ pending: CloudPendingPreferences, in current: inout CloudAccountSession) throws {
+        guard current.pendingPreferences != pending else { return }
+        var next = current
+        next.pendingPreferences = pending
+        guard store.save(next) else { throw AccountPersistenceError.replace }
+        current = next
+        session = next
     }
 
     private func renew(_ old: CloudAccountSession) async throws -> CloudAccountSession {

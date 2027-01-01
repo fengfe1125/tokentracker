@@ -28,11 +28,14 @@ struct SessionDetailView: View {
                 Group {
                     if state.sessionDetailTab == "timeline" {
                         SessionTimelineView(state: state, tool: session.tool, sessionID: session.sessionID)
+                            .id(session.id)
                             .padding(Metrics.pagePadding)
                     } else if state.sessionDetailTab == "conversation" {
                         let metadata = metadata(session)
-                        SessionTranscriptView(session: session, filePath: metadata.sourcePath,
-                                              pathResolved: detail != nil, metadata: metadata)
+                        let source = SessionTranscriptSource(tool: session.tool, sessionID: session.sessionID,
+                                                             filePath: metadata.sourcePath, pathResolved: loaded?.id == session.id)
+                        SessionTranscriptView(source: source, metadata: metadata)
+                            .id(source)
                     } else {
                         content(session)
                     }

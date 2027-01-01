@@ -338,7 +338,13 @@ public enum SessionSourceResolver {
     }
 
     private static func codexNameMatches(_ name: String, sid: String) -> Bool {
-        name == "\(sid).jsonl" || name == "\(sid).jsonl.zst" || name == "\(sid).jsonl.zstd" || name.contains(sid)
+        // 只移除已知的 rollout 前缀。ID 可能带连字符，不能把短 ID 匹配到另一条会话中。
+        let canonical = CodexScanner.canonicalRolloutPath(name)
+        let suffix = "\(sid).jsonl"
+        guard canonical.hasSuffix(suffix) else { return false }
+        let prefix = canonical.dropLast(suffix.count)
+        return prefix.isEmpty || prefix == "rollout-"
+            || prefix.wholeMatch(of: /rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(?:\.[0-9]+)?-/) != nil
     }
 
     private static func resolveCodexFile(hints: SessionHints, cursor: CursorIndex,

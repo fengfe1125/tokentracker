@@ -158,18 +158,29 @@ public enum SessionTranscriptReader {
             guard let records = readJSONL(filePath) else { return unreadable(result) }
             parseClaude(records, into: &builder)
         case "codex":
-            if filePath.hasSuffix(".jsonl.zst") || filePath.hasSuffix(".jsonl.zstd") {
-                let records = zstdReader(filePath).map(\.1)
+            let records: [[String: Any]]
+            if CodexScanner.isCompressedRollout(filePath) {
+                records = zstdReader(filePath).map(\.1)
                 guard !records.isEmpty else { return unreadable(result) }
-                parseCodex(records, into: &builder)
             } else if filePath.hasSuffix(".jsonl") {
-                guard let records = readJSONL(filePath) else { return unreadable(result) }
-                parseCodex(records, into: &builder)
+                guard let lines = readJSONL(filePath) else { return unreadable(result) }
+                records = lines
             } else {
                 // logs_2.sqlite 只有遥测级别的用量记录，没有对话正文
                 result.status = .unsupported
                 return result
             }
+            // 路径可能已被复用。与扫描器一致，只认首个非空 ID，忽略 fork 重放的父会话元数据。
+            for record in records where record["type"] as? String == "session_meta" {
+                guard let payload = record["payload"] as? [String: Any],
+                      let id = payload["id"] as? String, !id.isEmpty else { continue }
+                guard id == sessionID else {
+                    result.status = .missingSource
+                    return result
+                }
+                break
+            }
+            parseCodex(records, into: &builder)
         case "kimi":
             guard let records = readJSONL(filePath) else { return unreadable(result) }
             parseKimi(records, into: &builder)
@@ -727,7 +738,8 @@ public enum SessionTranscriptReader {
         if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
             let d = n.doubleValue
             guard d > 0 else { return nil }
-            return Int64(d < 1e12 ? d * 1000 : d)
+            let milliseconds = d < 1e12 ? d * 1000 : d
+            return Int64(exactly: milliseconds.rounded(.towardZero))
         }
         if let n = raw as? Int64 { return timestampMs(NSNumber(value: n)) }
         if let s = raw as? String, !s.isEmpty { return parseISODateMs(s) }

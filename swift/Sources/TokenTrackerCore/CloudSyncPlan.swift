@@ -5,6 +5,30 @@ import Foundation
 public struct CloudPendingPreferences: Equatable, Codable, Sendable {
     let deviceRevision: String
     let baseline: CloudSyncedSettings
+    /// Local receipt for an initial PUT, even when the account was empty.
+    /// This never goes into the snapshot sent to the Worker.
+    let initialUploadAtMs: Int64?
+    private var beforeApplying: CloudSyncedSettings?
+
+    init(deviceRevision: String, baseline: CloudSyncedSettings, initialUploadAtMs: Int64? = nil) {
+        self.deviceRevision = deviceRevision
+        self.baseline = baseline
+        self.initialUploadAtMs = initialUploadAtMs
+    }
+
+    /// The preferences file and the login file cannot be replaced atomically.
+    /// Only remember the old value of fields the cloud is about to replace.
+    /// For intentionally retained edits, keep comparing against the cloud.
+    public func preparingToApply(_ selected: CloudSyncedSettings, over local: CloudSyncedSettings) -> Self {
+        var staged = self
+        staged.beforeApplying = baseline.merging(remote: local, since: selected)
+        return staged
+    }
+
+    fileprivate func recovering(_ local: CloudSyncedSettings) -> CloudSyncedSettings {
+        guard let beforeApplying else { return local }
+        return local.merging(remote: baseline, since: beforeApplying)
+    }
 }
 
 /// A device uploads only the rows read from its own ledger. Other devices' daily
@@ -55,10 +79,11 @@ public struct CloudSyncPlan: Sendable {
         deviceCount = devices.count + (previous == nil ? 1 : 0)
         let remote = latest?.snapshot.settings ?? local.settings
         let ownRevision = devices[local.deviceID]?.updatedAt ?? "empty"
-        pendingPreferences = CloudPendingPreferences(deviceRevision: ownRevision, baseline: remote)
         if let pending, pending.deviceRevision == ownRevision {
-            settings = local.settings.merging(remote: remote, since: pending.baseline)
-        } else if let previous, !newLogin {
+            settings = pending.recovering(local.settings).merging(remote: remote, since: pending.baseline)
+        } else if let previous, !newLogin || pending?.initialUploadAtMs == previous.updatedAtMs {
+            // The server can commit the first PUT even when its response is lost.
+            // An unrelated snapshot on this Mac must not override first-login policy.
             settings = local.settings.merging(remote: remote, since: previous.settings)
         } else {
             settings = remote
@@ -67,6 +92,8 @@ public struct CloudSyncPlan: Sendable {
         outbound.settings = settings
         if previous?.updatedAtMs == local.updatedAtMs { outbound.updatedAtMs += 1 }
         upload = previous?.usage == local.usage && previous?.settings == settings ? nil : outbound
+        pendingPreferences = CloudPendingPreferences(deviceRevision: ownRevision, baseline: remote,
+                                                     initialUploadAtMs: newLogin ? upload?.updatedAtMs : nil)
 
         var daily: [String: CloudUsageDay] = [:]
         var total: Int64 = 0
@@ -79,10 +106,17 @@ public struct CloudSyncPlan: Sendable {
                 total = sum
                 if var item = daily[row.id] {
                     item.tokens += row.tokens
-                    if let a = item.cost, let b = row.cost {
-                        guard (a + b).isFinite else { throw CloudAccountError.malformedResponse }
-                        item.cost = a + b
+                    // 只累加当前设备上报的完整费用。出现缺价后，小计不能再变回合计。
+                    if let price = row.cost {
+                        let subtotal = (item.knownCost ?? 0) + price
+                        guard subtotal.isFinite else { throw CloudAccountError.malformedResponse }
+                        if item.cost != nil {
+                            item.cost = subtotal
+                        } else {
+                            item.partialCost = subtotal
+                        }
                     } else {
+                        item.partialCost = item.knownCost
                         item.cost = nil
                     }
                     daily[row.id] = item

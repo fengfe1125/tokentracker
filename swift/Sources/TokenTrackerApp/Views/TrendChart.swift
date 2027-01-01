@@ -18,9 +18,11 @@ struct TrendPoint: Identifiable, Equatable {
     let day: String
     var input: Double, output: Double
     var cacheRead: Double, cacheWrite: Double
-    var cost: Double
+    /// 已计价部分的费用。没有任何可用价格时为 nil，零元仍为有效样本。
+    var cost: Double?
     /// 云端仅给出当天总量，单独堆叠，不计入四种本机 Token 的任一种。
     var otherDeviceTokens: Double? = nil
+    /// 当天或当小时还有无法计价的用量，不能把小计标为总费用。
     var costIncomplete = false
     /// 「今天」24 小时固定槽中尚未到来的小时。非小时图恒为 false。
     var isFuture: Bool = false
@@ -30,6 +32,16 @@ struct TrendPoint: Identifiable, Equatable {
     var localTokens: Double { input + output + cacheRead + cacheWrite }
     var tokens: Double { localTokens + (otherDeviceTokens ?? 0) }
     var showsLocalBreakdown: Bool { otherDeviceTokens == nil || localTokens > 0 }
+
+    var costTitle: String {
+        costIncomplete && cost != nil ? L10n.text("已计价小计") : L10n.text("成本")
+    }
+
+    var costDescription: String {
+        guard let cost else { return L10n.text("未计价") }
+        let value = UIFormat.costPrecise(cost)
+        return costIncomplete ? costTitle + " " + value : value
+    }
 
     func value(_ kind: TokenKind) -> Double {
         switch kind {
@@ -49,14 +61,15 @@ struct TrendPoint: Identifiable, Equatable {
             return L10n.text("\(number) Token")
         }
         var details = [label, count(tokens)]
-        if costIncomplete {
-            details.append(L10n.text("未计价"))
-        } else if tokens == 0 && cost == 0 && otherDeviceTokens == nil {
-            details.append(L10n.text("无已记录用量"))
-        } else {
+        if let cost, tokens > 0 || cost > 0 || otherDeviceTokens != nil {
             let amount = cost.formatted(.number.grouping(.never).precision(.fractionLength(2...8)).locale(L10n.locale))
             let dollars = cost > 0 && cost < 1e-8 ? "<$0.00000001" : "$" + amount
-            details.append(L10n.text("成本") + " " + dollars)
+            details.append(costTitle + " " + dollars)
+        }
+        if costIncomplete {
+            details.append(L10n.text("未计价"))
+        } else if tokens == 0 && (cost ?? 0) == 0 && otherDeviceTokens == nil {
+            details.append(L10n.text("无已记录用量"))
         }
         if let remote = otherDeviceTokens {
             details.append(L10n.text("其他设备") + " " + count(remote))
@@ -88,7 +101,7 @@ enum TodayTrendBuilder {
             }
             return TrendPoint(
                 id: id, day: id,
-                input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0,
+                input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: nil,
                 isFuture: currentHour.map { hour > $0 } ?? false,
                 isCurrent: hour == currentHour
             )
@@ -115,7 +128,7 @@ enum TodayTrendBuilder {
     static func yesterdayDeltaPercent(todayTokens: Int64, yesterdaySameTimeTokens: Int64?) -> Int? {
         guard let yesterday = yesterdaySameTimeTokens, yesterday > 0 else { return nil }
         let delta = Double(todayTokens - yesterday) / Double(yesterday) * 100
-        return Int(delta.rounded())
+        return Int(exactly: delta.rounded())
     }
 
     /// 带正负号的百分比文本（如 "+23%"、"-18%"、"0%"）。
@@ -160,7 +173,7 @@ enum PeriodTrendBuilder {
             } else {
                 slots.append(TrendPoint(
                     id: id, day: id,
-                    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0
+                    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: nil
                 ))
             }
             guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
@@ -246,7 +259,7 @@ enum TrendScale {
     }
 }
 
-/// 缺价日期不画成零，前后两段折线也不跨过它。独立可计价的日子保留圆点。
+/// 有价格依据的桶连成小计线。不跨过完全缺价或没有记录的桶，单独的样本保留为点。
 struct TrendCostSeries {
     struct Sample: Identifiable {
         let id: String
@@ -256,17 +269,21 @@ struct TrendCostSeries {
     private(set) var lines = [Sample]()
     private(set) var dots = [Sample]()
     private(set) var maximum: Double = 0
+    var hasSamples: Bool { !lines.isEmpty || !dots.isEmpty }
+
+    static func legendTitle(for points: [TrendPoint]) -> String? {
+        guard points.contains(where: { $0.cost != nil }) else { return nil }
+        return points.contains(where: \.costIncomplete) ? L10n.text("已计价小计") : L10n.text("成本")
+    }
 
     init(points: [TrendPoint], fixedDay: Bool) {
-        for (group, run) in points.split(whereSeparator: \.costIncomplete).enumerated() {
-            let drawLine = fixedDay ? run.lazy.filter { $0.tokens > 0 }.prefix(2).count > 1 : run.count > 1
+        for (group, run) in points.split(whereSeparator: { $0.cost == nil }).enumerated() {
             for point in run {
-                maximum = max(maximum, point.cost)
-                let sample = Sample(id: point.id, cost: point.cost, group: group)
-                if drawLine { lines.append(sample) }
-                if fixedDay ? point.tokens > 0 : (points.count <= 31 || !drawLine) {
-                    dots.append(sample)
-                }
+                guard let cost = point.cost else { continue }
+                maximum = max(maximum, cost)
+                let sample = Sample(id: point.id, cost: cost, group: group)
+                if run.count > 1 { lines.append(sample) }
+                if fixedDay || points.count <= 31 || run.count == 1 { dots.append(sample) }
             }
         }
     }
@@ -337,7 +354,7 @@ struct TrendChart: View, Equatable {
             EmptyTrendPanel(title: L10n.text("暂无数据"), slots: points)
         } else if !fixedDay, let only = PeriodTrendBuilder.singleActivePoint(in: points),
                   only.otherDeviceTokens == nil {
-            SingleBucketTrendView(point: only, periodSlots: points, unpriced: only.costIncomplete, yi: yi)
+            SingleBucketTrendView(point: only, periodSlots: points, yi: yi)
         } else {
             chartBody(fixedDay: fixedDay)
                 .accessibilityRepresentation {
@@ -373,7 +390,7 @@ struct TrendChart: View, Equatable {
         let top = TrendScale.niceCeiling(elapsed.map(\.tokens).max() ?? 0)
         let costs = TrendCostSeries(points: elapsed, fixedDay: fixedDay)
         let costTop = TrendScale.niceCeiling(costs.maximum)
-        let hasCost = costs.maximum > 0
+        let hasCost = costs.hasSamples
         let axisValues = axisBuckets
         let visibleAxisSet = Set(axisValues)
         let domain = points.map(\.id)
@@ -410,8 +427,12 @@ struct TrendChart: View, Equatable {
         .chartXAxis {
             AxisMarks(values: axisValues) { value in
                 if let bucket = value.as(String.self), visibleAxisSet.contains(bucket) {
-                    AxisValueLabel {
-                        Text(label(bucket)).font(.caption2)
+                    // 密集日期的首尾只有半个槽的外侧空间，沿图内方向排版完整标签。
+                    let anchor: UnitPoint = points.count <= 8 ? .top
+                        : bucket == axisValues.first ? .topLeading
+                        : bucket == axisValues.last ? .topTrailing : .top
+                    AxisValueLabel(anchor: anchor) {
+                        Text(label(bucket)).font(.caption2).fixedSize()
                     }
                 }
             }
@@ -426,7 +447,7 @@ struct TrendChart: View, Equatable {
                 }
             }
             if hasCost {
-                AxisMarks(position: .trailing, values: TrendScale.ticks(top: top)) { value in
+                AxisMarks(position: .trailing, values: costs.maximum == 0 ? [0.0] : TrendScale.ticks(top: top)) { value in
                     AxisValueLabel {
                         if let v = value.as(Double.self) {
                             Text(TrendScale.costLabel(v / top * costTop))
@@ -622,8 +643,11 @@ private struct TrendChartHoverOverlay: View {
             if let remote = point.otherDeviceTokens {
                 tooltipRow(L10n.text("其他设备"), color: .teal, value: TrendScale.compactTokens(remote, yi: yi))
             }
-            tooltipRow(L10n.text("成本"), color: .costSeries,
-                       value: point.costIncomplete ? L10n.text("未计价") : UIFormat.costPrecise(point.cost))
+            if let cost = point.cost {
+                tooltipRow(point.costTitle, color: .costSeries, value: UIFormat.costPrecise(cost))
+            } else if point.costIncomplete {
+                tooltipRow(point.costTitle, color: .costSeries, value: L10n.text("未计价"))
+            }
         }
         .padding(9)
         .frame(width: cardWidth, alignment: .leading)

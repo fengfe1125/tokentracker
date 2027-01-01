@@ -77,6 +77,16 @@ final class CodexScannerPortTests: XCTestCase {
 
     // ---------------------------------------------------------- 用例 ----
 
+    func testNumericTimestampRejectsOverflowAndPreservesSecondsAndMilliseconds() {
+        let scanner = CodexScanner(logsDB: logsPath, sessionsDir: sessionsDir)
+        XCTAssertEqual(scanner.timestamp(1_700_000_000.125), 1_700_000_000_125)
+        XCTAssertEqual(scanner.timestamp(1_700_000_000_125.75), 1_700_000_000_125)
+        XCTAssertEqual(scanner.timestamp(Int64.max), 0)
+        XCTAssertEqual(scanner.timestamp(Int64.min), 0)
+        XCTAssertEqual(scanner.timestamp(Double.infinity), 0)
+        XCTAssertEqual(scanner.timestamp(Double.nan), 0)
+    }
+
     func testSQLiteNormalizesCachedInputBeforePricing() throws {
         try log(1, tokens: fixtureUsage(1_000_000, 0, 800_000))
         _ = try scan()

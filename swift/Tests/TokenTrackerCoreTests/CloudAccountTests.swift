@@ -391,6 +391,28 @@ final class CloudAccountTests: XCTestCase {
         XCTAssertNil(store.load())
     }
 
+    func testKnownCostIsLocalOnlyAndCannotBeInjectedByAnotherDevice() throws {
+        func decode(_ extra: String) throws -> CloudUsageDay {
+            let json = #"{"day":"2026-12-31","tool":"codex","tokens":42\#(extra)}"#
+            return try JSONDecoder().decode(CloudUsageDay.self, from: Data(json.utf8))
+        }
+        let unknown = try decode("")
+        XCTAssertNil(unknown.knownCost)
+        XCTAssertEqual(try decode(#","partialCost":5,"knownCost":8"#), unknown)
+        let free = try decode(#","cost":0,"partialCost":5"#)
+        XCTAssertEqual(free.knownCost, 0)
+        XCTAssertNil(free.partialCost)
+
+        var merged = unknown
+        merged.partialCost = 1.25
+        XCTAssertNotEqual(merged, unknown)
+        let data = try JSONEncoder().encode(merged)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(fields.keys), ["day", "tool", "tokens"])
+        XCTAssertEqual(try JSONDecoder().decode(CloudUsageDay.self, from: data), unknown)
+        XCTAssertEqual(try JSONDecoder().decode(CloudUsageDay.self, from: JSONEncoder().encode(free)), free)
+    }
+
     func testCloudUsageSnapshotAggregatesByDayAndToolWithoutMetadata() throws {
         let store = try UsageStore(path: ":memory:")
         let ts = fixtureTSMs
@@ -416,5 +438,6 @@ final class CloudAccountTests: XCTestCase {
         let unpriced = try store.cloudUsageSnapshot(sinceMs: ts, beforeMs: ts + 1)
         XCTAssertEqual(unpriced.first?.tokens, 34)
         XCTAssertNil(unpriced.first?.cost)
+        XCTAssertNil(unpriced.first?.knownCost)
     }
 }

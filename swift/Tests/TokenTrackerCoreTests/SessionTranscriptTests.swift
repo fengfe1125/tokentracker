@@ -69,6 +69,40 @@ final class SessionTranscriptTests: XCTestCase {
         XCTAssertEqual(kinds(t), [.user, .assistant])
     }
 
+    func testCodexPreviewChecksFirstSessionIdentityIncludingForksAndCompressedFiles() throws {
+        let tmp = try TempDir()
+        let records: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": "child"]],
+            ["type": "session_meta", "payload": ["id": "parent"]],
+            ["type": "response_item", "payload": ["type": "message", "role": "assistant", "content": "child reply"]]
+        ]
+        let plain = try writeJSONL(tmp, "rollout-parent.jsonl", records)
+        let compressed = plain + ".zst"
+        try Data().write(to: URL(fileURLWithPath: compressed))
+        for path in [plain, compressed] {
+            func load(_ id: String) -> SessionTranscript {
+                SessionTranscriptReader.load(tool: "codex", sessionID: id, filePath: path,
+                    zstdReader: { _ in records.enumerated().map { ($0.offset, $0.element) } })
+            }
+            let mismatch = load("parent")
+            XCTAssertEqual(mismatch.status, .missingSource)
+            XCTAssertTrue(mismatch.entries.isEmpty)
+            XCTAssertEqual(load("child").entries.map(\.text), ["child reply"])
+        }
+    }
+
+    func testOversizedTimestampsLeaveMessagesReadableWithUnknownTime() throws {
+        let tmp = try TempDir()
+        let timestamps: [NSNumber] = [NSNumber(value: Int64.max), 1_700_000_000.125, 1_700_000_000_125.75]
+        let path = try writeJSONL(tmp, "demo.jsonl", timestamps.map { timestamp in
+            ["type": "response_item", "timestamp": timestamp,
+             "payload": ["type": "message", "role": "assistant", "content": "reply"]]
+        })
+        let transcript = SessionTranscriptReader.load(tool: "codex", sessionID: "demo", filePath: path)
+        XCTAssertEqual(transcript.status, .ok)
+        XCTAssertEqual(transcript.entries.map(\.timestamp), [nil, 1_700_000_000_125, 1_700_000_000_125])
+    }
+
     func testCodexResponseItems() throws {
         let tmp = try TempDir()
         let path = try writeJSONL(tmp, "rollout.jsonl", [

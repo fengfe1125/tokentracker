@@ -5,6 +5,12 @@ import XCTest
 @testable import TokenTrackerCore
 
 final class SessionPresentationTests: XCTestCase {
+    func testSequoiaKeepsSwiftUITableRowTextRenderingPath() {
+        XCTAssertFalse(SessionTableRowHeight.shouldDisableAutomaticRowHeights(macOSMajorVersion: 15))
+        XCTAssertTrue(SessionTableRowHeight.shouldDisableAutomaticRowHeights(macOSMajorVersion: 14))
+        XCTAssertTrue(SessionTableRowHeight.shouldDisableAutomaticRowHeights(macOSMajorVersion: 26))
+    }
+
     private var previousLanguage = "en"
 
     override func setUp() {

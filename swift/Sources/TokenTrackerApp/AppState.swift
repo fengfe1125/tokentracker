@@ -1024,16 +1024,20 @@ final class AppState {
         }
         if modelRows != snapshot.models { modelRows = snapshot.models }
         let scope = UsageDisplayScope(range: range, tool: agentFilter, search: search, now: cachedScopeHour ?? Date())
-        if search == sessionSearch {
+        if search == activeSessionSearch {
             if sessionRows != snapshot.sessions { sessionRows = snapshot.sessions }
             if loadedSessionScope != scope { loadedSessionScope = scope }
         }
         if loadedOverviewScope != scope { loadedOverviewScope = scope }
     }
 
+    // 保留会话页的搜索词，概览中的主要会话仍按当前日期与 Agent 展示。
+    private var activeSessionSearch: String { selection == .sessions ? sessionSearch : "" }
+
     func refreshData(scopeOnly: Bool = false) {
+        sessionsGeneration += 1  // 上一页未完成的搜索结果不能覆盖这次查询。
         let range = range
-        let search = sessionSearch
+        let search = activeSessionSearch
         requestedSessionSearch = search
         let roots = scanRoots
         let toolFilter = agentFilter

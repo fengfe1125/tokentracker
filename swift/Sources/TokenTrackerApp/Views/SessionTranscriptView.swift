@@ -11,12 +11,26 @@ import SwiftUI
 import TokenTrackerCore
 import UniformTypeIdentifiers
 
+struct SessionTranscriptSource: Hashable, Sendable {
+    let tool: String
+    let sessionID: String
+    let filePath: String?
+
+    init(tool: String, sessionID: String, filePath: String, pathResolved: Bool) {
+        self.tool = tool
+        self.sessionID = sessionID
+        self.filePath = filePath.isEmpty && !pathResolved ? nil : filePath
+    }
+
+    func load() -> SessionTranscript? {
+        guard let filePath else { return nil }
+        return SessionTranscriptReader.load(tool: tool, sessionID: sessionID, filePath: filePath)
+    }
+}
+
 struct SessionTranscriptView: View {
     @ObservedObject private var language = LanguageManager.shared
-    let session: SessionRowModel
-    /// 源文件路径；`pathResolved` 为 false 时详情还在加载，路径可能尚未解析
-    let filePath: String
-    let pathResolved: Bool
+    let source: SessionTranscriptSource
     let metadata: TranscriptMarkdown.Metadata
 
     @AppStorage("tt.transcript.showTools") private var showTools = true
@@ -24,7 +38,6 @@ struct SessionTranscriptView: View {
     @AppStorage("tt.transcript.showSystem") private var showSystem = false
 
     @State private var transcript: SessionTranscript?
-    @State private var loadedKey = ""
     @State private var items: [TranscriptItem] = []
     @State private var search = ""
     @State private var expanded: Set<Int> = []
@@ -32,12 +45,11 @@ struct SessionTranscriptView: View {
     @State private var notice: L10n.Template = ""
     @State private var exportedURL: URL?
 
-    private var loadKey: String { "\(session.id)|\(filePath)|\(pathResolved)" }
     private var filter: TranscriptFilter {
         TranscriptFilter(includeTools: showTools, includeThinking: showThinking, includeSystem: showSystem)
     }
     private var itemsKey: String {
-        "\(loadedKey)|\(showTools)|\(showThinking)|\(showSystem)|\(search)"
+        "\(transcript != nil)|\(showTools)|\(showThinking)|\(showSystem)|\(search)"
     }
 
     var body: some View {
@@ -48,7 +60,7 @@ struct SessionTranscriptView: View {
             Divider()
             content
         }
-        .task(id: loadKey) { await load() }
+        .task { await load() }
         .task(id: itemsKey) { await rebuildItems() }
     }
 
@@ -56,25 +68,10 @@ struct SessionTranscriptView: View {
 
     private var toolbar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text(statsText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Menu {
-                    Button(L10n.text("导出 Markdown…")) { exportMarkdown() }
-                    Button(L10n.text("复制为 Markdown")) { copyMarkdown() }
-                } label: {
-                    Label(L10n.text("导出 Markdown"), systemImage: "square.and.arrow.up")
-                } primaryAction: {
-                    exportMarkdown()
-                }
-                .menuStyle(.button)
-                .fixedSize()
-                .disabled(transcript?.status != .ok || transcript?.entries.isEmpty != false)
-                .help(L10n.text("按当前显示选项导出为 Markdown（不受搜索影响）"))
-            }
+            Text(statsText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             HStack(spacing: 6) {
                 FilterChip(selected: showTools, action: { showTools.toggle() }) {
                     Image(systemName: "wrench.and.screwdriver")
@@ -91,6 +88,7 @@ struct SessionTranscriptView: View {
                 Spacer(minLength: 8)
                 PageSearchField(text: $search, prompt: L10n.text("搜索对话"))
                     .frame(maxWidth: 200)
+                exportActions
             }
             if !notice.key.isEmpty {
                 HStack(spacing: 8) {
@@ -109,6 +107,41 @@ struct SessionTranscriptView: View {
         }
     }
 
+    /// 主按钮沿用一键导出，箭头单独打开原生菜单，键盘操作由菜单处理。
+    private var exportActions: some View {
+        HStack(spacing: 0) {
+            Button(action: exportMarkdown) {
+                Label(L10n.text("导出"), systemImage: "square.and.arrow.up")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .frame(height: PageControl.height)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(ToolbarChipStyle())
+            .accessibilityLabel(L10n.text("导出 Markdown"))
+            .help(L10n.text("按当前显示选项导出为 Markdown（不受搜索影响）"))
+
+            Menu {
+                Button(L10n.text("导出 Markdown…"), action: exportMarkdown)
+                Button(L10n.text("复制为 Markdown"), action: copyMarkdown)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: PageControl.height)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(ToolbarChipStyle())
+            .menuIndicator(.hidden)
+            .accessibilityLabel(L10n.text("更多导出选项"))
+            .help(L10n.text("更多导出选项"))
+        }
+        .fixedSize()
+        .disabled(transcript?.status != .ok || transcript?.entries.isEmpty != false)
+    }
+
     private var statsText: String {
         guard let transcript, transcript.status == .ok else { return L10n.text("对话记录") }
         var text = L10n.text("\(transcript.count(.user)) 条提问 · \(transcript.count(.assistant)) 条回复 · \(transcript.count(.toolCall)) 次工具调用")
@@ -122,7 +155,7 @@ struct SessionTranscriptView: View {
     private var content: some View {
         if let transcript, transcript.status != .ok {
             unavailable(transcript.status)
-        } else if let transcript, loadedKey == loadKey {
+        } else if let transcript {
             if items.isEmpty {
                 emptyState(transcript)
             } else {
@@ -149,7 +182,7 @@ struct SessionTranscriptView: View {
                             .foregroundStyle(.orange)
                     }
                     ForEach(items) { item in
-                        TranscriptItemRow(item: item, tool: session.tool,
+                        TranscriptItemRow(item: item, tool: source.tool,
                                           expanded: binding(for: item.id, in: $expanded),
                                           fullText: binding(for: item.id, in: $fullText))
                             .id(item.id)
@@ -201,7 +234,7 @@ struct SessionTranscriptView: View {
                         L10n.text("原日志可能已被删除或移动；已统计的用量不受影响"))
             case .unreadable:
                 return (L10n.text("无法读取原始记录"), "exclamationmark.triangle",
-                        session.tool == "dsh"
+                        source.tool == "dsh"
                             ? L10n.text("DSH 记录需要系统 zstd（brew install zstd）")
                             : L10n.text("文件可能没有读取权限或正被占用，稍后再试"))
             case .unsupported, .ok:
@@ -221,22 +254,10 @@ struct SessionTranscriptView: View {
     // MARK: - 读取
 
     private func load() async {
-        // 详情还没解析出路径时先等着（task 会在路径到达后重跑）
-        guard pathResolved || !filePath.isEmpty else { return }
-        let key = loadKey
-        if loadedKey == key, transcript != nil { return }
-        transcript = nil
-        expanded = []
-        fullText = []
-        notice = ""
-        exportedURL = nil
-        let tool = session.tool, sid = session.sessionID, path = filePath
-        let loaded = await Task.detached(priority: .userInitiated) {
-            SessionTranscriptReader.load(tool: tool, sessionID: sid, filePath: path)
-        }.value
-        guard !Task.isCancelled, key == loadKey else { return }
+        guard transcript == nil, source.filePath != nil else { return }
+        let loaded = await Task.detached(priority: .userInitiated) { [source] in source.load() }.value
+        guard !Task.isCancelled else { return }
         transcript = loaded
-        loadedKey = key
     }
 
     private func rebuildItems() async {
@@ -295,8 +316,8 @@ struct SessionTranscriptView: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = TranscriptMarkdown.suggestedFileName(title: session.title,
-                                                                          sessionID: session.sessionID)
+        panel.nameFieldStringValue = TranscriptMarkdown.suggestedFileName(title: metadata.title,
+                                                                          sessionID: source.sessionID)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try markdown.write(to: url, atomically: true, encoding: .utf8)

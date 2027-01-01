@@ -16,7 +16,6 @@ struct SingleBucketTrendView: View {
 
     let point: TrendPoint
     let periodSlots: [TrendPoint]
-    var unpriced: Bool = false
     let yi: Bool
 
     @State private var hoveredSlotID: String?
@@ -27,17 +26,15 @@ struct SingleBucketTrendView: View {
         return periodSlots.first { $0.id == hoveredSlotID }
     }
 
-    private var totalTokens: Int64 {
-        Int64(point.tokens)
-    }
+    private var totalTokens: Double { point.tokens }
 
-    private var inputSideTokens: Int64 {
-        Int64(point.input + point.cacheRead + point.cacheWrite)
+    private var inputSideTokens: Double {
+        point.input + point.cacheRead + point.cacheWrite
     }
 
     private var cacheHitRate: Double? {
         guard inputSideTokens > 0 else { return nil }
-        return point.cacheRead / Double(inputSideTokens) * 100
+        return point.cacheRead / inputSideTokens * 100
     }
 
     var body: some View {
@@ -89,11 +86,11 @@ struct SingleBucketTrendView: View {
                 Text(PeriodTrendBuilder.shortDateLabel(hovered.id))
                     .font(.caption.monospacedDigit().weight(.semibold))
                 if hovered.tokens > 0 {
-                    Text(UIFormat.compact(Int64(hovered.tokens), yi: yi))
+                    Text(TrendScale.compactTokens(hovered.tokens, yi: yi))
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(Color.brand)
-                    if hovered.cost > 0 {
-                        Text(UIFormat.costPrecise(hovered.cost))
+                    if hovered.cost != nil || hovered.costIncomplete {
+                        Text(hovered.costDescription)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -127,7 +124,7 @@ struct SingleBucketTrendView: View {
     private var heroMetric: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(UIFormat.compact(totalTokens, yi: yi))
+                Text(TrendScale.compactTokens(totalTokens, yi: yi))
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -140,17 +137,17 @@ struct SingleBucketTrendView: View {
             .help(totalTokens.formatted(.number))
 
             HStack(spacing: 10) {
-                if unpriced {
+                if point.cost == nil {
                     Text(L10n.text("未计价"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                } else if point.cost > 0 {
+                } else {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(Color.costSeries)
                             .frame(width: 6, height: 6)
-                        Text(UIFormat.costPrecise(point.cost))
+                        Text(point.costDescription)
                             .font(.caption.monospacedDigit().weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
@@ -232,7 +229,7 @@ struct SingleBucketTrendView: View {
 
     private var efficiencyStrip: some View {
         let hitFraction = (cacheHitRate ?? 0) / 100
-        let outputTokens = Int64(point.output)
+        let outputTokens = point.output
         let outputFraction = point.tokens > 0 ? point.output / point.tokens : 0
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
@@ -241,7 +238,7 @@ struct SingleBucketTrendView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
-                    Text(UIFormat.compact(inputSideTokens, yi: yi))
+                    Text(TrendScale.compactTokens(inputSideTokens, yi: yi))
                         .font(.caption2.monospacedDigit().weight(.medium))
                 }
                 .lineLimit(1)
@@ -259,12 +256,12 @@ struct SingleBucketTrendView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
-                    Text(UIFormat.compact(outputTokens, yi: yi))
+                    Text(TrendScale.compactTokens(outputTokens, yi: yi))
                         .font(.caption2.monospacedDigit().weight(.medium))
                 }
                 .lineLimit(1)
                 MeterBar(fraction: outputFraction, tint: TokenKind.output.color, height: 4)
-                Text(UIFormat.share(outputTokens, of: totalTokens))
+                Text(UIFormat.share(fraction: outputFraction))
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -297,7 +294,7 @@ struct SingleBucketTrendView: View {
 
             VStack(spacing: 7) {
                 ForEach(TokenKind.allCases) { kind in
-                    let val = Int64(point.value(kind))
+                    let val = point.value(kind)
                     HStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(kind.color)
@@ -307,10 +304,10 @@ struct SingleBucketTrendView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 6)
-                        Text(UIFormat.compact(val, yi: yi))
+                        Text(TrendScale.compactTokens(val, yi: yi))
                             .font(.caption.monospacedDigit().weight(.medium))
                             .lineLimit(1)
-                        Text(UIFormat.share(val, of: totalTokens))
+                        Text(UIFormat.share(fraction: totalTokens > 0 ? val / totalTokens : 0))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .frame(minWidth: 38, alignment: .trailing)

@@ -20,7 +20,12 @@ enum UIFormat {
     /// 占比：小于 0.1% 的非零值显示为 "<0.1%"，避免看成 0。
     static func share(_ part: Int64, of total: Int64) -> String {
         guard total > 0, part > 0 else { return "0%" }
-        let pct = Double(part) / Double(total) * 100
+        return share(fraction: Double(part) / Double(total))
+    }
+
+    static func share(fraction: Double) -> String {
+        guard fraction.isFinite, fraction > 0 else { return "0%" }
+        let pct = fraction * 100
         return pct < 0.1 ? "<0.1%" : String(format: "%.1f%%", pct)
     }
 

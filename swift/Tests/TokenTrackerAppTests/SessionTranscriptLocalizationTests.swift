@@ -5,7 +5,7 @@ import XCTest
 /// 会话「对话」预览与 Markdown 导出的英文适配：界面文案与导出抬头不能残留中文。
 final class SessionTranscriptLocalizationTests: XCTestCase {
     private let keys: [String] = [
-        "对话", "查看对话", "导出 Markdown…", "复制为 Markdown", "导出 Markdown",
+        "对话", "查看对话", "导出", "更多导出选项", "导出 Markdown…", "复制为 Markdown", "导出 Markdown",
         "按当前显示选项导出为 Markdown（不受搜索影响）", "工具调用", "思考", "系统注入", "搜索对话",
         "对话记录", "{0} 条提问 · {1} 条回复 · {2} 次工具调用", "匹配 {0} 条", "正在读取本机对话记录…",
         "对话过长，只显示最近的部分（省略了最早的 {0} 条记录）", "回到开头", "跳到末尾",

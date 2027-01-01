@@ -422,25 +422,19 @@ struct ProjectsView: View {
 
     private var trendCard: some View {
         let points: [TrendPoint] = model.daily.map { row in
-            let pricedCost = (row.totals.records > 0 && row.totals.unpriced == row.totals.records) ? 0 : row.totals.cost
-            return TrendPoint(
+            TrendPoint(
                 id: row.id,
                 day: row.id,
                 input: Double(row.totals.input),
                 output: Double(row.totals.output),
                 cacheRead: Double(row.totals.cacheRead),
                 cacheWrite: Double(row.totals.cacheWrite),
-                cost: pricedCost
+                cost: row.totals.records > row.totals.unpriced ? row.totals.cost : nil,
+                costIncomplete: row.totals.unpriced > 0
             )
         }
         let hasData = PeriodTrendBuilder.hasActiveData(in: points)
         let singleActive = PeriodTrendBuilder.singleActivePoint(in: points)
-        let singleUnpriced: Bool = {
-            guard let id = singleActive?.id,
-                  let row = model.daily.first(where: { $0.id == id }) else { return false }
-            return row.totals.records > 0 && row.totals.unpriced == row.totals.records
-        }()
-        let hasCost = points.contains { $0.cost > 0 }
         return VStack(alignment: .leading, spacing: 12) {
             CardHeader(title: L10n.text("项目趋势")) {
                 HStack(spacing: 12) {
@@ -451,10 +445,10 @@ struct ProjectsView: View {
                                 Text(kind.title).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
-                        if hasCost {
+                        if let title = TrendCostSeries.legendTitle(for: points) {
                             HStack(spacing: 4) {
                                 Capsule().fill(Color.costSeries).frame(width: 10, height: 2)
-                                Text(L10n.text("成本")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                     }
@@ -471,7 +465,6 @@ struct ProjectsView: View {
                 SingleBucketTrendView(
                     point: only,
                     periodSlots: points,
-                    unpriced: singleUnpriced,
                     yi: yi
                 )
             } else {

@@ -91,7 +91,7 @@ final class RemoteUsagePresentationTests: XCTestCase {
             XCTAssertEqual(slots.count, 24)
             XCTAssertTrue(slots.allSatisfy { $0.otherDeviceTokens == nil })
             XCTAssertEqual(slots.reduce(0) { $0 + $1.tokens }, 17)
-            XCTAssertEqual(slots.reduce(0) { $0 + $1.cost }, 0.5)
+            XCTAssertEqual(slots.compactMap(\.cost).reduce(0, +), 0.5)
             XCTAssertEqual(cloud.combinedCost(local: hourly.stats), 1.5)
         }
     }
@@ -162,6 +162,8 @@ final class RemoteUsagePresentationTests: XCTestCase {
             let point = try XCTUnwrap(cloud.trendPoints(local: [localDay]).first)
             XCTAssertEqual(point.otherDeviceTokens, 29)
             XCTAssertEqual(point.tokens, 46)
+            XCTAssertEqual(point.cost, 2.5, "Each device contributes its known price once")
+            XCTAssertTrue(point.costIncomplete)
             let list = SessionListContent(sessions: [], cloud: cloud.rows, removedIDs: [], removed: false, order: [])
             XCTAssertEqual(list.cloudCount, 2)
             XCTAssertEqual(list.rows.map(\.id), ["cloud:2027-01-01|claude", "cloud:2027-01-01|codex"])
@@ -209,24 +211,81 @@ final class RemoteUsagePresentationTests: XCTestCase {
         }
     }
 
-    func testUnknownCostsBreakTheLineAndCannotBePresentedAsTotals() throws {
+    func testSyncedTrendRetainsKnownCostsWhenOneToolIsUnpriced() {
         let cloud = presentation([
-            remote("2026-12-27"), remote("2026-12-28"), remote("2026-12-29", cost: nil),
-            remote("2026-12-30"), remote("2026-12-31"), remote("2027-01-01")
+            remote("2026-12-29", cost: 2),
+            remote("2026-12-30", cost: 4), remote("2026-12-30", "claude", cost: nil),
+            remote("2026-12-31", cost: 0), remote("2026-12-31", "claude", cost: nil),
+            remote("2027-01-01", cost: 1)
         ])
-        let entries = [local("2026-12-29"), local("2026-12-31", unpriced: true)]
+        let points = cloud.trendPoints(local: [])
+        let series = TrendCostSeries(points: points, fixedDay: false)
+        XCTAssertEqual(series.lines.map(\.cost), [2, 4, 0, 1])
+        XCTAssertEqual(TrendCostSeries.legendTitle(for: points), L10n.text("已计价小计"))
+        XCTAssertEqual(series.maximum, 4)
+        XCTAssertEqual(Set(series.lines.map(\.group)).count, 1)
+        XCTAssertNil(cloud.combinedCost(local: .init()))
+    }
+
+    func testOnlyEntirelyUnknownCostsBreakThePricedSubtotalLine() throws {
+        let cloud = presentation([
+            remote("2026-12-26"), remote("2026-12-27", cost: nil),
+            remote("2026-12-28", cost: nil), remote("2026-12-29", cost: nil),
+            remote("2026-12-30"), remote("2026-12-31"), remote("2027-01-01", cost: nil)
+        ])
+        let entries = [local("2026-12-27"), local("2026-12-31", unpriced: true)]
         XCTAssertNil(cloud.combinedCost(local: entries[0].stats))
         let known = presentation([remote("2026-12-29", cost: 0)])
         XCTAssertNil(known.combinedCost(local: entries[1].stats))
         XCTAssertEqual(known.combinedCost(local: UsageStore.ToolStats()), 0)
         let points = cloud.trendPoints(local: entries)
-        XCTAssertEqual(points.filter(\.costIncomplete).map(\.id), ["2026-12-29", "2026-12-31"])
         let costs = TrendCostSeries(points: points, fixedDay: false)
-        XCTAssertEqual(costs.lines.map(\.id), ["2026-12-27", "2026-12-28"])
-        XCTAssertEqual(costs.dots.map(\.id), ["2026-12-27", "2026-12-28", "2026-12-30", "2027-01-01"])
-        XCTAssertEqual(costs.maximum, 1)
-        XCTAssertEqual(costs.dots.map(\.group), [0, 0, 1, 2])
-        XCTAssertEqual(try XCTUnwrap(points.first { $0.id == "2026-12-29" }).tokens, 27)
+        XCTAssertEqual(costs.lines.map(\.id), ["2026-12-26", "2026-12-27", "2026-12-30", "2026-12-31"])
+        XCTAssertEqual(costs.lines.map(\.cost), [1, 0.5, 1, 1.5])
+        XCTAssertEqual(costs.dots.map(\.group), [0, 0, 1, 1])
+        XCTAssertEqual(costs.maximum, 1.5)
+        XCTAssertEqual(try XCTUnwrap(points.first { $0.id == "2026-12-27" }).tokens, 27)
+        XCTAssertEqual(points.filter(\.costIncomplete).count, 5)
+        XCTAssertEqual(points.count, 7)
+    }
+
+    func testDenseSyncedHistoryConnectsOnlyKnownSubtotalsAndKeepsIslands() {
+        let rows = (0..<166).flatMap { i -> [CloudUsageDay] in
+            let date = calendar.date(byAdding: .day, value: i - 165, to: now)!
+            let day = String(CachedFormatters.shared.sessionDateTime(date: date, timeZone: calendar.timeZone).prefix(10))
+            return [remote(day, cost: i == 80 || i == 82 ? nil : Double(i)),
+                    remote(day, "claude", cost: i.isMultiple(of: 2) ? nil : 0.5)]
+        }
+        let points = presentation(rows).trendPoints(local: [])
+        let series = TrendCostSeries(points: points, fixedDay: false)
+        XCTAssertEqual(series.lines.count, 163)
+        XCTAssertEqual(series.lines.first?.cost, 0)
+        XCTAssertEqual(series.dots.map(\.cost), [81.5])
+        XCTAssertEqual(series.maximum, 165.5)
+        XCTAssertEqual(Set(series.lines.map(\.group)).count, 2)
+    }
+
+    func testUnknownLocalPriceIsNotAZeroAndGenuineZeroIsStillVisible() throws {
+        var missing = local("2026-12-30")
+        missing.stats.unpriced = missing.stats.events
+        missing.stats.cost = 0
+        var partialZero = local("2026-12-31", unpriced: true)
+        partialZero.stats.cost = 0
+        let cloud = presentation([remote("2027-01-01", cost: nil)])
+        let points = cloud.trendPoints(local: [missing, partialZero])
+        let costs = TrendCostSeries(points: points, fixedDay: false)
+        XCTAssertTrue(costs.lines.isEmpty)
+        XCTAssertEqual(costs.dots.map(\.cost), [0])
+        XCTAssertEqual(costs.dots.first?.id, partialZero.day)
+        XCTAssertTrue(costs.hasSamples)
+        XCTAssertTrue(points.allSatisfy(\.costIncomplete))
+        XCTAssertNil(TrendCostSeries.legendTitle(for: [points[0], points[2]]))
+        XCTAssertNil(presentation([]).combinedCost(local: partialZero.stats))
+        XCTAssertEqual(TrendCostSeries.legendTitle(for: presentation([remote("2027-01-01", cost: 0)]).trendPoints(local: [])),
+                       L10n.text("成本"))
+        XCTAssertFalse(points[0].accessibilitySummary(isHourly: false).contains("$"))
+        XCTAssertTrue(points[1].accessibilitySummary(isHourly: false).contains("$0.00"))
+        XCTAssertFalse(points[2].accessibilitySummary(isHourly: false).contains("$"))
     }
 
     func testAccessibilityUsesOriginalBucketAmountsInsteadOfScaledChartValues() {
@@ -242,8 +301,8 @@ final class RemoteUsagePresentationTests: XCTestCase {
                        "2026-12-26 · 93,400 tokens · Cost $1.60 · Other devices 46,700 tokens · 50.0% share")
         point.costIncomplete = true
         let unpriced = point.accessibilitySummary(isHourly: false)
-        XCTAssertTrue(unpriced.contains("Unpriced"))
-        XCTAssertFalse(unpriced.contains("$"))
+        XCTAssertTrue(unpriced.localizedCaseInsensitiveContains("unpriced"))
+        XCTAssertTrue(unpriced.contains("Priced subtotal $1.60"))
         point.costIncomplete = false
         point.cost = 1000.50
         point.otherDeviceTokens = 1

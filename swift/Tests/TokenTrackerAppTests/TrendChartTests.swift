@@ -79,6 +79,7 @@ final class TrendChartTests: XCTestCase {
         XCTAssertTrue(slots[0].isCurrent)
         XCTAssertFalse(slots[0].isFuture)
         XCTAssertTrue(slots[1].isFuture)
+        XCTAssertNil(slots[1].cost)
         XCTAssertFalse(slots[1].isCurrent)
         XCTAssertEqual(slots[23].id, "23:00")
         XCTAssertTrue(slots[23].isFuture)
@@ -108,6 +109,7 @@ final class TrendChartTests: XCTestCase {
     }
 
     func testYesterdayDeltaPercentAvoidsFabricatingWhenBaselineMissing() {
+        XCTAssertNil(TodayTrendBuilder.yesterdayDeltaPercent(todayTokens: .max, yesterdaySameTimeTokens: 1))
         XCTAssertNil(TodayTrendBuilder.yesterdayDeltaPercent(todayTokens: 500, yesterdaySameTimeTokens: nil))
         XCTAssertNil(TodayTrendBuilder.yesterdayDeltaPercent(todayTokens: 500, yesterdaySameTimeTokens: 0))
         XCTAssertEqual(TodayTrendBuilder.yesterdayDeltaPercent(todayTokens: 123, yesterdaySameTimeTokens: 100), 23)
@@ -321,7 +323,7 @@ final class TrendChartTests: XCTestCase {
         for width in [CGFloat(640), CGFloat(360)] {
             for slots in [[single], slots7, slots30] {
                 let host = NSHostingView(rootView: SingleBucketTrendView(
-                    point: single, periodSlots: slots, unpriced: false, yi: true
+                    point: single, periodSlots: slots, yi: true
                 ).frame(width: width))
                 let size = host.fittingSize
                 XCTAssertTrue(size.width.isFinite)

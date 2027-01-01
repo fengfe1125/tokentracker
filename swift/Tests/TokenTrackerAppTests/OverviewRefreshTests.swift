@@ -548,4 +548,33 @@ final class OverviewRefreshTests: XCTestCase {
         XCTAssertEqual(todayRow.filePath, jsonl.path)
         XCTAssertTrue(todayRow.fileExists)
     }
+
+    func testSessionSearchIsRetainedWithoutFilteringOverviewHighlights() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = previewState(in: directory)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        try state.readStore.putEvent(tool: "codex", srcKey: "a", sessionID: "s-local", ts: now, input: 10)
+        let day = UIFormat.todayString
+        let remote = CloudUsageDay(day: day, tool: "codex", tokens: 12, cost: nil)
+        state.cloud.showUsage([remote])
+        state.sessionSearch = L10n.text("云端摘要")
+        for page in [NavSelection.sessions, .overview, .sessions] {
+            state.selection = page
+            let updated = expectUpdate(state, "Loaded \(page)")
+            state.refreshVisibleData(scopeOnly: true)
+            await fulfillment(of: [updated], timeout: 5)
+            XCTAssertEqual(state.sessionSearch, L10n.text("云端摘要"))
+            XCTAssertEqual(state.statTotal.tokens, 10)
+            if page == .overview {
+                XCTAssertEqual(state.sessionRows.map(\.sessionID), ["s-local"])
+                XCTAssertEqual(state.overviewScope.search, "")
+            } else {
+                XCTAssertTrue(state.sessionRows.isEmpty)
+                XCTAssertEqual(state.sessionScope.search, state.sessionSearch)
+                XCTAssertEqual(state.sessionListContent.rows.map(\.id), ["cloud:\(day)|codex"])
+                state.refreshSessions()
+            }
+        }
+    }
 }

@@ -253,6 +253,35 @@ final class SessionSourceResolverTests: XCTestCase {
         XCTAssertEqual(byID["antigravity|ag-conv-1"]?.workspaceExists, true)
     }
 
+    func testCodexLookupMatchesWholeIDInCursorAndArchive() throws {
+        let tmp = try TempDir()
+        var roots = ScanRoots(environment: [:], home: tmp.url.path)
+        roots.codexSessions = tmp.path("sessions")
+        roots.codexArchivedSessions = tmp.path("archived_sessions")
+        try FileManager.default.createDirectory(atPath: roots.codexArchivedSessions, withIntermediateDirectories: true)
+        var cursor = SessionSourceResolver.CursorIndex()
+        let hints = SessionSourceResolver.SessionHints(tool: "codex", sessionID: "demo-1")
+        func resolve(walk: Bool) -> String {
+            SessionSourceResolver.resolveFilePath(hints: hints, cursor: cursor, roots: roots, allowDiskWalk: walk)
+        }
+        func archive(_ name: String) throws -> String {
+            let path = tmp.path("archived_sessions", name)
+            try Data().write(to: URL(fileURLWithPath: path))
+            return path
+        }
+        cursor.codexPaths = try ["rollout-demo-10.jsonl", "rollout-other-demo-1.jsonl.zst",
+                                 "demo-1.jsonl.bak", "rollout-2026-12-12T04-42-04-demo-11.jsonl.zstd"].map(archive)
+        XCTAssertEqual(resolve(walk: false), "")
+        XCTAssertEqual(resolve(walk: true), "")
+
+        let archived = try archive("rollout-2026-12-12T04-42-04-demo-1.jsonl.zstd")
+        XCTAssertEqual(resolve(walk: true), archived)
+        for path in [archived, try archive("rollout-demo-1.jsonl.zst"), try archive("demo-1.jsonl")] {
+            cursor.codexPaths = [path]
+            XCTAssertEqual(resolve(walk: false), path)
+        }
+    }
+
     func testCodexCompressedAndArchivedSourceAndWorkspaceResolution() throws {
         let tmp = try TempDir()
         let store = try tmp.store()

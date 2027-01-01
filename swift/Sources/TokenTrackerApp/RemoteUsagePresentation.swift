@@ -66,7 +66,6 @@ struct RemoteUsagePresentation {
 
     /// 任意源中有未计价事件时，已知小计不能代表全部设备的费用。
     func combinedCost(local: UsageStore.ToolStats) -> Double? {
-        if rows.isEmpty { return local.events > 0 && local.unpriced == local.events ? nil : local.cost }
         guard local.unpriced == 0 else { return nil }
         var amount = local.cost
         for row in rows {
@@ -84,7 +83,9 @@ struct RemoteUsagePresentation {
             point.output += Double(row.stats.output)
             point.cacheRead += Double(row.stats.cacheRead)
             point.cacheWrite += Double(row.stats.cacheWrite)
-            point.cost += row.stats.cost
+            if row.stats.events > row.stats.unpriced {
+                point.cost = (point.cost ?? 0) + row.stats.cost
+            }
             if row.stats.unpriced > 0 { point.costIncomplete = true }
             buckets[row.day] = point
         }
@@ -93,7 +94,8 @@ struct RemoteUsagePresentation {
             for row in rows {
                 var point = buckets[row.day] ?? TrendPoint(empty: row.day)
                 point.otherDeviceTokens = (point.otherDeviceTokens ?? 0) + Double(row.tokens)
-                if let price = row.cost { point.cost += price } else { point.costIncomplete = true }
+                if let price = row.knownCost { point.cost = (point.cost ?? 0) + price }
+                if row.cost == nil { point.costIncomplete = true }
                 buckets[row.day] = point
             }
         }
@@ -115,7 +117,7 @@ struct RemoteUsagePresentation {
 
 private extension TrendPoint {
     init(empty day: String) {
-        self.init(id: day, day: day, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0)
+        self.init(id: day, day: day, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: nil)
     }
 }
 

@@ -113,6 +113,7 @@ final class LiveCloudWorkerTests: XCTestCase {
         secondDevice.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         secondDevice.settings.terminalApp = "iterm"
         secondDevice.usage[0] = CloudUsageDay(day: day, tool: "claude", tokens: 333, cost: 1.25)
+        secondDevice.usage.append(CloudUsageDay(day: day, tool: "codex", tokens: 12, cost: 0.75))
         try client.push(secondDevice, session: second, ifMatch: priorVersion)
         // Device one still has the previous version. It cannot undo device two's update.
         var stale = snapshot
@@ -125,6 +126,15 @@ final class LiveCloudWorkerTests: XCTestCase {
         XCTAssertEqual(synced.count, 2)
         XCTAssertEqual(synced.first { $0.deviceID == secondDevice.deviceID }?.snapshot, secondDevice)
         XCTAssertEqual(synced.first { $0.deviceID == snapshot.deviceID }?.snapshot, snapshot)
+        // A third Mac can plot the priced part without treating it as the full cost or uploading it.
+        let observer = CloudSyncSnapshot(deviceID: UUID().uuidString, updatedAtMs: timestamp,
+                                         settings: .init(), usage: [])
+        let view = try CloudSyncPlan(local: observer, records: synced, newLogin: true, range: day...day)
+        let codex = try XCTUnwrap(view.otherDevices.first { $0.tool == "codex" })
+        XCTAssertEqual(codex.tokens, 142)
+        XCTAssertNil(codex.cost)
+        XCTAssertEqual(codex.knownCost, 0.75)
+        XCTAssertEqual(view.upload?.usage, [])
         let retry = try CloudSyncPlan(local: stale, records: synced, newLogin: false, range: day...day)
         let merged = try XCTUnwrap(retry.upload)
         XCTAssertEqual(merged.settings.language, "en")

@@ -115,7 +115,8 @@ public struct CodexScanner: ScannerAdapter {
     func timestamp(_ value: Any?) -> Int64 {
         if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
             let d = n.doubleValue
-            return Int64(d < 1e12 ? d * 1000 : d)
+            let milliseconds = d < 1e12 ? d * 1000 : d
+            return Int64(exactly: milliseconds.rounded(.towardZero)) ?? 0
         }
         if let s = value as? String { return parseISODateMs(s) ?? 0 }
         return 0

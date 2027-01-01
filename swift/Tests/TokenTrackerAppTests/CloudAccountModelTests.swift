@@ -177,7 +177,9 @@ final class CloudAccountModelTests: XCTestCase {
         XCTAssertTrue(persisted.refreshToken != account.refreshToken)
         XCTAssertTrue(model.session == persisted)
         XCTAssertEqual(persisted.pendingInitialSync, true)
-        XCTAssertNil(persisted.pendingPreferences, "An empty account has no downloaded settings to use as a baseline")
+        let body = try XCTUnwrap(worker.requests.last?.httpBody)
+        let attempted = try JSONDecoder().decode(CloudSyncRemoteRecord.self, from: body)
+        XCTAssertEqual(persisted.pendingPreferences?.initialUploadAtMs, attempted.snapshot.updatedAtMs)
         XCTAssertTrue(worker.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer " + persisted.accessToken)
         // A fresh model must not treat the previous account's local setting as a new edit.
         settings.terminalApp = "terminal"
@@ -317,6 +319,45 @@ final class CloudAccountModelTests: XCTestCase {
         XCTAssertEqual(usage.map(\.tokens), [55])
     }
 
+    func testConflictReplacesPartialCostsAndUploadsOnlyTheLocalLedger() async throws {
+        let store = try makeStore(account: session)
+        let db = URL(fileURLWithPath: store.path).deletingLastPathComponent().appendingPathComponent("usage.db")
+        let ledger = try UsageStore(path: db.path)
+        try ledger.putEvent(tool: "codex", srcKey: "local", ts: Int64(sourceDate.timeIntervalSince1970 * 1000),
+                            input: 15, cost: 0.25)
+        let local = try XCTUnwrap(ledger.cloudUsageSnapshot().first)
+        func remote(_ device: String, _ revision: Int, tokens: Int64, cost: Double?) -> CloudSyncRemoteRecord {
+            var value = record(device, revision)
+            value.snapshot.usage = [CloudUsageDay(day: local.day, tool: local.tool, tokens: tokens, cost: cost)]
+            return value
+        }
+        let unpriced = remote("remote-unpriced", 1, tokens: 7, cost: nil)
+        let first = remote("remote-priced", 2, tokens: 90, cost: 1)
+        let latest = remote("remote-priced", 3, tokens: 20, cost: 2)
+        let worker = AccountWorkerStub([
+            try Reply(records: [first, unpriced]), .conflict,
+            try Reply(records: [unpriced, latest]), .ok,
+        ])
+        let model = makeModel(worker, store: store)
+        model.sync()
+        try await until { !model.phase.busy }
+
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(worker.routes, ["GET /v1/sync", "PUT /v1/sync", "GET /v1/sync", "PUT /v1/sync"])
+        XCTAssertEqual(usage.map(\.id), [local.id])
+        let merged = try XCTUnwrap(usage.first)
+        XCTAssertEqual(merged.tokens, 27)
+        XCTAssertNil(merged.cost)
+        XCTAssertEqual(merged.knownCost, 2)
+        for request in worker.requests where request.httpMethod == "PUT" {
+            let body = try XCTUnwrap(request.httpBody)
+            let sent = try JSONDecoder().decode(CloudSyncRemoteRecord.self, from: body)
+            XCTAssertEqual(sent.snapshot.usage, [local])
+            XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("partialCost"))
+        }
+        XCTAssertEqual(try ledger.cloudUsageSnapshot(), [local])
+    }
+
     func testRepeatedConflictsStopAfterTwoRetriesWithoutClearingSession() async throws {
         let store = try makeStore(account: session)
         let worker = AccountWorkerStub(Array(repeating: [Reply(200, "[]"), .conflict], count: 3).flatMap { $0 })
@@ -335,6 +376,66 @@ final class CloudAccountModelTests: XCTestCase {
 
     func testRestartAfterFailedUploadPublishesOnlyAnActualLocalEdit() async throws {
         try await checkFailedUploadRecovery(editLocalTerminal: true)
+    }
+
+    func testRestartDuringPreferenceWriteKeepsEditsAndFollowsNewerCloudValues() async throws {
+        let previous = record(deviceID, 1)
+        let initial = record("remote-device", 2, settings: .init(terminalApp: "iterm"))
+        let latest = record("remote-device", 3, settings: .init(terminalApp: "ghostty", language: "zh-Hans"))
+        for didWrite in [false, true] {
+            settings = .init(language: "en")
+            let store = try makeStore(account: session)
+            let worker = AccountWorkerStub([try Reply(records: [previous, initial])])
+            let model = makeModel(worker, store: store)
+            var interrupted: CloudAccountSession?
+            model.applySettings = { value in
+                // Capture the account file as it existed when the process stopped,
+                // immediately before or after replacing the separate settings file.
+                interrupted = store.load(for: self.config)
+                if didWrite { self.settings = value }
+                return false
+            }
+            model.sync()
+            try await until { !model.phase.busy }
+            XCTAssertEqual(worker.routes, ["GET /v1/sync"])
+            let recovered = try makeStore(account: XCTUnwrap(interrupted))
+            let retry = AccountWorkerStub([try Reply(records: [previous, latest]), .ok])
+            let restarted = makeModel(retry, store: recovered)
+            restarted.syncIfDue()
+            try await until { !restarted.phase.busy }
+            XCTAssertEqual(restarted.phase, .idle)
+            XCTAssertEqual(settings, .init(terminalApp: "ghostty", language: "en"))
+            let next = try XCTUnwrap(retry.requests.last?.httpBody)
+            XCTAssertEqual(try JSONDecoder().decode(CloudSyncRemoteRecord.self, from: next).snapshot.settings, settings)
+        }
+    }
+
+    func testFirstUploadCommittedWithoutAcknowledgementPreservesEditsAfterRestart() async throws {
+        var account = session
+        account.pendingInitialSync = true
+        let store = try makeStore(account: account)
+        let worker = AccountWorkerStub([Reply(200, "[]"), Reply(200)])
+        let first = makeModel(worker, store: store)
+        first.sync()
+        try await until { !first.phase.busy }
+        XCTAssertEqual(first.phase, .failed)
+        // The server retained the actual first PUT, but its acknowledgement was lost.
+        let body = try XCTUnwrap(worker.requests.last?.httpBody)
+        var committed = try JSONDecoder().decode(CloudSyncRemoteRecord.self, from: body)
+        let stamp = String(Date().ISO8601Format().prefix(19))
+        committed.updatedAt = stamp + ".001Z"
+        var newer = record("remote-device", 2, settings: .init(unitYi: true, terminalApp: "iterm"))
+        newer.updatedAt = stamp + ".002Z"
+        let retry = AccountWorkerStub([try Reply(records: [committed, newer]), .ok])
+        let restarted = makeModel(retry, store: CloudAccountStore(path: store.path))
+        settings.terminalApp = "terminal"
+        restarted.syncIfDue()
+        try await until { !restarted.phase.busy }
+        XCTAssertEqual(restarted.phase, .idle)
+        XCTAssertEqual(settings, .init(unitYi: true, terminalApp: "terminal"))
+        let next = try XCTUnwrap(retry.requests.last?.httpBody)
+        XCTAssertEqual(try JSONDecoder().decode(CloudSyncRemoteRecord.self, from: next).snapshot.settings, settings)
+        XCTAssertNil(store.load(for: config)?.pendingPreferences)
     }
 
     func testFirstUploadFailureKeepsMatchingRemoteBaselineForNewDeviceAfterRestart() async throws {

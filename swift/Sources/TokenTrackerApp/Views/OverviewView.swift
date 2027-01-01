@@ -311,7 +311,7 @@ private struct OverviewHero: View {
                     }
                     .padding(.bottom, 6)
                 } else {
-                    trendLegend(includeLocal: true, includeRemote: false)
+                    trendLegend(includeLocal: true, includeRemote: false, costTitle: TrendCostSeries.legendTitle(for: rawPoints))
                         .opacity(hasData ? 1 : 0.65)
                         .padding(.bottom, 6)
                 }
@@ -327,7 +327,7 @@ private struct OverviewHero: View {
                 }
                 if !showsTodayPulse {
                     trendLegend(includeLocal: total.events > 0, includeRemote: !isHourly,
-                                includeCost: rawPoints.contains { !$0.costIncomplete && $0.cost > 0 })
+                                costTitle: TrendCostSeries.legendTitle(for: rawPoints))
                 }
             }
             if !hasData && hasRemote && isHourly {
@@ -356,7 +356,6 @@ private struct OverviewHero: View {
                 SingleBucketTrendView(
                     point: only,
                     periodSlots: periodSlots,
-                    unpriced: cost == nil,
                     yi: yi
                 )
             } else {
@@ -387,9 +386,11 @@ private struct OverviewHero: View {
     private func localMetrics(total: UsageStore.ToolStats, includeCost: Bool) -> some View {
         HStack(alignment: .top, spacing: includeCost ? 22 : 16) {
             if includeCost {
+                let partial = total.unpriced > 0 && total.events > total.unpriced
                 let unpriced = total.events > 0 && total.unpriced == total.events
-                kpi(L10n.text("费用合计"), unpriced ? L10n.text("未计价") : UIFormat.cost(total.cost),
-                    help: L10n.text("含估算，非订阅账单"))
+                kpi(partial ? L10n.text("已计价小计") : L10n.text("费用合计"),
+                    unpriced ? L10n.text("未计价") : UIFormat.cost(total.cost),
+                    help: total.unpriced > 0 ? L10n.text("部分用量未计价，无法计算完整费用") : L10n.text("含估算，非订阅账单"))
             } else {
                 Pill(text: L10n.text("仅本机"), tint: .secondary)
             }
@@ -423,7 +424,7 @@ private struct OverviewHero: View {
 
     // ------------------------------------------------------ 使用趋势 ----
 
-    private func trendLegend(includeLocal: Bool, includeRemote: Bool, includeCost: Bool = true) -> some View {
+    private func trendLegend(includeLocal: Bool, includeRemote: Bool, costTitle: String?) -> some View {
         HStack(spacing: 12) {
             if includeLocal {
                 ForEach(TokenKind.allCases) { kind in
@@ -433,7 +434,7 @@ private struct OverviewHero: View {
             if includeRemote {
                 legendItem(L10n.text("其他设备"), color: .teal, line: false)
             }
-            if includeCost { legendItem(L10n.text("成本"), color: .costSeries, line: true) }
+            if let costTitle { legendItem(costTitle, color: .costSeries, line: true) }
         }
     }
 

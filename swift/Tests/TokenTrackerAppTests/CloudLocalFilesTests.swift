@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import TokenTrackerApp
 @testable import TokenTrackerCore
@@ -27,6 +28,83 @@ final class CloudLocalFilesTests: XCTestCase {
         try Data("damaged".utf8).write(to: URL(fileURLWithPath: prod.devicePath))
         XCTAssertThrowsError(try dev.deviceID())
         XCTAssertEqual(try String(contentsOfFile: prod.devicePath, encoding: .utf8), "damaged")
+    }
+
+    func testDeviceIDRejectsSymbolicLinksWithoutAdoptingOrReplacingAnotherIdentity() throws {
+        let dir = try directory()
+        let files = CloudLocalFiles(directory: dir.path, development: false)
+        let other = CloudLocalFiles(directory: try directory().path, development: false)
+        let original = try other.deviceID()
+        try FileManager.default.createSymbolicLink(atPath: files.devicePath, withDestinationPath: other.devicePath)
+        XCTAssertThrowsError(try files.deviceID())
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: files.devicePath), other.devicePath)
+        XCTAssertEqual(try other.deviceID(), original)
+    }
+
+    func testDeviceIDRejectsUnconnectedFIFOWithoutWaitingForAWriter() throws {
+        let files = CloudLocalFiles(directory: try directory().path, development: false)
+        XCTAssertEqual(mkfifo(files.devicePath, 0o600), 0)
+        let done = expectation(description: "FIFO rejected")
+        DispatchQueue.global().async {
+            if (try? files.deviceID()) != nil { XCTFail("A FIFO cannot identify this ledger") }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+        var info = stat()
+        XCTAssertEqual(lstat(files.devicePath, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFIFO)
+    }
+
+    func testDeviceIDRejectsOversizedFilesWithoutReplacingThem() throws {
+        let files = CloudLocalFiles(directory: try directory().path, development: false)
+        let url = URL(fileURLWithPath: files.devicePath)
+        let data = Data(UUID().uuidString.utf8) + Data(repeating: 0, count: 4096)
+        try data.write(to: url)
+        XCTAssertThrowsError(try files.deviceID())
+        XCTAssertEqual(try Data(contentsOf: url), data)
+    }
+
+    func testConcurrentFirstLaunchesReadTheSameCompletedDeviceID() throws {
+        let dir = try directory()
+        let results = OSAllocatedUnfairLock(initialState: [String]())
+        DispatchQueue.concurrentPerform(iterations: 8) { index in
+            let files = CloudLocalFiles(directory: dir.path, development: index.isMultiple(of: 2))
+            guard let id = try? files.deviceID() else { return XCTFail("Missing device ID at launch \(index)") }
+            results.withLock { $0.append(id) }
+        }
+        let ids = results.withLock { $0 }
+        let stored = try String(contentsOf: dir.appendingPathComponent("cloud_device_id"), encoding: .utf8)
+        XCTAssertEqual(ids.count, 8)
+        XCTAssertEqual(Set(ids), [stored])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["cloud_device_id"])
+    }
+
+    @MainActor
+    func testSyncChecksDeviceIDOffMainThreadBeforeAnyNetworkRequest() async throws {
+        let dir = try directory()
+        let store = CloudAccountStore(path: dir.appendingPathComponent("session.json").path)
+        let config = CloudSyncConfiguration(baseURL: URL(string: "https://sync.example.test"))
+        let session = CloudAccountSession(userID: "user-1", email: "test@example.test",
+                                          accessToken: String(repeating: "a", count: 43),
+                                          refreshToken: String(repeating: "b", count: 43),
+                                          expiresAtMs: .max, serverID: config.serverID)
+        XCTAssertTrue(store.save(session))
+        let client = CloudSyncClient(configuration: config, transport: { _ in
+            XCTFail("Device ID errors must stop the sync before network activity")
+            return (500, nil, nil)
+        })
+        let model = CloudAccountModel(path: dir.appendingPathComponent("usage.db").path,
+                                      store: store, client: client, deviceID: {
+            XCTAssertFalse(Thread.isMainThread)
+            throw AccountPersistenceError.corrupt
+        })
+        model.sync()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.phase.busy && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.phase, .failed)
+        XCTAssertEqual(store.load(for: config), session)
     }
 
     func testPreviewWithoutExplicitFixtureCannotReuseNormalSessionOrDatabase() throws {
